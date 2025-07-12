@@ -358,7 +358,7 @@ int generate_makefile(const char *project_path, template_type_t template) {
             config.compiler = "gcc";
             config.cflags = "-Wall -Wextra -std=c99 -Iinclude -lm";
             config.comment = "(Image Processing)";
-            config.extra_rules = "\n\t# Clean generated images\n\trm -f *.jpg *.png *.bmp\n";
+            config.extra_rules = "\n\t# Clean generated images\n\t# rm -f *.jpg *.png *.bmp\n";
             break;
 
         case TEMPLATE_COMPUTER_VISION:
@@ -376,7 +376,7 @@ int generate_makefile(const char *project_path, template_type_t template) {
                 "    SDL2_CFLAGS := -I/opt/homebrew/include/SDL2 -I/usr/local/include/SDL2\n"
                 "    SDL2_LDFLAGS := -L/opt/homebrew/lib -L/usr/local/lib -lSDL2 -lSDL2main\n"
                 "endif\n\n"
-                "\t# Clean generated images\n\trm -f *.jpg *.png *.bmp\n";
+                "\t# Clean generated images\n\t#rm -f *.jpg *.png *.bmp\n";
             break;
 
         case TEMPLATE_HPC: {
