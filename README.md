@@ -336,6 +336,17 @@ cpb help
 cpb create MyProject --template=basic
 ```
 
+## ToDo List
+ - [ ] When I install the cpb with "make install", it requires sudo priviledge for using "cpb" command. How can we solve this?
+ - [ ] When I install the cpb with "make install", creating a new project with a template, it doesn't copy the test framework. Because the test framework copy path is "../test/test-framework". Fix this issue.
+ - [ ] We should support multiple template project creation.
+ - [ ] There should be config file for cpb. This config file should have all the paths of softwares and libraries that we use in the framework for project creation.
+ - [ ] There should be a log file in the same folder of config file. This log file should log all the steps therefore, if there is any error occur, we can track this and fix it easily.
+ - [ ] Revisit codebase and add documentation, comments, and improve code quality.
+
+
+
+
 ## 🤝 Contributing
 
 CPB is designed to be extensible. To add new templates or features:
