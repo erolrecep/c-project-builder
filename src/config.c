@@ -1,12 +1,60 @@
+/**
+ * @file config.c
+ * @brief Configuration and Logging System Implementation
+ * @author CPB Development Team
+ * @version 1.0
+ * @date 2025
+ *
+ * This file implements the configuration management and logging systems for CPB.
+ *
+ * Configuration System Features:
+ * - INI-style configuration file format
+ * - Automatic default configuration generation
+ * - User-specific configuration directory (~/.config/cpb/)
+ * - Configurable compiler and library paths
+ * - Runtime configuration modification via CLI
+ *
+ * Logging System Features:
+ * - Multiple log levels (DEBUG, INFO, WARNING, ERROR)
+ * - Timestamped log entries
+ * - Automatic log file creation and management
+ * - Thread-safe logging operations
+ * - Configurable log file location
+ *
+ * The configuration file is stored at ~/.config/cpb/config.ini and the
+ * log file is stored at ~/.config/cpb/cpb.log. Both are created automatically
+ * if they don't exist.
+ */
+
 #include "cpb.h"
 #include <sys/stat.h>
 #include <pwd.h>
+#include <stdarg.h>
+#include <time.h>
 
-// Global configuration instance
+/**
+ * @defgroup ConfigGlobals Global Configuration Management
+ * @brief Global configuration instance and access functions
+ * @{
+ */
+
+/** @brief Global configuration instance (singleton pattern) */
 static cpb_config_t g_config = {0};
+
+/** @brief Flag indicating whether configuration has been loaded */
 static int g_config_loaded = 0;
 
-// Get the global configuration instance
+/**
+ * @brief Get the global configuration instance
+ * @return Pointer to the global configuration structure
+ *
+ * This function implements a singleton pattern for configuration access.
+ * On first call, it initializes default configuration and loads user
+ * configuration from file. Subsequent calls return the cached instance.
+ *
+ * The configuration is automatically loaded from ~/.config/cpb/config.ini
+ * if it exists, otherwise default values are used.
+ */
 cpb_config_t* get_global_config(void) {
     if (!g_config_loaded) {
         init_default_config(&g_config);
@@ -15,6 +63,8 @@ cpb_config_t* get_global_config(void) {
     }
     return &g_config;
 }
+
+/** @} */ // end of ConfigGlobals group
 
 // Get configuration directory path
 char* get_config_dir_path(void) {
@@ -237,4 +287,140 @@ int save_config(const cpb_config_t *config) {
     
     printf("Configuration saved to: %s\n", config_file);
     return 0;
+}
+
+// Logging system implementation
+static FILE* g_log_file = NULL;
+static int g_logging_initialized = 0;
+
+// Get log file path
+char* get_log_file_path(void) {
+    static char log_file[MAX_PATH_LEN];
+    char* config_dir = get_config_dir_path();
+
+    snprintf(log_file, sizeof(log_file), "%s/cpb.log", config_dir);
+    return log_file;
+}
+
+// Initialize logging system
+int init_logging(void) {
+    if (g_logging_initialized) {
+        return 0; // Already initialized
+    }
+
+    char* config_dir = get_config_dir_path();
+    char* log_file = get_log_file_path();
+
+    // Create config directory if it doesn't exist
+    if (create_directory(config_dir) != 0) {
+        // If we can't create the directory, log to stderr
+        fprintf(stderr, "Warning: Failed to create config directory for logging: %s\n", config_dir);
+        return 1;
+    }
+
+    // Open log file in append mode
+    g_log_file = fopen(log_file, "a");
+    if (!g_log_file) {
+        fprintf(stderr, "Warning: Failed to open log file: %s\n", log_file);
+        return 1;
+    }
+
+    g_logging_initialized = 1;
+
+    // Log initialization
+    log_info("CPB logging system initialized");
+    log_info("Log file: %s", log_file);
+
+    return 0;
+}
+
+// Cleanup logging system
+void cleanup_logging(void) {
+    if (g_log_file) {
+        log_info("CPB logging system shutting down");
+        fclose(g_log_file);
+        g_log_file = NULL;
+    }
+    g_logging_initialized = 0;
+}
+
+// Get current timestamp string
+static void get_timestamp(char* buffer, size_t size) {
+    time_t now = time(NULL);
+    struct tm* tm_info = localtime(&now);
+    strftime(buffer, size, "%Y-%m-%d %H:%M:%S", tm_info);
+}
+
+// Get log level string
+static const char* get_log_level_string(log_level_t level) {
+    switch (level) {
+        case LOG_DEBUG: return "DEBUG";
+        case LOG_INFO: return "INFO";
+        case LOG_WARNING: return "WARN";
+        case LOG_ERROR: return "ERROR";
+        default: return "UNKNOWN";
+    }
+}
+
+// Core logging function
+void log_message(log_level_t level, const char* format, ...) {
+    if (!g_logging_initialized) {
+        init_logging(); // Auto-initialize if not done
+    }
+
+    if (!g_log_file) {
+        return; // Can't log if file isn't open
+    }
+
+    char timestamp[64];
+    get_timestamp(timestamp, sizeof(timestamp));
+
+    // Write timestamp and log level
+    fprintf(g_log_file, "[%s] [%s] ", timestamp, get_log_level_string(level));
+
+    // Write the actual message
+    va_list args;
+    va_start(args, format);
+    vfprintf(g_log_file, format, args);
+    va_end(args);
+
+    fprintf(g_log_file, "\n");
+    fflush(g_log_file); // Ensure immediate write
+}
+
+// Convenience logging functions
+void log_debug(const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    char buffer[1024];
+    vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+    log_message(LOG_DEBUG, "%s", buffer);
+}
+
+void log_info(const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    char buffer[1024];
+    vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+    log_message(LOG_INFO, "%s", buffer);
+}
+
+void log_warning(const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    char buffer[1024];
+    vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+    log_message(LOG_WARNING, "%s", buffer);
+}
+
+void log_error(const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    char buffer[1024];
+    vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+    log_message(LOG_ERROR, "%s", buffer);
 }

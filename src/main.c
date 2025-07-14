@@ -1,3 +1,30 @@
+/**
+ * @file main.c
+ * @brief C Project Builder (CPB) - Main entry point
+ * @author CPB Development Team
+ * @version 1.0
+ * @date 2025
+ *
+ * This file contains the main entry point for the C Project Builder (CPB)
+ * command-line tool. It handles command parsing, logging initialization,
+ * and dispatches commands to appropriate handlers.
+ *
+ * CPB is a comprehensive framework for creating and managing C projects
+ * with professional structure, multiple template support, and intelligent
+ * build system generation.
+ *
+ * Usage: cpb <command> [options]
+ *
+ * Available commands:
+ * - create: Create new C projects with various templates
+ * - add: Add libraries or test files to existing projects
+ * - run: Build and run projects
+ * - clean: Clean build artifacts
+ * - update: Update project files (Makefiles, etc.)
+ * - config: Manage configuration settings
+ * - help: Show help information
+ */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,33 +33,81 @@
 #include <sys/types.h>
 #include "cpb.h"
 
+/**
+ * @brief Main entry point for the CPB application
+ * @param argc Number of command line arguments
+ * @param argv Array of command line argument strings
+ * @return Exit code: 0 for success, non-zero for error
+ *
+ * This function initializes the logging system, parses command line arguments,
+ * and dispatches to the appropriate command handler. It also handles logging
+ * cleanup and ensures proper exit codes are returned.
+ *
+ * The function logs all arguments for debugging purposes and provides
+ * comprehensive error handling for unknown commands.
+ */
 int main(int argc, char *argv[]) {
+    // Initialize logging system for debugging and error tracking
+    init_logging();
+
+    // Log startup information for debugging
+    log_info("CPB started with %d arguments", argc);
+    for (int i = 0; i < argc; i++) {
+        log_debug("argv[%d] = %s", i, argv[i]);
+    }
+
+    // Validate minimum argument count
     if (argc < 2) {
+        log_warning("No command provided, showing help");
         print_help();
+        cleanup_logging();
         return 1;
     }
 
     // Parse command
+    log_info("Processing command: %s", argv[1]);
+
+    int result = 0;
     if (strcmp(argv[1], "create") == 0) {
-        return handle_create_command(argc, argv);
+        result = handle_create_command(argc, argv);
     } else if (strcmp(argv[1], "add") == 0) {
-        return handle_add_command(argc, argv);
+        result = handle_add_command(argc, argv);
     } else if (strcmp(argv[1], "run") == 0) {
-        return handle_run_command(argc, argv);
+        result = handle_run_command(argc, argv);
     } else if (strcmp(argv[1], "clean") == 0) {
-        return handle_clean_command(argc, argv);
+        result = handle_clean_command(argc, argv);
     } else if (strcmp(argv[1], "update") == 0) {
-        return handle_update_command(argc, argv);
+        result = handle_update_command(argc, argv);
+    } else if (strcmp(argv[1], "config") == 0) {
+        result = handle_config_command(argc, argv);
     } else if (strcmp(argv[1], "help") == 0 || strcmp(argv[1], "--help") == 0) {
+        log_info("Showing help");
         print_help();
-        return 0;
+        result = 0;
     } else {
+        log_error("Unknown command: %s", argv[1]);
         printf("Unknown command: %s\n", argv[1]);
         print_help();
-        return 1;
+        result = 1;
     }
+
+    log_info("Command completed with exit code: %d", result);
+    cleanup_logging();
+    return result;
 }
 
+/**
+ * @brief Display comprehensive help information
+ *
+ * This function prints detailed usage information including:
+ * - Available commands and their descriptions
+ * - Supported project templates with explanations
+ * - Template compatibility information
+ * - Practical examples for common use cases
+ *
+ * The help is designed to be comprehensive yet readable, providing
+ * both quick reference and detailed guidance for new users.
+ */
 void print_help() {
     printf("C Project Builder (CPB) - A framework for creating C projects\n\n");
     printf("Usage: cpb <command> [options]\n\n");

@@ -163,6 +163,7 @@ int handle_config_command(int argc, char *argv[]) {
         printf("  set <key> <value>       Set a configuration value\n");
         printf("  get <key>               Get a configuration value\n");
         printf("  path                    Show configuration file path\n");
+        printf("  log                     Show recent log entries\n");
         return 1;
     }
 
@@ -204,6 +205,18 @@ int handle_config_command(int argc, char *argv[]) {
     if (strcmp(subcommand, "path") == 0) {
         printf("Configuration file: %s\n", get_config_file_path());
         printf("Configuration directory: %s\n", get_config_dir_path());
+        printf("Log file: %s\n", get_log_file_path());
+        return 0;
+    }
+
+    if (strcmp(subcommand, "log") == 0) {
+        char* log_file = get_log_file_path();
+        printf("Recent log entries from: %s\n\n", log_file);
+
+        // Show last 20 lines of the log file
+        char cmd[MAX_PATH_LEN + 20];
+        snprintf(cmd, sizeof(cmd), "tail -20 '%s' 2>/dev/null || echo 'No log entries found'", log_file);
+        system(cmd);
         return 0;
     }
 

@@ -1,21 +1,27 @@
 #include "cpb.h"
 
 int create_project(const char *project_name, template_type_t template) {
+    log_info("Creating project '%s' with template '%s'", project_name, template_to_string(template));
+
     char project_path[MAX_PATH_LEN];
     snprintf(project_path, sizeof(project_path), "./%s", project_name);
 
     // Check if project already exists
     if (file_exists(project_path)) {
+        log_error("Project '%s' already exists at path: %s", project_name, project_path);
         printf("Error: Project '%s' already exists\n", project_name);
         return 1;
     }
 
     // Validate compiler requirements for specific templates
     if (template == TEMPLATE_OPENMP || template == TEMPLATE_HPC) {
+        log_info("Validating OpenMP compiler for template: %s", template_to_string(template));
         if (!validate_openmp_compiler()) {
+            log_error("OpenMP compiler validation failed for project '%s'", project_name);
             printf("Cannot create OpenMP project due to compiler requirements.\n");
             return 1;
         }
+        log_info("OpenMP compiler validation successful");
     }
 
     if (template == TEMPLATE_MPI || template == TEMPLATE_HPC) {
@@ -180,6 +186,7 @@ int create_project(const char *project_name, template_type_t template) {
         }
     }
 
+    log_info("Project '%s' created successfully with template '%s'", project_name, template_to_string(template));
     printf("Project '%s' created successfully!\n", project_name);
     printf("Directory structure:\n");
     printf("  %s/\n", project_name);
