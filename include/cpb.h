@@ -12,6 +12,7 @@
 // Maximum path length
 #define MAX_PATH_LEN 1024
 #define MAX_NAME_LEN 256
+#define MAX_TEMPLATES 10
 
 // Template types
 typedef enum {
@@ -28,11 +29,18 @@ typedef enum {
     TEMPLATE_UNKNOWN
 } template_type_t;
 
+// Multiple templates structure
+typedef struct {
+    template_type_t templates[MAX_TEMPLATES];
+    int count;
+} template_set_t;
+
 // Project structure
 typedef struct {
     char name[MAX_NAME_LEN];
     char path[MAX_PATH_LEN];
-    template_type_t template;
+    template_type_t template;  // Keep for backward compatibility
+    template_set_t template_set;  // New multi-template support
 } project_t;
 
 // Function declarations
@@ -45,17 +53,27 @@ int handle_update_command(int argc, char *argv[]);
 
 // Project creation functions
 int create_project(const char *project_name, template_type_t template);
+int create_project_multi(const char *project_name, template_set_t *templates);
 int create_directory_structure(const char *project_path);
 int generate_makefile(const char *project_path, template_type_t template);
+int generate_makefile_multi(const char *project_path, const char *project_name, template_set_t *template_set);
 int generate_enhanced_makefile(const char *project_name, bool has_libraries, bool has_tests, bool has_unity);
 int generate_main_file(const char *project_path, template_type_t template);
+int generate_main_file_multi(const char *project_path, template_set_t *template_set);
 int generate_readme(const char *project_path, const char *project_name, template_type_t template);
+int generate_readme_multi(const char *project_path, const char *project_name, template_set_t *template_set);
 int copy_test_framework(const char *project_path);
 int copy_image_processing_files(const char *project_path);
 
 // Template functions
 template_type_t parse_template(const char *template_str);
 const char* template_to_string(template_type_t template);
+
+// Multi-template functions
+int parse_template_list(const char *template_str, template_set_t *template_set);
+int validate_template_compatibility(template_set_t *template_set);
+char* template_set_to_string(template_set_t *template_set);
+int has_template(template_set_t *template_set, template_type_t template);
 
 // Utility functions
 int create_directory(const char *path);

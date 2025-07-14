@@ -38,6 +38,8 @@ void print_help() {
     printf("Usage: cpb <command> [options]\n\n");
     printf("Commands:\n");
     printf("  create <project_name> --template=<template>     Create a new C project\n");
+    printf("  create <project_name> --template=<t1>,<t2>,...  Create with multiple templates\n");
+    printf("  create <project_name> --templates=<t1>,<t2>,... Alternative multi-template syntax\n");
     printf("  add library <library_name>                      Add a new library\n");
     printf("  add test-file <test_name>                       Add a general test file\n");
     printf("  add test-file <test_name> --for=<library_name>  Add a test file for a specific library\n");
@@ -56,8 +58,15 @@ void print_help() {
     printf("  cuda             - CUDA GPU computing\n");
     printf("  hpc              - High Performance Computing (OpenMP + MPI + CUDA)\n");
     printf("  data-science     - Data science (CSV + gnuplot + GSL)\n\n");
+    printf("Template Compatibility:\n");
+    printf("  • SDL2 and SDL3 cannot be used together\n");
+    printf("  • HPC template includes OpenMP, MPI, and CUDA (redundant templates ignored)\n");
+    printf("  • Most other templates can be combined\n\n");
     printf("Examples:\n");
     printf("  cpb create MyProject --template=basic\n");
+    printf("  cpb create GraphicsApp --template=sdl2,image-processing\n");
+    printf("  cpb create ParallelApp --templates=openmp,mpi\n");
+    printf("  cpb create VisionApp --template=computer-vision,data-science\n");
     printf("  cpb add library utils\n");
     printf("  cpb add test-file matrix_test\n");
     printf("  cpb add test-file utils_test --for=utils\n");

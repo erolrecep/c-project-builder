@@ -488,3 +488,142 @@ int generate_makefile(const char *project_path, template_type_t template) {
 
     return generate_makefile_from_config(project_path, project_name, &config);
 }
+
+// Generate Makefile for multiple templates
+int generate_makefile_multi(const char *project_path, const char *project_name, template_set_t *template_set) {
+    if (!template_set || template_set->count == 0) {
+        return generate_makefile(project_path, TEMPLATE_BASIC);
+    }
+
+    makefile_config_t config = {0};
+
+    // Start with basic configuration
+    config.compiler = "gcc";
+    config.cflags = "-Wall -Wextra -std=c99 -Iinclude";
+    config.comment = NULL;
+
+    // Build combined configuration based on templates
+    char combined_cflags[1024];
+    char combined_ldflags[512];
+    char combined_extra_rules[4096];
+
+    strcpy(combined_cflags, "-Wall -Wextra -std=c99 -Iinclude");
+    strcpy(combined_ldflags, "");
+    strcpy(combined_extra_rules, "");
+
+    // Process each template and combine flags
+    for (int i = 0; i < template_set->count; i++) {
+        template_type_t template = template_set->templates[i];
+
+        switch (template) {
+            case TEMPLATE_OPENMP:
+                if (!strstr(combined_cflags, "-fopenmp")) {
+                    strcat(combined_cflags, " -fopenmp");
+                }
+                if (!strstr(combined_ldflags, "-fopenmp")) {
+                    if (strlen(combined_ldflags) > 0) strcat(combined_ldflags, " ");
+                    strcat(combined_ldflags, "-fopenmp");
+                }
+                break;
+
+            case TEMPLATE_MPI: {
+                char gcc_compiler[256];
+                check_mpi_compiler(gcc_compiler, sizeof(gcc_compiler));
+                config.compiler = "mpicc";
+                break;
+            }
+
+            case TEMPLATE_CUDA:
+                if (!strstr(combined_cflags, "-DCUDA_SUPPORT")) {
+                    strcat(combined_cflags, " -DCUDA_SUPPORT");
+                }
+                if (!strstr(combined_ldflags, "-lcuda -lcudart")) {
+                    if (strlen(combined_ldflags) > 0) strcat(combined_ldflags, " ");
+                    strcat(combined_ldflags, "-lcuda -lcudart");
+                }
+                break;
+
+            case TEMPLATE_HPC:
+                // HPC combines OpenMP, MPI, and CUDA
+                config.compiler = "mpicc";
+                if (!strstr(combined_cflags, "-fopenmp")) {
+                    strcat(combined_cflags, " -fopenmp");
+                }
+                if (!strstr(combined_cflags, "-DCUDA_SUPPORT")) {
+                    strcat(combined_cflags, " -DCUDA_SUPPORT");
+                }
+                if (!strstr(combined_ldflags, "-fopenmp")) {
+                    if (strlen(combined_ldflags) > 0) strcat(combined_ldflags, " ");
+                    strcat(combined_ldflags, "-fopenmp");
+                }
+                if (!strstr(combined_ldflags, "-lcuda -lcudart")) {
+                    if (strlen(combined_ldflags) > 0) strcat(combined_ldflags, " ");
+                    strcat(combined_ldflags, "-lcuda -lcudart");
+                }
+                break;
+
+            case TEMPLATE_SDL2:
+                if (!strstr(combined_cflags, "`sdl2-config --cflags`")) {
+                    strcat(combined_cflags, " `sdl2-config --cflags`");
+                }
+                if (!strstr(combined_ldflags, "`sdl2-config --libs`")) {
+                    if (strlen(combined_ldflags) > 0) strcat(combined_ldflags, " ");
+                    strcat(combined_ldflags, "`sdl2-config --libs`");
+                }
+                break;
+
+            case TEMPLATE_SDL3:
+                if (!strstr(combined_cflags, "`sdl3-config --cflags`")) {
+                    strcat(combined_cflags, " `sdl3-config --cflags`");
+                }
+                if (!strstr(combined_ldflags, "`sdl3-config --libs`")) {
+                    if (strlen(combined_ldflags) > 0) strcat(combined_ldflags, " ");
+                    strcat(combined_ldflags, "`sdl3-config --libs`");
+                }
+                break;
+
+            case TEMPLATE_DATA_SCIENCE:
+                if (!strstr(combined_ldflags, "-lgsl -lgslcblas -lm")) {
+                    if (strlen(combined_ldflags) > 0) strcat(combined_ldflags, " ");
+                    strcat(combined_ldflags, "-lgsl -lgslcblas -lm");
+                }
+                // Add data science specific targets
+                if (!strstr(combined_extra_rules, "demo:")) {
+                    strcat(combined_extra_rules,
+                        "# Data Science specific targets\n"
+                        "demo: $(TARGET)\n"
+                        "\t@echo 'Running data science demo...'\n"
+                        "\t./$(TARGET)\n\n"
+                        "plot: $(TARGET)\n"
+                        "\t@echo 'Generating plots...'\n"
+                        "\t./$(TARGET)\n"
+                        "\tgnuplot *.gp 2>/dev/null || echo 'Gnuplot not found or no .gp files'\n\n");
+                }
+                break;
+
+            default:
+                break;
+        }
+    }
+
+    // Set the combined configuration
+    config.cflags = combined_cflags;
+    if (strlen(combined_ldflags) > 0) {
+        config.ldflags = combined_ldflags;
+    }
+    if (strlen(combined_extra_rules) > 0) {
+        config.extra_targets = combined_extra_rules;
+    }
+
+    // Create comment describing the template combination
+    char *template_str = template_set_to_string(template_set);
+    static char comment_buffer[512];
+    snprintf(comment_buffer, sizeof(comment_buffer), " (Multi-template: %s)",
+             template_str ? template_str : "basic");
+    config.comment = comment_buffer;
+
+    int result = generate_makefile_from_config(project_path, project_name, &config);
+
+    if (template_str) free(template_str);
+    return result;
+}

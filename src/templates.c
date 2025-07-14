@@ -41,6 +41,129 @@ const char* template_to_string(template_type_t template) {
     }
 }
 
+// Parse comma-separated template list
+int parse_template_list(const char *template_str, template_set_t *template_set) {
+    if (!template_str || !template_set) {
+        return 1;
+    }
+
+    template_set->count = 0;
+
+    // Make a copy of the string to tokenize
+    char *str_copy = malloc(strlen(template_str) + 1);
+    if (!str_copy) {
+        return 1;
+    }
+    strcpy(str_copy, template_str);
+
+    char *token = strtok(str_copy, ",");
+    while (token && template_set->count < MAX_TEMPLATES) {
+        // Trim whitespace
+        while (*token == ' ' || *token == '\t') token++;
+        char *end = token + strlen(token) - 1;
+        while (end > token && (*end == ' ' || *end == '\t')) {
+            *end = '\0';
+            end--;
+        }
+
+        template_type_t template = parse_template(token);
+        if (template == TEMPLATE_UNKNOWN) {
+            printf("Error: Unknown template '%s'\n", token);
+            free(str_copy);
+            return 1;
+        }
+
+        // Check for duplicates
+        int duplicate = 0;
+        for (int i = 0; i < template_set->count; i++) {
+            if (template_set->templates[i] == template) {
+                duplicate = 1;
+                break;
+            }
+        }
+
+        if (!duplicate) {
+            template_set->templates[template_set->count++] = template;
+        }
+
+        token = strtok(NULL, ",");
+    }
+
+    free(str_copy);
+    return template_set->count > 0 ? 0 : 1;
+}
+
+// Check if template set contains a specific template
+int has_template(template_set_t *template_set, template_type_t template) {
+    if (!template_set) return 0;
+
+    for (int i = 0; i < template_set->count; i++) {
+        if (template_set->templates[i] == template) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Convert template set to string representation
+char* template_set_to_string(template_set_t *template_set) {
+    if (!template_set || template_set->count == 0) {
+        char *result = malloc(8);
+        if (result) strcpy(result, "basic");
+        return result;
+    }
+
+    // Calculate required buffer size
+    int total_len = 0;
+    for (int i = 0; i < template_set->count; i++) {
+        total_len += strlen(template_to_string(template_set->templates[i]));
+        if (i < template_set->count - 1) total_len += 2; // for ", "
+    }
+    total_len += 1; // null terminator
+
+    char *result = malloc(total_len);
+    if (!result) return NULL;
+
+    result[0] = '\0';
+    for (int i = 0; i < template_set->count; i++) {
+        strcat(result, template_to_string(template_set->templates[i]));
+        if (i < template_set->count - 1) {
+            strcat(result, ", ");
+        }
+    }
+
+    return result;
+}
+
+// Validate template compatibility
+int validate_template_compatibility(template_set_t *template_set) {
+    if (!template_set || template_set->count == 0) {
+        return 1; // Invalid
+    }
+
+    // Check for conflicting templates
+    int has_sdl2 = has_template(template_set, TEMPLATE_SDL2);
+    int has_sdl3 = has_template(template_set, TEMPLATE_SDL3);
+    int has_hpc = has_template(template_set, TEMPLATE_HPC);
+    int has_openmp = has_template(template_set, TEMPLATE_OPENMP);
+    int has_mpi = has_template(template_set, TEMPLATE_MPI);
+    int has_cuda = has_template(template_set, TEMPLATE_CUDA);
+
+    // SDL2 and SDL3 are mutually exclusive
+    if (has_sdl2 && has_sdl3) {
+        printf("Error: SDL2 and SDL3 templates cannot be used together\n");
+        return 1;
+    }
+
+    // HPC template already includes OpenMP, MPI, and CUDA
+    if (has_hpc && (has_openmp || has_mpi || has_cuda)) {
+        printf("Warning: HPC template already includes OpenMP, MPI, and CUDA support\n");
+        printf("Redundant templates will be ignored\n");
+    }
+
+    return 0; // Compatible
+}
+
 int generate_main_file(const char *project_path, template_type_t template) {
     char main_path[MAX_PATH_LEN];
     snprintf(main_path, sizeof(main_path), "%s/src/main.c", project_path);
@@ -1468,5 +1591,111 @@ int generate_main_file(const char *project_path, template_type_t template) {
     }
 
     return write_file(main_path, content);
+}
+
+// Generate main.c file for multiple templates
+int generate_main_file_multi(const char *project_path, template_set_t *template_set) {
+    if (!template_set || template_set->count == 0) {
+        return generate_main_file(project_path, TEMPLATE_BASIC);
+    }
+
+    // For now, use the first template as the primary template
+    // In the future, this could be enhanced to merge template features
+    template_type_t primary_template = template_set->templates[0];
+
+    // If HPC is present, use it as primary (it includes most features)
+    if (has_template(template_set, TEMPLATE_HPC)) {
+        primary_template = TEMPLATE_HPC;
+    }
+    // If OpenMP + MPI are both present, create a combined version
+    else if (has_template(template_set, TEMPLATE_OPENMP) && has_template(template_set, TEMPLATE_MPI)) {
+        primary_template = TEMPLATE_HPC; // Use HPC template as it combines both
+    }
+
+    return generate_main_file(project_path, primary_template);
+}
+
+// Generate README.md for multiple templates
+int generate_readme_multi(const char *project_path, const char *project_name, template_set_t *template_set) {
+    char readme_path[MAX_PATH_LEN];
+    char content[4096];
+
+    snprintf(readme_path, sizeof(readme_path), "%s/README.md", project_path);
+
+    char *template_str = template_set_to_string(template_set);
+
+    snprintf(content, sizeof(content),
+        "# %s\n\n"
+        "A C project created with C Project Builder using multiple templates: %s.\n\n"
+        "## Features\n\n"
+        "This project combines the following templates:\n",
+        project_name, template_str ? template_str : "basic");
+
+    // Add feature descriptions for each template
+    for (int i = 0; i < template_set->count; i++) {
+        template_type_t template = template_set->templates[i];
+        char feature_desc[512];
+
+        switch (template) {
+            case TEMPLATE_BASIC:
+                snprintf(feature_desc, sizeof(feature_desc), "- **Basic**: Standard C project structure with Unity testing\n");
+                break;
+            case TEMPLATE_OPENMP:
+                snprintf(feature_desc, sizeof(feature_desc), "- **OpenMP**: Parallel computing with shared memory\n");
+                break;
+            case TEMPLATE_MPI:
+                snprintf(feature_desc, sizeof(feature_desc), "- **MPI**: Message passing for distributed computing\n");
+                break;
+            case TEMPLATE_IMAGE_PROCESSING:
+                snprintf(feature_desc, sizeof(feature_desc), "- **Image Processing**: STB library for image manipulation\n");
+                break;
+            case TEMPLATE_COMPUTER_VISION:
+                snprintf(feature_desc, sizeof(feature_desc), "- **Computer Vision**: Advanced image analysis with SDL2 display\n");
+                break;
+            case TEMPLATE_SDL2:
+                snprintf(feature_desc, sizeof(feature_desc), "- **SDL2**: Graphics and game development\n");
+                break;
+            case TEMPLATE_SDL3:
+                snprintf(feature_desc, sizeof(feature_desc), "- **SDL3**: Next-generation graphics with SDL3\n");
+                break;
+            case TEMPLATE_CUDA:
+                snprintf(feature_desc, sizeof(feature_desc), "- **CUDA**: GPU computing with NVIDIA CUDA\n");
+                break;
+            case TEMPLATE_HPC:
+                snprintf(feature_desc, sizeof(feature_desc), "- **HPC**: High Performance Computing (OpenMP + MPI + CUDA)\n");
+                break;
+            case TEMPLATE_DATA_SCIENCE:
+                snprintf(feature_desc, sizeof(feature_desc), "- **Data Science**: Statistical analysis with GSL and gnuplot\n");
+                break;
+            default:
+                snprintf(feature_desc, sizeof(feature_desc), "- **Unknown**: Unknown template\n");
+                break;
+        }
+
+        strcat(content, feature_desc);
+    }
+
+    strcat(content,
+        "\n## Building\n\n"
+        "```bash\n"
+        "make\n"
+        "```\n\n"
+        "## Running\n\n"
+        "```bash\n"
+        "./build/");
+    strcat(content, project_name);
+    strcat(content,
+        "\n```\n\n"
+        "## Testing\n\n"
+        "```bash\n"
+        "make test\n"
+        "```\n\n"
+        "## Cleaning\n\n"
+        "```bash\n"
+        "make clean\n"
+        "```\n");
+
+    if (template_str) free(template_str);
+    return write_file(readme_path, content);
 }
 

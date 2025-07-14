@@ -198,6 +198,152 @@ int create_project(const char *project_name, template_type_t template) {
     return 0;
 }
 
+int create_project_multi(const char *project_name, template_set_t *template_set) {
+    if (!template_set || template_set->count == 0) {
+        printf("Error: No templates specified\n");
+        return 1;
+    }
+
+    char project_path[MAX_PATH_LEN];
+    snprintf(project_path, sizeof(project_path), "./%s", project_name);
+
+    // Check if project already exists
+    if (file_exists(project_path)) {
+        printf("Error: Project '%s' already exists\n", project_name);
+        return 1;
+    }
+
+    // Validate all template requirements
+    for (int i = 0; i < template_set->count; i++) {
+        template_type_t template = template_set->templates[i];
+
+        if ((template == TEMPLATE_OPENMP || template == TEMPLATE_HPC) &&
+            !has_template(template_set, TEMPLATE_HPC)) {
+            if (!validate_openmp_compiler()) {
+                printf("Cannot create project with OpenMP template due to compiler requirements.\n");
+                return 1;
+            }
+        }
+
+        if ((template == TEMPLATE_MPI || template == TEMPLATE_HPC) &&
+            !has_template(template_set, TEMPLATE_HPC)) {
+            if (!validate_mpi_compiler()) {
+                printf("Cannot create project with MPI template due to compiler requirements.\n");
+                return 1;
+            }
+        }
+
+        if (template == TEMPLATE_HPC) {
+            printf("Validating HPC requirements (OpenMP + MPI + pthreads)...\n");
+
+            if (!validate_openmp_compiler() || !validate_mpi_compiler()) {
+                return 1;
+            }
+
+            // Check for pthreads
+            char pthread_test[512];
+            snprintf(pthread_test, sizeof(pthread_test),
+                    "echo '#include <pthread.h>\nint main(){pthread_t t;return 0;}' | "
+                    "gcc -pthread -x c - -o /tmp/pthread_test 2>/dev/null && rm -f /tmp/pthread_test");
+
+            if (system(pthread_test) == 0) {
+                printf("✓ pthreads support detected\n");
+            } else {
+                printf("✗ pthreads support not found\n");
+                printf("Cannot create HPC project due to missing pthreads support.\n");
+                return 1;
+            }
+            printf("✓ All HPC requirements satisfied (OpenMP + MPI + pthreads)\n");
+        }
+
+        if (template == TEMPLATE_CUDA || template == TEMPLATE_HPC) {
+            // CUDA validation would go here
+            printf("Note: CUDA template requires NVIDIA CUDA toolkit\n");
+        }
+
+        if (template == TEMPLATE_DATA_SCIENCE) {
+            printf("Note: Data science template requires GSL and gnuplot\n");
+        }
+
+        if ((template == TEMPLATE_COMPUTER_VISION || template == TEMPLATE_SDL2) &&
+            !has_template(template_set, TEMPLATE_SDL3)) {
+            if (!validate_sdl2_installation()) {
+                printf("Cannot create project with SDL2 template due to SDL2 requirements.\n");
+                return 1;
+            }
+        }
+
+        if (template == TEMPLATE_SDL3) {
+            if (!validate_sdl3_installation()) {
+                printf("Cannot create project with SDL3 template due to SDL3 requirements.\n");
+                return 1;
+            }
+        }
+    }
+
+    // Create project directory and structure
+    if (create_directory(project_path) != 0) {
+        printf("Error: Failed to create project directory\n");
+        return 1;
+    }
+
+    if (create_directory_structure(project_path) != 0) {
+        printf("Error: Failed to create directory structure\n");
+        return 1;
+    }
+
+    // Generate files based on combined templates
+    if (generate_makefile_multi(project_path, project_name, template_set) != 0) {
+        printf("Error: Failed to generate Makefile\n");
+        return 1;
+    }
+
+    if (generate_main_file_multi(project_path, template_set) != 0) {
+        printf("Error: Failed to generate main.c\n");
+        return 1;
+    }
+
+    if (generate_readme_multi(project_path, project_name, template_set) != 0) {
+        printf("Error: Failed to generate README.md\n");
+        return 1;
+    }
+
+    // Copy Unity test framework
+    if (copy_test_framework(project_path) != 0) {
+        printf("Warning: Failed to copy test framework\n");
+    }
+
+    // Copy additional files based on templates
+    if (has_template(template_set, TEMPLATE_IMAGE_PROCESSING) ||
+        has_template(template_set, TEMPLATE_COMPUTER_VISION)) {
+        if (copy_image_processing_files(project_path) != 0) {
+            printf("Error: Failed to copy image processing files\n");
+            return 1;
+        }
+    }
+
+    char *template_str = template_set_to_string(template_set);
+    printf("Project '%s' created successfully with templates: %s!\n",
+           project_name, template_str ? template_str : "basic");
+
+    printf("Directory structure:\n");
+    printf("  %s/\n", project_name);
+    printf("  ├── README.md\n");
+    printf("  ├── Makefile\n");
+    printf("  ├── src/\n");
+    printf("  │   └── main.c\n");
+    printf("  ├── include/\n");
+    printf("  ├── test/\n");
+    printf("  └── build/\n");
+    printf("\nTo get started:\n");
+    printf("  cd %s\n", project_name);
+    printf("  make\n");
+    printf("  ./build/%s\n", project_name);
+
+    if (template_str) free(template_str);
+    return 0;
+}
+
 int create_directory_structure(const char *project_path) {
     char dir_path[MAX_PATH_LEN];
 

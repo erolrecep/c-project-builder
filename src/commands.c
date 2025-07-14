@@ -3,28 +3,72 @@
 int handle_create_command(int argc, char *argv[]) {
     if (argc < 3) {
         printf("Error: Project name is required\n");
-        printf("Usage: cpb create <project_name> --template=<template>\n");
+        printf("Usage: cpb create <project_name> --template=<template>[,<template2>,...]\n");
+        printf("       cpb create <project_name> --templates=<template1>,<template2>,...\n");
         return 1;
     }
 
     char *project_name = argv[2];
-    template_type_t template = TEMPLATE_BASIC; // default
+    template_set_t template_set = {0};
+    int use_multi_template = 0;
 
-    // Parse template option
+    // Parse template options
     for (int i = 3; i < argc; i++) {
         if (strncmp(argv[i], "--template=", 11) == 0) {
-            template = parse_template(argv[i] + 11);
-            if (template == TEMPLATE_UNKNOWN) {
-                printf("Error: Unknown template '%s'\n", argv[i] + 11);
+            // Check if it contains commas (multiple templates)
+            char *template_str = argv[i] + 11;
+            if (strchr(template_str, ',')) {
+                // Multiple templates
+                if (parse_template_list(template_str, &template_set) != 0) {
+                    return 1;
+                }
+                use_multi_template = 1;
+            } else {
+                // Single template (backward compatibility)
+                template_type_t template = parse_template(template_str);
+                if (template == TEMPLATE_UNKNOWN) {
+                    printf("Error: Unknown template '%s'\n", template_str);
+                    return 1;
+                }
+                template_set.templates[0] = template;
+                template_set.count = 1;
+                use_multi_template = 1;
+            }
+        } else if (strncmp(argv[i], "--templates=", 12) == 0) {
+            // Alternative syntax for multiple templates
+            if (parse_template_list(argv[i] + 12, &template_set) != 0) {
                 return 1;
             }
+            use_multi_template = 1;
         }
     }
 
-    printf("Creating project '%s' with template '%s'...\n", 
-           project_name, template_to_string(template));
+    // Default to basic template if none specified
+    if (!use_multi_template) {
+        template_set.templates[0] = TEMPLATE_BASIC;
+        template_set.count = 1;
+    }
 
-    return create_project(project_name, template);
+    // Validate template compatibility
+    if (validate_template_compatibility(&template_set) != 0) {
+        return 1;
+    }
+
+    char *template_str = template_set_to_string(&template_set);
+    printf("Creating project '%s' with template(s): %s...\n",
+           project_name, template_str ? template_str : "basic");
+
+    int result;
+    if (template_set.count == 1) {
+        // Use single template function for backward compatibility
+        result = create_project(project_name, template_set.templates[0]);
+    } else {
+        // Use multi-template function
+        result = create_project_multi(project_name, &template_set);
+    }
+
+    if (template_str) free(template_str);
+    return result;
 }
 
 int handle_add_command(int argc, char *argv[]) {

@@ -439,8 +439,18 @@ int copy_test_framework(const char *project_path) {
         "unity_internals.h"
     };
 
+    // Get user home directory for user installation path
+    char user_path[MAX_PATH_LEN];
+    const char* home = getenv("HOME");
+    if (home) {
+        snprintf(user_path, sizeof(user_path), "%s/.local/share/cpb/test-framework", home);
+    } else {
+        strcpy(user_path, ""); // Empty if HOME not found
+    }
+
     const char* search_paths[] = {
         "./test/test-framework",  // Development location
+        user_path,  // User installation (~/.local/share/cpb/test-framework)
         "/usr/local/share/cpb/test-framework",  // System installation
         "/opt/cpb/test-framework"  // Alternative installation
     };
@@ -449,7 +459,9 @@ int copy_test_framework(const char *project_path) {
     char source_framework_dir[MAX_PATH_LEN];
 
     // Find where the test framework is located
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
+        // Skip empty user path if HOME wasn't found
+        if (i == 1 && strlen(user_path) == 0) continue;
         snprintf(source_framework_dir, sizeof(source_framework_dir), "%s", search_paths[i]);
         char test_file[MAX_PATH_LEN];
         snprintf(test_file, sizeof(test_file), "%s/unity.h", source_framework_dir);
@@ -797,40 +809,69 @@ int validate_mpi_compiler(void) {
 int copy_image_processing_files(const char *project_path) {
     printf("Copying image processing library files...\n");
 
-    // Files to copy for image processing
-    const char* files_to_copy[][2] = {
-        {"./src/image.c", "src/image.c"},
-        {"./src/matrix.c", "src/matrix.c"},
-        {"./include/image.h", "include/image.h"},
-        {"./include/matrix.h", "include/matrix.h"},
-        {"./include/stb_image.h", "include/stb_image.h"},
-        {"./include/stb_image_write.h", "include/stb_image_write.h"}
+    // Files to copy for image processing (relative to base directory)
+    const char* files_to_copy[] = {
+        "src/image.c",
+        "src/matrix.c",
+        "include/image.h",
+        "include/matrix.h",
+        "include/stb_image.h",
+        "include/stb_image_write.h"
+    };
+
+    // Get user home directory for user installation path
+    char user_base_path[MAX_PATH_LEN];
+    const char* home = getenv("HOME");
+    if (home) {
+        snprintf(user_base_path, sizeof(user_base_path), "%s/.local/share/cpb", home);
+    } else {
+        strcpy(user_base_path, ""); // Empty if HOME not found
+    }
+
+    // Search paths for image processing files
+    const char* search_base_paths[] = {
+        ".",  // Development location (current directory)
+        user_base_path,  // User installation
+        "/usr/local/share/cpb",  // System installation
+        "/opt/cpb"  // Alternative installation
     };
 
     for (int i = 0; i < 6; i++) {
-        char source_path[MAX_PATH_LEN];
         char dest_path[MAX_PATH_LEN];
+        snprintf(dest_path, sizeof(dest_path), "%s/%s", project_path, files_to_copy[i]);
 
-        snprintf(source_path, sizeof(source_path), "%s", files_to_copy[i][0]);
-        snprintf(dest_path, sizeof(dest_path), "%s/%s", project_path, files_to_copy[i][1]);
+        int file_found = 0;
 
-        if (file_exists(source_path)) {
-            char *content = read_file(source_path);
-            if (content) {
-                if (write_file(dest_path, content) == 0) {
-                    printf("  ✓ Copied %s\n", files_to_copy[i][1]);
+        // Try each search path
+        for (int j = 0; j < 4; j++) {
+            // Skip empty user path if HOME wasn't found
+            if (j == 1 && strlen(user_base_path) == 0) continue;
+
+            char source_path[MAX_PATH_LEN];
+            snprintf(source_path, sizeof(source_path), "%s/%s", search_base_paths[j], files_to_copy[i]);
+
+            if (file_exists(source_path)) {
+                char *content = read_file(source_path);
+                if (content) {
+                    if (write_file(dest_path, content) == 0) {
+                        printf("  ✓ Copied %s\n", files_to_copy[i]);
+                        file_found = 1;
+                        free(content);
+                        break;
+                    } else {
+                        printf("  ✗ Failed to copy %s\n", files_to_copy[i]);
+                        free(content);
+                        return 1;
+                    }
                 } else {
-                    printf("  ✗ Failed to copy %s\n", files_to_copy[i][1]);
-                    free(content);
+                    printf("  ✗ Failed to read %s\n", source_path);
                     return 1;
                 }
-                free(content);
-            } else {
-                printf("  ✗ Failed to read %s\n", source_path);
-                return 1;
             }
-        } else {
-            printf("  ✗ Source file not found: %s\n", source_path);
+        }
+
+        if (!file_found) {
+            printf("  ✗ Source file not found in any location: %s\n", files_to_copy[i]);
             return 1;
         }
     }
