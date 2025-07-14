@@ -153,3 +153,119 @@ int handle_update_command(int argc, char *argv[]) {
         return 1;
     }
 }
+
+int handle_config_command(int argc, char *argv[]) {
+    if (argc < 3) {
+        printf("Usage: cpb config <subcommand>\n");
+        printf("Subcommands:\n");
+        printf("  show                    Show current configuration\n");
+        printf("  init                    Initialize default configuration\n");
+        printf("  set <key> <value>       Set a configuration value\n");
+        printf("  get <key>               Get a configuration value\n");
+        printf("  path                    Show configuration file path\n");
+        return 1;
+    }
+
+    char *subcommand = argv[2];
+    cpb_config_t* config = get_global_config();
+
+    if (strcmp(subcommand, "show") == 0) {
+        printf("CPB Configuration:\n\n");
+        printf("[General]\n");
+        printf("  min_gcc_version = %d\n", config->min_gcc_version);
+        printf("  verbose_output = %s\n", config->verbose_output ? "true" : "false");
+        printf("  skip_validation = %s\n", config->skip_validation ? "true" : "false");
+        printf("\n[Tools]\n");
+        printf("  gnuplot_path = %s\n", config->gnuplot_path);
+        printf("  pkg_config_path = %s\n", config->pkg_config_path);
+        printf("\n[Directories]\n");
+        printf("  cpb_data_dir = %s\n", config->cpb_data_dir);
+        printf("  user_config_dir = %s\n", config->user_config_dir);
+        printf("\n[GCC Paths]\n");
+        for (int i = 0; i < config->gcc_paths_count; i++) {
+            printf("  gcc_path[%d] = %s\n", i, config->gcc_paths[i]);
+        }
+        printf("\n[MPI Paths]\n");
+        for (int i = 0; i < config->mpi_paths_count; i++) {
+            printf("  mpi_path[%d] = %s\n", i, config->mpi_paths[i]);
+        }
+        return 0;
+    }
+
+    if (strcmp(subcommand, "init") == 0) {
+        printf("Initializing default configuration...\n");
+        init_default_config(config);
+        if (save_config(config) == 0) {
+            printf("Default configuration saved successfully.\n");
+        }
+        return 0;
+    }
+
+    if (strcmp(subcommand, "path") == 0) {
+        printf("Configuration file: %s\n", get_config_file_path());
+        printf("Configuration directory: %s\n", get_config_dir_path());
+        return 0;
+    }
+
+    if (strcmp(subcommand, "set") == 0) {
+        if (argc < 5) {
+            printf("Usage: cpb config set <key> <value>\n");
+            return 1;
+        }
+
+        char *key = argv[3];
+        char *value = argv[4];
+
+        if (strcmp(key, "min_gcc_version") == 0) {
+            config->min_gcc_version = atoi(value);
+        } else if (strcmp(key, "verbose_output") == 0) {
+            config->verbose_output = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+        } else if (strcmp(key, "skip_validation") == 0) {
+            config->skip_validation = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+        } else if (strcmp(key, "gnuplot_path") == 0) {
+            strncpy(config->gnuplot_path, value, MAX_CONFIG_VALUE_LEN - 1);
+        } else if (strcmp(key, "pkg_config_path") == 0) {
+            strncpy(config->pkg_config_path, value, MAX_CONFIG_VALUE_LEN - 1);
+        } else if (strcmp(key, "cpb_data_dir") == 0) {
+            strncpy(config->cpb_data_dir, value, MAX_CONFIG_VALUE_LEN - 1);
+        } else {
+            printf("Unknown configuration key: %s\n", key);
+            return 1;
+        }
+
+        if (save_config(config) == 0) {
+            printf("Configuration updated: %s = %s\n", key, value);
+        }
+        return 0;
+    }
+
+    if (strcmp(subcommand, "get") == 0) {
+        if (argc < 4) {
+            printf("Usage: cpb config get <key>\n");
+            return 1;
+        }
+
+        char *key = argv[3];
+
+        if (strcmp(key, "min_gcc_version") == 0) {
+            printf("%d\n", config->min_gcc_version);
+        } else if (strcmp(key, "verbose_output") == 0) {
+            printf("%s\n", config->verbose_output ? "true" : "false");
+        } else if (strcmp(key, "skip_validation") == 0) {
+            printf("%s\n", config->skip_validation ? "true" : "false");
+        } else if (strcmp(key, "gnuplot_path") == 0) {
+            printf("%s\n", config->gnuplot_path);
+        } else if (strcmp(key, "pkg_config_path") == 0) {
+            printf("%s\n", config->pkg_config_path);
+        } else if (strcmp(key, "cpb_data_dir") == 0) {
+            printf("%s\n", config->cpb_data_dir);
+        } else {
+            printf("Unknown configuration key: %s\n", key);
+            return 1;
+        }
+        return 0;
+    }
+
+    printf("Unknown config subcommand: %s\n", subcommand);
+    return 1;
+}

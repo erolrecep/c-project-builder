@@ -23,6 +23,8 @@ int main(int argc, char *argv[]) {
         return handle_clean_command(argc, argv);
     } else if (strcmp(argv[1], "update") == 0) {
         return handle_update_command(argc, argv);
+    } else if (strcmp(argv[1], "config") == 0) {
+        return handle_config_command(argc, argv);
     } else if (strcmp(argv[1], "help") == 0 || strcmp(argv[1], "--help") == 0) {
         print_help();
         return 0;

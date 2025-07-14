@@ -13,6 +13,8 @@
 #define MAX_PATH_LEN 1024
 #define MAX_NAME_LEN 256
 #define MAX_TEMPLATES 10
+#define MAX_CONFIG_PATHS 10
+#define MAX_CONFIG_VALUE_LEN 512
 
 // Template types
 typedef enum {
@@ -28,6 +30,41 @@ typedef enum {
     TEMPLATE_DATA_SCIENCE,
     TEMPLATE_UNKNOWN
 } template_type_t;
+
+// Configuration structure
+typedef struct {
+    // Compiler paths
+    char gcc_paths[MAX_CONFIG_PATHS][MAX_CONFIG_VALUE_LEN];
+    int gcc_paths_count;
+    char mpi_paths[MAX_CONFIG_PATHS][MAX_CONFIG_VALUE_LEN];
+    int mpi_paths_count;
+
+    // Library paths
+    char sdl2_include_paths[MAX_CONFIG_PATHS][MAX_CONFIG_VALUE_LEN];
+    int sdl2_include_paths_count;
+    char sdl2_lib_paths[MAX_CONFIG_PATHS][MAX_CONFIG_VALUE_LEN];
+    int sdl2_lib_paths_count;
+
+    char sdl3_include_paths[MAX_CONFIG_PATHS][MAX_CONFIG_VALUE_LEN];
+    int sdl3_include_paths_count;
+    char sdl3_lib_paths[MAX_CONFIG_PATHS][MAX_CONFIG_VALUE_LEN];
+    int sdl3_lib_paths_count;
+
+    // Tool paths
+    char gnuplot_path[MAX_CONFIG_VALUE_LEN];
+    char pkg_config_path[MAX_CONFIG_VALUE_LEN];
+
+    // Data directories
+    char cpb_data_dir[MAX_CONFIG_VALUE_LEN];
+    char user_config_dir[MAX_CONFIG_VALUE_LEN];
+
+    // Minimum versions
+    int min_gcc_version;
+
+    // Flags
+    int verbose_output;
+    int skip_validation;
+} cpb_config_t;
 
 // Multiple templates structure
 typedef struct {
@@ -50,6 +87,7 @@ int handle_add_command(int argc, char *argv[]);
 int handle_run_command(int argc, char *argv[]);
 int handle_clean_command(int argc, char *argv[]);
 int handle_update_command(int argc, char *argv[]);
+int handle_config_command(int argc, char *argv[]);
 
 // Project creation functions
 int create_project(const char *project_name, template_type_t template);
@@ -98,5 +136,13 @@ int add_library(const char *library_name);
 int run_project(void);
 int clean_project(void);
 int update_makefile(void);
+
+// Configuration management
+int load_config(cpb_config_t *config);
+int save_config(const cpb_config_t *config);
+int init_default_config(cpb_config_t *config);
+char* get_config_file_path(void);
+char* get_config_dir_path(void);
+cpb_config_t* get_global_config(void);
 
 #endif // CPB_H

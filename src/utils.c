@@ -507,17 +507,22 @@ int check_gcc_version(char *compiler_path, size_t path_size) {
         "gcc-14", "gcc-13", "gcc-12", "gcc-11", "gcc-10", "gcc"
     };
 
-    // Common installation paths to check
-    const char* common_paths[] = {
-        "/usr/local/bin",
-        "/opt/homebrew/bin",
-        "/usr/bin",
-        "/opt/local/bin",
-        ""  // Empty string for PATH search
-    };
+    // Get paths from configuration
+    cpb_config_t* config = get_global_config();
+
+    // Use configured paths plus PATH search
+    const char* common_paths[MAX_CONFIG_PATHS + 1];
+    int path_count = 0;
+
+    // Add configured paths
+    for (int i = 0; i < config->gcc_paths_count && path_count < MAX_CONFIG_PATHS; i++) {
+        common_paths[path_count++] = config->gcc_paths[i];
+    }
+    // Add PATH search
+    common_paths[path_count++] = "";  // Empty string for PATH search
 
     for (int i = 0; i < 6; i++) {
-        for (int j = 0; j < 5; j++) {
+        for (int j = 0; j < path_count; j++) {
             char full_path[512];
 
             if (strlen(common_paths[j]) == 0) {
@@ -590,11 +595,12 @@ int check_gcc_version(char *compiler_path, size_t path_size) {
 }
 
 int validate_openmp_compiler(void) {
+    cpb_config_t* config = get_global_config();
     char compiler_path[256];
     int version = check_gcc_version(compiler_path, sizeof(compiler_path));
 
-    if (version < 10) {
-        printf("Error: OpenMP template requires GCC 10 or later.\n");
+    if (version < config->min_gcc_version) {
+        printf("Error: OpenMP template requires GCC %d or later.\n", config->min_gcc_version);
         printf("\nSearching for available compilers...\n");
 
         // Show what's available in common locations
@@ -679,19 +685,22 @@ int check_mpi_compiler(char *compiler_path, size_t path_size) {
         "mpicc", "mpiicc", "mpicc.openmpi", "mpicc.mpich"
     };
 
-    // Common installation paths to check
-    const char* common_paths[] = {
-        "/usr/local/bin",
-        "/opt/homebrew/bin",
-        "/usr/bin",
-        "/opt/local/bin",
-        "/opt/openmpi/bin",
-        "/opt/mpich/bin",
-        ""  // Empty string for PATH search
-    };
+    // Get paths from configuration
+    cpb_config_t* config = get_global_config();
+
+    // Use configured paths plus PATH search
+    const char* common_paths[MAX_CONFIG_PATHS + 1];
+    int path_count = 0;
+
+    // Add configured paths
+    for (int i = 0; i < config->mpi_paths_count && path_count < MAX_CONFIG_PATHS; i++) {
+        common_paths[path_count++] = config->mpi_paths[i];
+    }
+    // Add PATH search
+    common_paths[path_count++] = "";  // Empty string for PATH search
 
     for (int i = 0; i < 4; i++) {
-        for (int j = 0; j < 7; j++) {
+        for (int j = 0; j < path_count; j++) {
             char full_path[512];
 
             if (strlen(common_paths[j]) == 0) {
@@ -904,24 +913,22 @@ int validate_sdl2_installation(void) {
         printf("⚠ sdl2-config not found, checking for SDL2 headers...\n");
     }
 
-    // Check for common SDL2 installation paths
-    const char* sdl2_header_paths[] = {
-        "/usr/local/include/SDL2/SDL.h",
-        "/opt/homebrew/include/SDL2/SDL.h",
-        "/usr/include/SDL2/SDL.h"
-    };
+    // Get paths from configuration
+    cpb_config_t* config = get_global_config();
 
-    const char* sdl2_lib_paths[] = {
-        "/usr/local/lib",
-        "/opt/homebrew/lib",
-        "/usr/lib"
-    };
+    // Build header paths from configured include paths
+    char sdl2_header_paths[MAX_CONFIG_PATHS][MAX_PATH_LEN];
+    int header_count = 0;
+    for (int i = 0; i < config->sdl2_include_paths_count && header_count < MAX_CONFIG_PATHS; i++) {
+        snprintf(sdl2_header_paths[header_count], MAX_PATH_LEN, "%s/SDL2/SDL.h", config->sdl2_include_paths[i]);
+        header_count++;
+    }
 
     int found_headers = 0;
     int found_libs = 0;
 
     // Check for headers
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < header_count; i++) {
         char cmd[512];
         snprintf(cmd, sizeof(cmd), "test -f %s", sdl2_header_paths[i]);
         if (system(cmd) == 0) {
@@ -932,11 +939,11 @@ int validate_sdl2_installation(void) {
     }
 
     // Check for libraries
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < config->sdl2_lib_paths_count; i++) {
         char cmd[512];
-        snprintf(cmd, sizeof(cmd), "ls %s/libSDL2* > /dev/null 2>&1", sdl2_lib_paths[i]);
+        snprintf(cmd, sizeof(cmd), "ls %s/libSDL2* > /dev/null 2>&1", config->sdl2_lib_paths[i]);
         if (system(cmd) == 0) {
-            printf("✓ Found SDL2 libraries in %s\n", sdl2_lib_paths[i]);
+            printf("✓ Found SDL2 libraries in %s\n", config->sdl2_lib_paths[i]);
             found_libs = 1;
             break;
         }
