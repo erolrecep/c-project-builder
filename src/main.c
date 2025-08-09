@@ -137,6 +137,10 @@ void print_help() {
     printf("  • SDL2 and SDL3 cannot be used together\n");
     printf("  • HPC template includes OpenMP, MPI, and CUDA (redundant templates ignored)\n");
     printf("  • Most other templates can be combined\n\n");
+    printf("Multi-template Demo Behavior:\n");
+    printf("  • The initial demo comes from a single primary template\n");
+    printf("  • Primary selection: hpc > (openmp+mpi) > first listed template\n");
+    printf("  • Extra templates add flags/libs and may add Makefile targets (e.g., data-science adds 'demo'/'plot')\n\n");
     printf("Examples:\n");
     printf("  cpb create MyProject --template=basic\n");
     printf("  cpb create GraphicsApp --template=sdl2,image-processing\n");

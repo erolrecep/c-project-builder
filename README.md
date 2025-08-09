@@ -129,6 +129,18 @@ When combining templates, CPB automatically:
 - Resolves conflicts and duplications
 - Generates optimized build targets
 
+### Demo behavior in multi-template projects
+
+- The initial demo (what runs when you execute `./build/<ProjectName>`) comes from a single primary template.
+- Primary selection rules:
+  - If `hpc` is present, it becomes primary (contains OpenMP + MPI + CUDA)
+  - Else if both `openmp` and `mpi` are present, `hpc` behavior is used
+  - Else the primary is the first template you list (e.g., `sdl3,image-processing,data-science` → primary is `sdl3`)
+- The primary template’s demo code is generated into `src/main.c`.
+- Additional templates contribute build flags, libraries, and sometimes extra Makefile targets (e.g., `data-science` adds `make demo` and `make plot`).
+- To change the demo focus, put the desired primary template first, or customize the generated `src/main.c`.
+
+
 ## 🎯 Available Templates
 
 CPB supports multiple project templates for different use cases:
@@ -258,7 +270,7 @@ cpb create GameAnalytics --templates=sdl2,data-science,image-processing
 cpb add library utils
 # Creates: include/utils.h and src/utils.c
 
-cpb add library math_operations  
+cpb add library math_operations
 # Creates: include/math_operations.h and src/math_operations.c
 ```
 

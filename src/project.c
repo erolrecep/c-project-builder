@@ -56,75 +56,109 @@ int create_project(const char *project_name, template_type_t template) {
     if (template == TEMPLATE_DATA_SCIENCE) {
         printf("Validating Data Science requirements (GSL + libcsv + gnuplot)...\n");
 
-        // Check for GSL using brew --prefix (macOS) or pkg-config
+        // Use configured tool paths when available
+        cpb_config_t* cfg = get_global_config();
+        const char* pkg = (cfg && strlen(cfg->pkg_config_path) > 0) ? cfg->pkg_config_path : "pkg-config";
+        const char* gnu = (cfg && strlen(cfg->gnuplot_path) > 0) ? cfg->gnuplot_path : "gnuplot";
+
+        // Check for GSL using configured pkg-config or fallback
         int gsl_found = 0;
-        if (system("brew --prefix gsl > /dev/null 2>&1") == 0) {
-            printf("✓ GSL found via brew\n");
-            gsl_found = 1;
-        } else if (system("pkg-config --exists gsl 2>/dev/null") == 0) {
-            printf("✓ GSL found via pkg-config\n");
-            gsl_found = 1;
-        } else {
-            // Fallback: try compilation test
-            char gsl_test[512];
-            snprintf(gsl_test, sizeof(gsl_test),
-                    "echo '#include <gsl/gsl_statistics.h>\nint main(){return 0;}' | "
-                    "gcc -lgsl -lgslcblas -x c - -o /tmp/gsl_test 2>/dev/null && rm -f /tmp/gsl_test");
-            if (system(gsl_test) == 0) {
-                printf("✓ GSL found via compilation test\n");
+        {
+            char cmd[512];
+            snprintf(cmd, sizeof(cmd), "%s --exists gsl 2>/dev/null", pkg);
+            if (system(cmd) == 0) {
+                printf("✓ GSL found via pkg-config (%s)\n", pkg);
                 gsl_found = 1;
+            } else {
+                // Fallback: try compilation test
+                char gsl_test[512];
+                snprintf(gsl_test, sizeof(gsl_test),
+                        "echo '#include <gsl/gsl_statistics.h>\nint main(){return 0;}' | "
+                        "gcc -lgsl -lgslcblas -x c - -o /tmp/gsl_test 2>/dev/null && rm -f /tmp/gsl_test");
+                if (system(gsl_test) == 0) {
+                    printf("✓ GSL found via compilation test\n");
+                    gsl_found = 1;
+                }
             }
         }
 
         if (!gsl_found) {
-            printf("✗ GSL not found. Install with: brew install gsl (macOS) or apt install libgsl-dev (Ubuntu)\n");
+            printf("✗ GSL not found. Configure pkg_config_path or install: brew install gsl (macOS) or apt install libgsl-dev (Ubuntu)\n");
             printf("Cannot create Data Science project due to missing GSL.\n");
             return 1;
         }
 
-        // Check for libcsv using brew --prefix (macOS) or pkg-config
+        // Check for libcsv using configured pkg-config or fallback
         int csv_found = 0;
-        if (system("brew --prefix libcsv > /dev/null 2>&1") == 0) {
-            printf("✓ libcsv found via brew\n");
-            csv_found = 1;
-        } else if (system("pkg-config --exists libcsv 2>/dev/null") == 0) {
-            printf("✓ libcsv found via pkg-config\n");
-            csv_found = 1;
-        } else {
-            // Fallback: try compilation test
-            char csv_test[512];
-            snprintf(csv_test, sizeof(csv_test),
-                    "echo '#include <csv.h>\nint main(){return 0;}' | "
-                    "gcc -lcsv -x c - -o /tmp/csv_test 2>/dev/null && rm -f /tmp/csv_test");
-            if (system(csv_test) == 0) {
-                printf("✓ libcsv found via compilation test\n");
+        {
+            char cmd[512];
+            snprintf(cmd, sizeof(cmd), "%s --exists libcsv 2>/dev/null", pkg);
+            if (system(cmd) == 0) {
+                printf("✓ libcsv found via pkg-config (%s)\n", pkg);
                 csv_found = 1;
+            } else {
+                // Fallback 1: header/library presence in common locations
+                const char* inc_candidates[] = { "/opt/homebrew/include/csv.h", "/usr/local/include/csv.h", "/usr/include/csv.h" };
+                const char* lib_candidates[] = { "/opt/homebrew/lib/libcsv.dylib", "/opt/homebrew/lib/libcsv.a", "/usr/local/lib/libcsv.dylib", "/usr/local/lib/libcsv.a", "/usr/lib/libcsv.dylib", "/usr/lib/libcsv.a" };
+                int header_ok = 0, lib_ok = 0;
+                for (size_t i = 0; i < sizeof(inc_candidates)/sizeof(inc_candidates[0]); ++i) {
+                    char testcmd[512];
+                    snprintf(testcmd, sizeof(testcmd), "test -f %s", inc_candidates[i]);
+                    if (system(testcmd) == 0) { header_ok = 1; break; }
+                }
+                for (size_t i = 0; i < sizeof(lib_candidates)/sizeof(lib_candidates[0]); ++i) {
+                    char testcmd[512];
+                    snprintf(testcmd, sizeof(testcmd), "test -f %s", lib_candidates[i]);
+                    if (system(testcmd) == 0) { lib_ok = 1; break; }
+                }
+                if (header_ok && lib_ok) {
+                    printf("✓ libcsv headers and library found in standard locations\n");
+                    csv_found = 1;
+                } else {
+                    // Fallback 2: try compilation test with common include/lib paths
+                    char csv_test[1024];
+                    snprintf(csv_test, sizeof(csv_test),
+                            "echo '#include <csv.h>\nint main(){return 0;}' | "
+                            "gcc -I/opt/homebrew/include -I/usr/local/include -L/opt/homebrew/lib -L/usr/local/lib -lcsv -x c - -o /tmp/csv_test 2>/dev/null && rm -f /tmp/csv_test");
+                    if (system(csv_test) == 0) {
+                        printf("✓ libcsv found via compilation test with common paths\n");
+                        csv_found = 1;
+                    }
+                }
             }
         }
 
         if (!csv_found) {
-            printf("✗ libcsv not found. Install with: brew install libcsv (macOS) or apt install libcsv-dev (Ubuntu)\n");
+            printf("✗ libcsv not found. Configure pkg_config_path or install: brew install libcsv (macOS) or apt install libcsv-dev (Ubuntu)\n");
             printf("Cannot create Data Science project due to missing libcsv.\n");
             return 1;
         }
 
-        // Check for gnuplot binary using which
-        if (system("which gnuplot > /dev/null 2>&1") == 0) {
-            char gnuplot_path[256];
-            FILE *fp = popen("which gnuplot", "r");
-            if (fp && fgets(gnuplot_path, sizeof(gnuplot_path), fp)) {
-                // Remove newline
-                gnuplot_path[strcspn(gnuplot_path, "\n")] = 0;
-                printf("✓ gnuplot found at: %s\n", gnuplot_path);
-                pclose(fp);
+        // Check for gnuplot using configured path
+        {
+            char cmd[512];
+            snprintf(cmd, sizeof(cmd), "%s --version > /dev/null 2>&1", gnu);
+            if (system(cmd) == 0) {
+                printf("✓ gnuplot detected at configured path: %s\n", gnu);
             } else {
-                printf("✓ gnuplot detected\n");
-                if (fp) pclose(fp);
+                // Fallback to which
+                if (system("which gnuplot > /dev/null 2>&1") == 0) {
+                    char gnuplot_path[256];
+                    FILE *fp = popen("which gnuplot", "r");
+                    if (fp && fgets(gnuplot_path, sizeof(gnuplot_path), fp)) {
+                        gnuplot_path[strcspn(gnuplot_path, "\n")] = 0;
+                        printf("✓ gnuplot found at: %s\n", gnuplot_path);
+                        pclose(fp);
+                    } else {
+                        printf("✓ gnuplot detected\n");
+                        if (fp) pclose(fp);
+                    }
+                } else {
+                    printf("✗ gnuplot not found. Configure gnuplot_path or install gnuplot.\n");
+                    printf("Cannot create Data Science project due to missing gnuplot.\n");
+                    return 1;
+                }
             }
-        } else {
-            printf("✗ gnuplot not found. Install with: brew install gnuplot (macOS) or apt install gnuplot (Ubuntu)\n");
-            printf("Cannot create Data Science project due to missing gnuplot.\n");
-            return 1;
         }
 
         printf("✓ All Data Science requirements satisfied (GSL + libcsv + gnuplot)\n");

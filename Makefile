@@ -31,11 +31,14 @@ install: $(TARGET)
 	@echo "Installing CPB to /usr/local/bin..."
 	sudo cp $(TARGET) /usr/local/bin/cpb
 	sudo chmod +x /usr/local/bin/cpb
-	sudo mkdir -p /usr/local/share/cpb
+	# Install shared data with proper subdirectories
+	sudo mkdir -p /usr/local/share/cpb/src
+	sudo mkdir -p /usr/local/share/cpb/include
+	sudo mkdir -p /usr/local/share/cpb/test
 	sudo cp -r test/test-framework /usr/local/share/cpb/
-	sudo cp -r include/stb_*.h /usr/local/share/cpb/ 2>/dev/null || true
-	sudo cp -r src/image.c src/matrix.c /usr/local/share/cpb/ 2>/dev/null || true
-	sudo cp -r include/image.h include/matrix.h /usr/local/share/cpb/ 2>/dev/null || true
+	sudo cp -r include/stb_*.h /usr/local/share/cpb/include/ 2>/dev/null || true
+	sudo cp -r src/image.c src/matrix.c /usr/local/share/cpb/src/ 2>/dev/null || true
+	sudo cp -r include/image.h include/matrix.h /usr/local/share/cpb/include/ 2>/dev/null || true
 	@echo "CPB installed successfully!"
 	@echo "You can now use 'cpb' command from anywhere."
 
@@ -43,13 +46,16 @@ install: $(TARGET)
 install-user: $(TARGET)
 	@echo "Installing CPB to ~/.local/bin..."
 	mkdir -p ~/.local/bin
-	mkdir -p ~/.local/share/cpb
+	# Install shared data with proper subdirectories
+	mkdir -p ~/.local/share/cpb/src
+	mkdir -p ~/.local/share/cpb/include
+	mkdir -p ~/.local/share/cpb/test
 	cp $(TARGET) ~/.local/bin/cpb
 	chmod +x ~/.local/bin/cpb
 	cp -r test/test-framework ~/.local/share/cpb/
-	cp include/stb_*.h ~/.local/share/cpb/ 2>/dev/null || true
-	cp src/image.c src/matrix.c ~/.local/share/cpb/ 2>/dev/null || true
-	cp include/image.h include/matrix.h ~/.local/share/cpb/ 2>/dev/null || true
+	cp include/stb_*.h ~/.local/share/cpb/include/ 2>/dev/null || true
+	cp src/image.c src/matrix.c ~/.local/share/cpb/src/ 2>/dev/null || true
+	cp include/image.h include/matrix.h ~/.local/share/cpb/include/ 2>/dev/null || true
 	@echo "CPB installed successfully to user directory!"
 	@echo "Make sure ~/.local/bin is in your PATH:"
 	@echo "  echo 'export PATH=\"\$$HOME/.local/bin:\$$PATH\"' >> ~/.bashrc"
