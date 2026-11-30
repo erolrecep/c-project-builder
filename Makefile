@@ -1,122 +1,127 @@
-# Makefile for C Project Builder (CPB)
-CC = gcc
-CFLAGS = -Wall -Wextra -std=c99 -Iinclude
+# ==============================================================================
+# Makefile for C Project Builder (CPB) v2.0 — RCRE-Powered ISO C23
+# License: GNU AGPL-3.0 / Commercial
+# ==============================================================================
+
+.DEFAULT_GOAL := all
+
+CC ?= cc
+CFLAGS ?= -std=c2x -Wall -Wextra -Wpedantic -O2 -ffp-contract=off
+CFLAGS += -Iinclude -Iassets/rcre
+SAN_FLAGS ?= -std=c2x -Wall -Wextra -Wpedantic -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude -Iassets/rcre -Iassets/test-frameworks/rcre -ffp-contract=off
+CPB_LIBS = -lm -lpthread
+
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Linux)
+    CFLAGS += -D_GNU_SOURCE
+    SAN_FLAGS += -D_GNU_SOURCE
+endif
+
 SRCDIR = src
-INCDIR = include
 BUILDDIR = build
 TARGET = $(BUILDDIR)/cpb
+UNIT_BIN = $(BUILDDIR)/test_cpb_unit
 
-# Find all source files
-SOURCES = $(wildcard $(SRCDIR)/*.c)
+CORE_SOURCES = \
+	$(SRCDIR)/rcre_impl.c \
+	$(SRCDIR)/cpb_fs.c \
+	$(SRCDIR)/config.c \
+	$(SRCDIR)/registry.c \
+	$(SRCDIR)/probes.c \
+	$(SRCDIR)/makefile_gen.c \
+	$(SRCDIR)/project.c \
+	$(SRCDIR)/project_mgmt.c \
+	$(SRCDIR)/commands.c
+
+MAIN_SOURCE = $(SRCDIR)/main.c
+SOURCES = $(CORE_SOURCES) $(MAIN_SOURCE)
 OBJECTS = $(SOURCES:$(SRCDIR)/%.c=$(BUILDDIR)/%.o)
+UNIT_CORE_OBJECTS = $(CORE_SOURCES:$(SRCDIR)/%.c=$(BUILDDIR)/san_%.o)
 
-.PHONY: all clean install install-user uninstall uninstall-user test help
+RCRE_REPO ?= ../rcre
+
+.PHONY: all clean test test-unit test-e2e install install-user uninstall uninstall-user sync-rcre run help
 
 all: $(TARGET)
 
-$(TARGET): $(OBJECTS) | $(BUILDDIR)
-	$(CC) $(OBJECTS) -o $@
+$(BUILDDIR):
+	@mkdir -p $(BUILDDIR)
 
-$(BUILDDIR)/%.o: $(SRCDIR)/%.c | $(BUILDDIR)
+$(TARGET): $(OBJECTS) | $(BUILDDIR)
+	$(CC) $(OBJECTS) $(CPB_LIBS) -o $@
+
+$(BUILDDIR)/%.o: $(SRCDIR)/%.c include/cpb.h | $(BUILDDIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILDDIR):
-	mkdir -p $(BUILDDIR)
+# ASan/UBSan unit test suite (using RCRE test_framework.h)
+$(BUILDDIR)/san_%.o: $(SRCDIR)/%.c include/cpb.h | $(BUILDDIR)
+	$(CC) $(SAN_FLAGS) -c $< -o $@
+
+$(UNIT_BIN): tests/test_cpb_unit.c $(UNIT_CORE_OBJECTS) | $(BUILDDIR)
+	$(CC) $(SAN_FLAGS) tests/test_cpb_unit.c $(UNIT_CORE_OBJECTS) $(CPB_LIBS) -o $@
+
+test-unit: $(UNIT_BIN)
+	@./$(UNIT_BIN)
+
+test-e2e: $(TARGET)
+	@bash tests/run_e2e.sh ./$(TARGET)
+
+test: test-unit test-e2e
+
+# Sync RCRE amalgamation profiles, test framework, and license from sibling ../rcre
+sync-rcre:
+	@echo "Syncing RCRE profiles from $(RCRE_REPO)..."
+	@python3 $(RCRE_REPO)/scripts/amalgamate.py --profile=core --out assets/rcre/rcre_core.h
+	@python3 $(RCRE_REPO)/scripts/amalgamate.py --profile=cv   --out assets/rcre/rcre_cv.h
+	@python3 $(RCRE_REPO)/scripts/amalgamate.py --profile=ds   --out assets/rcre/rcre_ds.h
+	@python3 $(RCRE_REPO)/scripts/amalgamate.py --profile=full --out assets/rcre/rcre.h
+	@cp $(RCRE_REPO)/tests/test_framework.h assets/test-frameworks/rcre/test_framework.h
+	@cp $(RCRE_REPO)/LICENSE assets/rcre/LICENSE.RCRE
+	@echo "✓ RCRE assets synced successfully."
+
+install-user: $(TARGET)
+	@echo "Installing CPB v2.0 to ~/.local/bin and ~/.local/share/cpb..."
+	@mkdir -p ~/.local/bin ~/.local/share/cpb
+	@cp $(TARGET) ~/.local/bin/cpb
+	@chmod +x ~/.local/bin/cpb
+	@rm -rf ~/.local/share/cpb/rcre ~/.local/share/cpb/templates ~/.local/share/cpb/test-frameworks
+	@cp -r assets/rcre assets/templates assets/test-frameworks ~/.local/share/cpb/
+	@echo "✓ CPB installed to ~/.local/bin/cpb"
+	@echo "  Ensure ~/.local/bin is in your PATH."
+
+install: $(TARGET)
+	@echo "Installing CPB v2.0 system-wide to /usr/local..."
+	@sudo mkdir -p /usr/local/bin /usr/local/share/cpb
+	@sudo cp $(TARGET) /usr/local/bin/cpb
+	@sudo chmod +x /usr/local/bin/cpb
+	@sudo rm -rf /usr/local/share/cpb/rcre /usr/local/share/cpb/templates /usr/local/share/cpb/test-frameworks
+	@sudo cp -r assets/rcre assets/templates assets/test-frameworks /usr/local/share/cpb/
+	@echo "✓ CPB installed to /usr/local/bin/cpb"
+
+uninstall-user:
+	@rm -f ~/.local/bin/cpb
+	@rm -rf ~/.local/share/cpb
+	@echo "✓ Uninstalled CPB from user directory."
+
+uninstall:
+	@sudo rm -f /usr/local/bin/cpb
+	@sudo rm -rf /usr/local/share/cpb
+	@echo "✓ Uninstalled CPB from system directory."
+
+run: $(TARGET)
+	@./$(TARGET) help
 
 clean:
-	rm -rf $(BUILDDIR)
+	@rm -rf $(BUILDDIR)
 
-# Install CPB to system (requires sudo)
-install: $(TARGET)
-	@echo "Installing CPB to /usr/local/bin..."
-	sudo cp $(TARGET) /usr/local/bin/cpb
-	sudo chmod +x /usr/local/bin/cpb
-	# Install shared data with proper subdirectories
-	sudo mkdir -p /usr/local/share/cpb/src
-	sudo mkdir -p /usr/local/share/cpb/include
-	sudo mkdir -p /usr/local/share/cpb/test
-	sudo cp -r test/test-framework /usr/local/share/cpb/
-	sudo cp -r include/stb_*.h /usr/local/share/cpb/include/ 2>/dev/null || true
-	sudo cp -r src/image.c src/matrix.c /usr/local/share/cpb/src/ 2>/dev/null || true
-	sudo cp -r include/image.h include/matrix.h /usr/local/share/cpb/include/ 2>/dev/null || true
-	@echo "CPB installed successfully!"
-	@echo "You can now use 'cpb' command from anywhere."
-
-# Install CPB to user directory (no sudo required)
-install-user: $(TARGET)
-	@echo "Installing CPB to ~/.local/bin..."
-	mkdir -p ~/.local/bin
-	# Install shared data with proper subdirectories
-	mkdir -p ~/.local/share/cpb/src
-	mkdir -p ~/.local/share/cpb/include
-	mkdir -p ~/.local/share/cpb/test
-	cp $(TARGET) ~/.local/bin/cpb
-	chmod +x ~/.local/bin/cpb
-	cp -r test/test-framework ~/.local/share/cpb/
-	cp include/stb_*.h ~/.local/share/cpb/include/ 2>/dev/null || true
-	cp src/image.c src/matrix.c ~/.local/share/cpb/src/ 2>/dev/null || true
-	cp include/image.h include/matrix.h ~/.local/share/cpb/include/ 2>/dev/null || true
-	@echo "CPB installed successfully to user directory!"
-	@echo "Make sure ~/.local/bin is in your PATH:"
-	@echo "  echo 'export PATH=\"\$$HOME/.local/bin:\$$PATH\"' >> ~/.bashrc"
-	@echo "  source ~/.bashrc"
-	@echo "You can now use 'cpb' command from anywhere."
-
-# Uninstall CPB from system (requires sudo)
-uninstall:
-	@echo "Uninstalling CPB from system..."
-	sudo rm -f /usr/local/bin/cpb
-	sudo rm -rf /usr/local/share/cpb
-	@echo "CPB uninstalled successfully!"
-
-# Uninstall CPB from user directory
-uninstall-user:
-	@echo "Uninstalling CPB from user directory..."
-	rm -f ~/.local/bin/cpb
-	rm -rf ~/.local/share/cpb
-	@echo "CPB uninstalled successfully!"
-
-# Test CPB functionality
-test: $(TARGET)
-	@echo "Testing CPB functionality..."
-	@echo "Creating test project..."
-	./$(TARGET) create TestProject --template=basic
-	@echo "Testing project creation completed."
-	@echo "Cleaning up test project..."
-	rm -rf TestProject
-	@echo "Test completed successfully!"
-
-# Run CPB with help
-run: $(TARGET)
-	./$(TARGET) help
-
-# Development target - build and test
-dev: clean all test
-	@echo "Development build and test completed!"
-
-# Show help information
 help:
-	@echo "C Project Builder (CPB) - Makefile Help"
+	@echo "C Project Builder (CPB) v2.0 — Build Targets"
 	@echo ""
-	@echo "Available targets:"
-	@echo "  all           - Build CPB (default target)"
-	@echo "  clean         - Remove build directory"
-	@echo "  test          - Build and test CPB functionality"
-	@echo "  run           - Build and show CPB help"
-	@echo "  dev           - Clean, build, and test (development workflow)"
-	@echo ""
-	@echo "Installation targets:"
-	@echo "  install       - Install CPB system-wide (requires sudo)"
-	@echo "                  Installs to: /usr/local/bin/cpb"
-	@echo "                  Data files: /usr/local/share/cpb/"
-	@echo "  install-user  - Install CPB to user directory (no sudo required)"
-	@echo "                  Installs to: ~/.local/bin/cpb"
-	@echo "                  Data files: ~/.local/share/cpb/"
-	@echo "                  Note: Make sure ~/.local/bin is in your PATH"
-	@echo ""
-	@echo "Uninstallation targets:"
-	@echo "  uninstall     - Remove system-wide installation (requires sudo)"
-	@echo "  uninstall-user- Remove user installation"
-	@echo ""
-	@echo "Recommended installation (no sudo required):"
-	@echo "  make install-user"
+	@echo "  make               Build build/cpb (ISO C23, RCRE-powered)"
+	@echo "  make test          Run ASan/UBSan unit tests + full E2E template matrix"
+	@echo "  make test-unit     Run CPB C unit tests under ASan/UBSan"
+	@echo "  make test-e2e      Run E2E project creation, compile, test & update checks"
+	@echo "  make sync-rcre     Re-amalgamate core/cv/ds/full profiles from ../rcre"
+	@echo "  make install-user  Install binary & assets to ~/.local (no sudo)"
+	@echo "  make install       Install binary & assets to /usr/local (sudo)"
+	@echo "  make clean         Remove build artifacts"

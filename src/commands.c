@@ -1,284 +1,400 @@
+/**
+ * @file commands.c
+ * @brief CLI Command Parsers & Dispatchers (RCRE-backed, zero system() calls)
+ */
+
 #include "cpb.h"
 
-int handle_create_command(int argc, char *argv[]) {
-    if (argc < 3) {
-        printf("Error: Project name is required\n");
-        printf("Usage: cpb create <project_name> --template=<template>[,<template2>,...]\n");
-        printf("       cpb create <project_name> --templates=<template1>,<template2>,...\n");
-        return 1;
+#include <string.h>
+
+void print_templates_catalog(void) {
+    printf("Available CPB v%s Templates:\n\n", CPB_VERSION);
+    printf("  %-18s %-10s %s\n", "Template", "RCRE", "Description");
+    printf("  %-18s %-10s %s\n", "------------------", "----------", "------------------------------------------------------------");
+    for (int i = 0; i < TEMPLATE_COUNT; i++) {
+        const cpb_template_meta_t* m = cpb_get_template_meta((template_type_t)i);
+        if (!m) continue;
+        printf("  %-18s %-10s %s\n",
+               m->name,
+               m->uses_rcre ? cpb_rcre_profile_to_string(m->min_profile) : "none",
+               m->summary);
     }
-
-    char *project_name = argv[2];
-    template_set_t template_set = {0};
-    int use_multi_template = 0;
-
-    // Parse template options
-    for (int i = 3; i < argc; i++) {
-        if (strncmp(argv[i], "--template=", 11) == 0) {
-            // Check if it contains commas (multiple templates)
-            char *template_str = argv[i] + 11;
-            if (strchr(template_str, ',')) {
-                // Multiple templates
-                if (parse_template_list(template_str, &template_set) != 0) {
-                    return 1;
-                }
-                use_multi_template = 1;
-            } else {
-                // Single template (backward compatibility)
-                template_type_t template = parse_template(template_str);
-                if (template == TEMPLATE_UNKNOWN) {
-                    printf("Error: Unknown template '%s'\n", template_str);
-                    return 1;
-                }
-                template_set.templates[0] = template;
-                template_set.count = 1;
-                use_multi_template = 1;
-            }
-        } else if (strncmp(argv[i], "--templates=", 12) == 0) {
-            // Alternative syntax for multiple templates
-            if (parse_template_list(argv[i] + 12, &template_set) != 0) {
-                return 1;
-            }
-            use_multi_template = 1;
-        }
-    }
-
-    // Default to basic template if none specified
-    if (!use_multi_template) {
-        template_set.templates[0] = TEMPLATE_BASIC;
-        template_set.count = 1;
-    }
-
-    // Validate template compatibility
-    if (validate_template_compatibility(&template_set) != 0) {
-        return 1;
-    }
-
-    char *template_str = template_set_to_string(&template_set);
-    printf("Creating project '%s' with template(s): %s...\n",
-           project_name, template_str ? template_str : "basic");
-
-    int result;
-    if (template_set.count == 1) {
-        // Use single template function for backward compatibility
-        result = create_project(project_name, template_set.templates[0]);
-    } else {
-        // Use multi-template function
-        result = create_project_multi(project_name, &template_set);
-    }
-
-    if (template_str) free(template_str);
-    return result;
+    printf("\nCombine templates with commas: cpb create App --template=data-science,image-processing\n");
 }
 
-int handle_add_command(int argc, char *argv[]) {
+int handle_create_command(int argc, char* argv[]) {
     if (argc < 3) {
-        printf("Error: Add command requires a subcommand\n");
-        printf("Usage: \n");
-        printf("  cpb add library <library_name>\n");
-        printf("  cpb add test-file <test_name>\n");
-        printf("  cpb add test-file <test_name> --for=<library_name>\n");
+        printf("Error: Project name is required\n");
+        printf("Usage: cpb create <project_name> [--template=<t1>[,<t2>...]]\n");
+        printf("                  [--rcre=vendored|system] [--profile=core|cv|ds|full]\n");
+        printf("                  [--test=rcre|unity] [--std=c23|c99]\n");
         return 1;
     }
 
-    char *subcommand = argv[2];
+    cpb_config_t* cfg = get_global_config();
+    cpb_project_spec_t spec = {0};
+    if (!rcre_cstr_copy_bounded(spec.name, sizeof(spec.name), rcre_slice_from_cstr(argv[2]))) {
+        printf("Error: Project name too long\n");
+        return 1;
+    }
+    spec.rcre_mode = cfg->default_rcre_mode;
+    spec.rcre_profile = CPB_RCRE_PROFILE_NONE;
+    spec.profile_explicit = false;
+    spec.test_fw = cfg->default_test_fw;
+    spec.c_std = CPB_STD_C23;
 
-    if (strcmp(subcommand, "library") == 0) {
+    bool template_specified = false;
+
+    for (int i = 3; i < argc; i++) {
+        RCRE_Slice arg = rcre_slice_from_cstr(argv[i]);
+        bool stripped = false;
+        RCRE_Slice val = {0};
+
+        val = rcre_slice_strip_prefix(arg, RCRE_STR("--template="), &stripped);
+        if (stripped) {
+            RCRE_STRBUF_STACK(vbuf, 512);
+            if (!rcre_strbuf_copy(&vbuf, val) || parse_template_list(rcre_strbuf_cstr(&vbuf), &spec.templates) != 0) {
+                return 1;
+            }
+            template_specified = true;
+            continue;
+        }
+
+        val = rcre_slice_strip_prefix(arg, RCRE_STR("--templates="), &stripped);
+        if (stripped) {
+            RCRE_STRBUF_STACK(vbuf, 512);
+            if (!rcre_strbuf_copy(&vbuf, val) || parse_template_list(rcre_strbuf_cstr(&vbuf), &spec.templates) != 0) {
+                return 1;
+            }
+            template_specified = true;
+            continue;
+        }
+
+        val = rcre_slice_strip_prefix(arg, RCRE_STR("--rcre="), &stripped);
+        if (stripped) {
+            if (rcre_slice_eq(val, RCRE_STR("vendored"))) {
+                spec.rcre_mode = CPB_RCRE_MODE_VENDORED;
+            } else if (rcre_slice_eq(val, RCRE_STR("system"))) {
+                spec.rcre_mode = CPB_RCRE_MODE_SYSTEM;
+            } else {
+                printf("Error: Invalid --rcre value (expected 'vendored' or 'system')\n");
+                return 1;
+            }
+            continue;
+        }
+
+        val = rcre_slice_strip_prefix(arg, RCRE_STR("--profile="), &stripped);
+        if (stripped) {
+            RCRE_STRBUF_STACK(vbuf, 32);
+            if (!rcre_strbuf_copy(&vbuf, val)) return 1;
+            cpb_rcre_profile_t p = cpb_parse_rcre_profile(rcre_strbuf_cstr(&vbuf));
+            if (p == CPB_RCRE_PROFILE_NONE) {
+                printf("Error: Invalid --profile value (expected core, cv, ds, or full)\n");
+                return 1;
+            }
+            spec.rcre_profile = p;
+            spec.profile_explicit = true;
+            continue;
+        }
+
+        val = rcre_slice_strip_prefix(arg, RCRE_STR("--test="), &stripped);
+        if (stripped) {
+            if (rcre_slice_eq(val, RCRE_STR("rcre"))) {
+                spec.test_fw = CPB_TEST_RCRE;
+            } else if (rcre_slice_eq(val, RCRE_STR("unity"))) {
+                spec.test_fw = CPB_TEST_UNITY;
+            } else {
+                printf("Error: Invalid --test value (expected 'rcre' or 'unity')\n");
+                return 1;
+            }
+            continue;
+        }
+
+        val = rcre_slice_strip_prefix(arg, RCRE_STR("--std="), &stripped);
+        if (stripped) {
+            if (rcre_slice_eq(val, RCRE_STR("c23")) || rcre_slice_eq(val, RCRE_STR("c2x"))) {
+                spec.c_std = CPB_STD_C23;
+            } else if (rcre_slice_eq(val, RCRE_STR("c99"))) {
+                spec.c_std = CPB_STD_C99;
+            } else {
+                printf("Error: Invalid --std value (expected 'c23' or 'c99')\n");
+                return 1;
+            }
+            continue;
+        }
+
+        printf("Error: Unknown option '%s'\n", argv[i]);
+        return 1;
+    }
+
+    if (!template_specified) {
+        spec.templates.templates[0] = TEMPLATE_BASIC;
+        spec.templates.count = 1;
+    }
+
+    return create_project_from_spec(&spec);
+}
+
+int handle_add_command(int argc, char* argv[]) {
+    if (argc < 3) {
+        printf("Error: Add command requires a subcommand\n");
+        printf("Usage:\n");
+        printf("  cpb add library <library_name>\n");
+        printf("  cpb add test-file <test_name> [--for=<library_name>] [--test=rcre|unity]\n");
+        return 1;
+    }
+
+    if (strcmp(argv[2], "library") == 0) {
         if (argc < 4) {
             printf("Error: Library name is required\n");
-            printf("Usage: cpb add library <library_name>\n");
             return 1;
         }
         return add_library(argv[3]);
     }
-    else if (strcmp(subcommand, "test-file") == 0) {
+
+    if (strcmp(argv[2], "test-file") == 0) {
         if (argc < 4) {
             printf("Error: Test name is required\n");
-            printf("Usage: cpb add test-file <test_name> [--for=<library_name>]\n");
             return 1;
         }
+        const char* test_name = argv[3];
+        const char* lib_name = nullptr;
+        bool override_fw = false;
+        cpb_test_fw_t fw = CPB_TEST_RCRE;
 
-        char *test_name = argv[3];
-        char *library_name = NULL;
-
-        // Check for --for=<library_name> option
         for (int i = 4; i < argc; i++) {
-            if (strncmp(argv[i], "--for=", 6) == 0) {
-                library_name = argv[i] + 6;
-                break;
+            RCRE_Slice arg = rcre_slice_from_cstr(argv[i]);
+            bool stripped = false;
+            RCRE_Slice val = rcre_slice_strip_prefix(arg, RCRE_STR("--for="), &stripped);
+            if (stripped && val.len > 0) {
+                lib_name = argv[i] + 6;
+                continue;
             }
+            val = rcre_slice_strip_prefix(arg, RCRE_STR("--test="), &stripped);
+            if (stripped) {
+                override_fw = true;
+                if (rcre_slice_eq(val, RCRE_STR("unity"))) {
+                    fw = CPB_TEST_UNITY;
+                } else if (rcre_slice_eq(val, RCRE_STR("rcre"))) {
+                    fw = CPB_TEST_RCRE;
+                } else {
+                    printf("Error: Invalid --test value (expected 'rcre' or 'unity')\n");
+                    return 1;
+                }
+                continue;
+            }
+            printf("Error: Unknown option '%s'\n", argv[i]);
+            return 1;
         }
+        return add_test_file(test_name, lib_name, override_fw, fw);
+    }
 
-        if (library_name) {
-            return add_test_file_for_library(test_name, library_name);
-        } else {
-            return add_test_file(test_name);
-        }
-    }
-    else {
-        printf("Error: Unknown add subcommand '%s'\n", subcommand);
-        printf("Available subcommands: library, test-file\n");
-        return 1;
-    }
+    printf("Error: Unknown add subcommand '%s' (expected 'library' or 'test-file')\n", argv[2]);
+    return 1;
 }
 
-int handle_run_command(int argc, char *argv[]) {
-    (void)argc; // Suppress unused parameter warning
+int handle_run_command(int argc, char* argv[]) {
+    (void)argc;
     (void)argv;
-    
     return run_project();
 }
 
-int handle_clean_command(int argc, char *argv[]) {
-    (void)argc; // Suppress unused parameter warning
+int handle_clean_command(int argc, char* argv[]) {
+    (void)argc;
     (void)argv;
-    
     return clean_project();
 }
 
-int handle_update_command(int argc, char *argv[]) {
-    if (argc < 3) {
-        printf("Error: Update command requires a subcommand\n");
-        printf("Usage: cpb update <makefile>\n");
+int handle_update_command(int argc, char* argv[]) {
+    if (argc < 3 || strcmp(argv[2], "makefile") != 0) {
+        printf("Usage: cpb update makefile\n");
         return 1;
     }
-
-    char *subcommand = argv[2];
-    
-    if (strcmp(subcommand, "makefile") == 0) {
-        return update_makefile();
-    } else {
-        printf("Error: Unknown update subcommand '%s'\n", subcommand);
-        printf("Available subcommands: makefile\n");
-        return 1;
-    }
+    return update_makefile();
 }
 
-int handle_config_command(int argc, char *argv[]) {
+static void print_log_tail(const char* path, size_t max_lines) {
+    RCRE_Arena* arena = rcre_arena_create(512 * 1024);
+    if (!arena) return;
+
+    RCRE_Slice content = {0};
+    if (cpb_read_file(arena, path, &content) != 0 || content.len == 0) {
+        printf("No log entries found.\n");
+        rcre_arena_destroy(arena);
+        return;
+    }
+
+    /* Count total newlines and print last max_lines cleanly without shell */
+    size_t lines_found = 0;
+    size_t start = content.len;
+    while (start > 0) {
+        start--;
+        if (content.data[start] == '\n') {
+            if (start + 1 < content.len) {
+                lines_found++;
+                if (lines_found >= max_lines) {
+                    start++;
+                    break;
+                }
+            }
+        }
+    }
+
+    RCRE_Slice tail = rcre_slice_sub(content, start, content.len);
+    printf(RCRE_STR_FMT, RCRE_STR_ARG(tail));
+    rcre_arena_destroy(arena);
+}
+
+int handle_config_command(int argc, char* argv[]) {
     if (argc < 3) {
-        printf("Usage: cpb config <subcommand>\n");
-        printf("Subcommands:\n");
-        printf("  show                    Show current configuration\n");
-        printf("  init                    Initialize default configuration\n");
-        printf("  set <key> <value>       Set a configuration value\n");
-        printf("  get <key>               Get a configuration value\n");
-        printf("  path                    Show configuration file path\n");
-        printf("  log                     Show recent log entries\n");
+        printf("Usage: cpb config <show|init|set|get|path|log>\n");
         return 1;
     }
 
-    char *subcommand = argv[2];
-    cpb_config_t* config = get_global_config();
+    const char* sub = argv[2];
+    cpb_config_t* cfg = get_global_config();
 
-    if (strcmp(subcommand, "show") == 0) {
-        printf("CPB Configuration:\n\n");
+    if (strcmp(sub, "show") == 0) {
+        printf("CPB v%s Configuration:\n\n", CPB_VERSION);
         printf("[General]\n");
-        printf("  min_gcc_version = %d\n", config->min_gcc_version);
-        printf("  verbose_output = %s\n", config->verbose_output ? "true" : "false");
-        printf("  skip_validation = %s\n", config->skip_validation ? "true" : "false");
-        printf("\n[Tools]\n");
-        printf("  gnuplot_path = %s\n", config->gnuplot_path);
-        printf("  pkg_config_path = %s\n", config->pkg_config_path);
-        printf("\n[Directories]\n");
-        printf("  cpb_data_dir = %s\n", config->cpb_data_dir);
-        printf("  user_config_dir = %s\n", config->user_config_dir);
-        printf("\n[GCC Paths]\n");
-        for (int i = 0; i < config->gcc_paths_count; i++) {
-            printf("  gcc_path[%d] = %s\n", i, config->gcc_paths[i]);
-        }
-        printf("\n[MPI Paths]\n");
-        for (int i = 0; i < config->mpi_paths_count; i++) {
-            printf("  mpi_path[%d] = %s\n", i, config->mpi_paths[i]);
-        }
+        printf("  min_gcc_version   = %d\n", cfg->min_gcc_version);
+        printf("  verbose_output    = %s\n", cfg->verbose_output ? "true" : "false");
+        printf("  skip_validation   = %s\n", cfg->skip_validation ? "true" : "false");
+        printf("  default_rcre_mode = %s\n", cpb_rcre_mode_to_string(cfg->default_rcre_mode));
+        printf("  default_test_fw   = %s\n\n", cpb_test_fw_to_string(cfg->default_test_fw));
+        printf("[Tools]\n");
+        printf("  gnuplot_path      = %s\n", cfg->gnuplot_path);
+        printf("  pkg_config_path   = %s\n\n", cfg->pkg_config_path);
+        printf("[Directories]\n");
+        printf("  cpb_data_dir      = %s\n", cfg->cpb_data_dir);
+        printf("  rcre_prefix       = %s\n", cfg->rcre_prefix[0] ? cfg->rcre_prefix : "(auto / pkg-config)");
+        printf("  user_config_dir   = %s\n", cfg->user_config_dir);
         return 0;
     }
 
-    if (strcmp(subcommand, "init") == 0) {
-        printf("Initializing default configuration...\n");
-        init_default_config(config);
-        if (save_config(config) == 0) {
-            printf("Default configuration saved successfully.\n");
+    if (strcmp(sub, "init") == 0) {
+        (void)init_default_config(cfg);
+        if (save_config(cfg) != 0) {
+            printf("Error: Failed to save default configuration\n");
+            return 1;
         }
+        printf("✓ Default configuration saved to %s\n", get_config_file_path());
         return 0;
     }
 
-    if (strcmp(subcommand, "path") == 0) {
+    if (strcmp(sub, "path") == 0) {
         printf("Configuration file: %s\n", get_config_file_path());
-        printf("Configuration directory: %s\n", get_config_dir_path());
-        printf("Log file: %s\n", get_log_file_path());
+        printf("Configuration dir:  %s\n", get_config_dir_path());
+        printf("Log file:           %s\n", get_log_file_path());
         return 0;
     }
 
-    if (strcmp(subcommand, "log") == 0) {
-        char* log_file = get_log_file_path();
-        printf("Recent log entries from: %s\n\n", log_file);
-
-        // Show last 20 lines of the log file
-        char cmd[MAX_PATH_LEN + 20];
-        snprintf(cmd, sizeof(cmd), "tail -20 '%s' 2>/dev/null || echo 'No log entries found'", log_file);
-        system(cmd);
+    if (strcmp(sub, "log") == 0) {
+        const char* log_file = get_log_file_path();
+        printf("Recent log entries (%s):\n\n", log_file);
+        print_log_tail(log_file, 20);
         return 0;
     }
 
-    if (strcmp(subcommand, "set") == 0) {
+    if (strcmp(sub, "set") == 0) {
         if (argc < 5) {
             printf("Usage: cpb config set <key> <value>\n");
             return 1;
         }
-
-        char *key = argv[3];
-        char *value = argv[4];
+        const char* key = argv[3];
+        RCRE_Slice val = rcre_slice_from_cstr(argv[4]);
 
         if (strcmp(key, "min_gcc_version") == 0) {
-            config->min_gcc_version = atoi(value);
+            int64_t v = 0;
+            if (!rcre_slice_parse_i64(val, &v) || v < 1 || v > 99) {
+                printf("Error: min_gcc_version must be an integer between 1 and 99\n");
+                return 1;
+            }
+            cfg->min_gcc_version = (int)v;
         } else if (strcmp(key, "verbose_output") == 0) {
-            config->verbose_output = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+            bool b = false;
+            if (!rcre_slice_parse_bool(val, &b)) {
+                printf("Error: verbose_output expects true/false or 1/0\n");
+                return 1;
+            }
+            cfg->verbose_output = b;
         } else if (strcmp(key, "skip_validation") == 0) {
-            config->skip_validation = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+            bool b = false;
+            if (!rcre_slice_parse_bool(val, &b)) {
+                printf("Error: skip_validation expects true/false or 1/0\n");
+                return 1;
+            }
+            cfg->skip_validation = b;
+        } else if (strcmp(key, "default_rcre_mode") == 0) {
+            if (rcre_slice_eq(val, RCRE_STR("system"))) {
+                cfg->default_rcre_mode = CPB_RCRE_MODE_SYSTEM;
+            } else if (rcre_slice_eq(val, RCRE_STR("vendored"))) {
+                cfg->default_rcre_mode = CPB_RCRE_MODE_VENDORED;
+            } else {
+                printf("Error: default_rcre_mode expects 'vendored' or 'system'\n");
+                return 1;
+            }
+        } else if (strcmp(key, "default_test_fw") == 0) {
+            if (rcre_slice_eq(val, RCRE_STR("unity"))) {
+                cfg->default_test_fw = CPB_TEST_UNITY;
+            } else if (rcre_slice_eq(val, RCRE_STR("rcre"))) {
+                cfg->default_test_fw = CPB_TEST_RCRE;
+            } else {
+                printf("Error: default_test_fw expects 'rcre' or 'unity'\n");
+                return 1;
+            }
         } else if (strcmp(key, "gnuplot_path") == 0) {
-            strncpy(config->gnuplot_path, value, MAX_CONFIG_VALUE_LEN - 1);
+            (void)rcre_cstr_copy_bounded(cfg->gnuplot_path, sizeof(cfg->gnuplot_path), val);
         } else if (strcmp(key, "pkg_config_path") == 0) {
-            strncpy(config->pkg_config_path, value, MAX_CONFIG_VALUE_LEN - 1);
+            (void)rcre_cstr_copy_bounded(cfg->pkg_config_path, sizeof(cfg->pkg_config_path), val);
         } else if (strcmp(key, "cpb_data_dir") == 0) {
-            strncpy(config->cpb_data_dir, value, MAX_CONFIG_VALUE_LEN - 1);
+            (void)rcre_cstr_copy_bounded(cfg->cpb_data_dir, sizeof(cfg->cpb_data_dir), val);
+        } else if (strcmp(key, "rcre_prefix") == 0) {
+            (void)rcre_cstr_copy_bounded(cfg->rcre_prefix, sizeof(cfg->rcre_prefix), val);
         } else {
-            printf("Unknown configuration key: %s\n", key);
+            printf("Error: Unknown configuration key '%s'\n", key);
             return 1;
         }
 
-        if (save_config(config) == 0) {
-            printf("Configuration updated: %s = %s\n", key, value);
+        if (save_config(cfg) != 0) {
+            printf("Error: Failed to write configuration\n");
+            return 1;
         }
+        printf("✓ Updated %s = %s\n", key, argv[4]);
         return 0;
     }
 
-    if (strcmp(subcommand, "get") == 0) {
+    if (strcmp(sub, "get") == 0) {
         if (argc < 4) {
             printf("Usage: cpb config get <key>\n");
             return 1;
         }
-
-        char *key = argv[3];
-
+        const char* key = argv[3];
         if (strcmp(key, "min_gcc_version") == 0) {
-            printf("%d\n", config->min_gcc_version);
+            printf("%d\n", cfg->min_gcc_version);
         } else if (strcmp(key, "verbose_output") == 0) {
-            printf("%s\n", config->verbose_output ? "true" : "false");
+            printf("%s\n", cfg->verbose_output ? "true" : "false");
         } else if (strcmp(key, "skip_validation") == 0) {
-            printf("%s\n", config->skip_validation ? "true" : "false");
+            printf("%s\n", cfg->skip_validation ? "true" : "false");
+        } else if (strcmp(key, "default_rcre_mode") == 0) {
+            printf("%s\n", cpb_rcre_mode_to_string(cfg->default_rcre_mode));
+        } else if (strcmp(key, "default_test_fw") == 0) {
+            printf("%s\n", cpb_test_fw_to_string(cfg->default_test_fw));
         } else if (strcmp(key, "gnuplot_path") == 0) {
-            printf("%s\n", config->gnuplot_path);
+            printf("%s\n", cfg->gnuplot_path);
         } else if (strcmp(key, "pkg_config_path") == 0) {
-            printf("%s\n", config->pkg_config_path);
+            printf("%s\n", cfg->pkg_config_path);
         } else if (strcmp(key, "cpb_data_dir") == 0) {
-            printf("%s\n", config->cpb_data_dir);
+            printf("%s\n", cfg->cpb_data_dir);
+        } else if (strcmp(key, "rcre_prefix") == 0) {
+            printf("%s\n", cfg->rcre_prefix);
         } else {
-            printf("Unknown configuration key: %s\n", key);
+            printf("Error: Unknown configuration key '%s'\n", key);
             return 1;
         }
         return 0;
     }
 
-    printf("Unknown config subcommand: %s\n", subcommand);
+    printf("Error: Unknown config subcommand '%s'\n", sub);
     return 1;
 }

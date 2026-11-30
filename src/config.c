@@ -1,426 +1,411 @@
 /**
  * @file config.c
- * @brief Configuration and Logging System Implementation
- * @author CPB Development Team
- * @version 1.0
- * @date 2025
+ * @brief Fully-Wired INI Configuration & Latched Logging System (RCRE-backed)
  *
- * This file implements the configuration management and logging systems for CPB.
- *
- * Configuration System Features:
- * - INI-style configuration file format
- * - Automatic default configuration generation
- * - User-specific configuration directory (~/.config/cpb/)
- * - Configurable compiler and library paths
- * - Runtime configuration modification via CLI
- *
- * Logging System Features:
- * - Multiple log levels (DEBUG, INFO, WARNING, ERROR)
- * - Timestamped log entries
- * - Automatic log file creation and management
- * - Thread-safe logging operations
- * - Configurable log file location
- *
- * The configuration file is stored at ~/.config/cpb/config.ini and the
- * log file is stored at ~/.config/cpb/cpb.log. Both are created automatically
- * if they don't exist.
+ * Uses RCRE_Arena, RCRE_StrBuf, RCRE_StrBuilder, RCRE_SplitIter, and localtime_r().
+ * Every exposed config key is persisted, parsed, displayed, and honored at runtime.
  */
 
 #include "cpb.h"
-#include <sys/stat.h>
-#include <pwd.h>
+
 #include <stdarg.h>
+#include <string.h>
 #include <time.h>
 
-/**
- * @defgroup ConfigGlobals Global Configuration Management
- * @brief Global configuration instance and access functions
- * @{
- */
-
-/** @brief Global configuration instance (singleton pattern) */
 static cpb_config_t g_config = {0};
+static bool         g_config_loaded = false;
 
-/** @brief Flag indicating whether configuration has been loaded */
-static int g_config_loaded = 0;
+static FILE* g_log_file = nullptr;
+static bool  g_logging_initialized = false;
+static bool  g_logging_failed = false;
 
-/**
- * @brief Get the global configuration instance
- * @return Pointer to the global configuration structure
- *
- * This function implements a singleton pattern for configuration access.
- * On first call, it initializes default configuration and loads user
- * configuration from file. Subsequent calls return the cached instance.
- *
- * The configuration is automatically loaded from ~/.config/cpb/config.ini
- * if it exists, otherwise default values are used.
- */
-cpb_config_t* get_global_config(void) {
-    if (!g_config_loaded) {
-        init_default_config(&g_config);
-        load_config(&g_config);
-        g_config_loaded = 1;
-    }
-    return &g_config;
+void reset_global_config_cache(void) {
+    g_config_loaded = false;
 }
 
-/** @} */ // end of ConfigGlobals group
-
-// Get configuration directory path
-char* get_config_dir_path(void) {
+const char* get_config_dir_path(void) {
     static char config_dir[MAX_PATH_LEN];
-    
+    RCRE_StrBuf sb = RCRE_STRBUF_WRAP(config_dir);
     const char* home = getenv("HOME");
-    if (home) {
-        snprintf(config_dir, sizeof(config_dir), "%s/.config/cpb", home);
+    if (home && home[0] != '\0') {
+        (void)rcre_strbuf_fmt(&sb, "%s/.config/cpb", home);
     } else {
-        // Fallback to current directory
-        strcpy(config_dir, ".cpb");
+        (void)rcre_strbuf_copy(&sb, RCRE_STR(".cpb"));
     }
-    
     return config_dir;
 }
 
-// Get configuration file path
-char* get_config_file_path(void) {
+const char* get_config_file_path(void) {
     static char config_file[MAX_PATH_LEN];
-    char* config_dir = get_config_dir_path();
-    
-    snprintf(config_file, sizeof(config_file), "%s/config.ini", config_dir);
+    RCRE_StrBuf sb = RCRE_STRBUF_WRAP(config_file);
+    (void)rcre_strbuf_fmt(&sb, "%s/config.ini", get_config_dir_path());
     return config_file;
 }
 
-// Initialize default configuration
-int init_default_config(cpb_config_t *config) {
+const char* get_log_file_path(void) {
+    static char log_file[MAX_PATH_LEN];
+    RCRE_StrBuf sb = RCRE_STRBUF_WRAP(log_file);
+    (void)rcre_strbuf_fmt(&sb, "%s/cpb.log", get_config_dir_path());
+    return log_file;
+}
+
+static void copy_path_list(char dst[MAX_CONFIG_PATHS][MAX_CONFIG_VALUE_LEN],
+                           int* out_count,
+                           const char* const* src,
+                           int count) {
+    int n = (count < MAX_CONFIG_PATHS) ? count : MAX_CONFIG_PATHS;
+    *out_count = n;
+    for (int i = 0; i < n; i++) {
+        (void)rcre_cstr_copy_bounded(dst[i], MAX_CONFIG_VALUE_LEN, rcre_slice_from_cstr(src[i]));
+    }
+}
+
+static void parse_colon_path_list(RCRE_Slice value,
+                                  char dst[MAX_CONFIG_PATHS][MAX_CONFIG_VALUE_LEN],
+                                  int* out_count) {
+    *out_count = 0;
+    RCRE_SplitIter it = rcre_split_byte_init(value, ':');
+    RCRE_Slice tok = {0};
+    while (rcre_split_next(&it, &tok) && *out_count < MAX_CONFIG_PATHS) {
+        tok = rcre_slice_trim_left_ascii(rcre_slice_trim_right_ascii(tok));
+        if (tok.len == 0) continue;
+        if (rcre_cstr_copy_bounded(dst[*out_count], MAX_CONFIG_VALUE_LEN, tok)) {
+            (*out_count)++;
+        }
+    }
+}
+
+static void append_colon_path_list(RCRE_StrBuilder* sb,
+                                   const char* key,
+                                   const char paths[MAX_CONFIG_PATHS][MAX_CONFIG_VALUE_LEN],
+                                   int count) {
+    (void)rcre_sb_append_fmt(sb, "%s=", key);
+    for (int i = 0; i < count; i++) {
+        if (i > 0) (void)rcre_sb_append_slice(sb, RCRE_STR(":"));
+        (void)rcre_sb_append_slice(sb, rcre_slice_from_cstr(paths[i]));
+    }
+    (void)rcre_sb_append_slice(sb, RCRE_STR("\n"));
+}
+
+int init_default_config(cpb_config_t* config) {
     if (!config) return 1;
-    
-    // Clear the structure
-    memset(config, 0, sizeof(cpb_config_t));
-    
-    // Default GCC paths
-    const char* default_gcc_paths[] = {
+    memset(config, 0, sizeof(*config));
+
+    const char* default_gcc[] = {
+        "/opt/homebrew/bin",
         "/usr/local/bin",
-        "/opt/homebrew/bin", 
         "/usr/bin",
         "/opt/local/bin"
     };
-    
-    config->gcc_paths_count = 4;
-    for (int i = 0; i < 4; i++) {
-        strncpy(config->gcc_paths[i], default_gcc_paths[i], MAX_CONFIG_VALUE_LEN - 1);
-    }
-    
-    // Default MPI paths
-    const char* default_mpi_paths[] = {
-        "/usr/local/bin",
+    copy_path_list(config->gcc_paths, &config->gcc_paths_count, default_gcc, 4);
+
+    const char* default_mpi[] = {
         "/opt/homebrew/bin",
+        "/usr/local/bin",
         "/usr/bin",
         "/opt/local/bin",
         "/opt/openmpi/bin",
         "/opt/mpich/bin"
     };
-    
-    config->mpi_paths_count = 6;
-    for (int i = 0; i < 6; i++) {
-        strncpy(config->mpi_paths[i], default_mpi_paths[i], MAX_CONFIG_VALUE_LEN - 1);
-    }
-    
-    // Default SDL2 include paths
-    const char* default_sdl2_include[] = {
-        "/usr/local/include",
+    copy_path_list(config->mpi_paths, &config->mpi_paths_count, default_mpi, 6);
+
+    const char* default_inc[] = {
         "/opt/homebrew/include",
+        "/usr/local/include",
         "/usr/include"
     };
-    
-    config->sdl2_include_paths_count = 3;
-    for (int i = 0; i < 3; i++) {
-        strncpy(config->sdl2_include_paths[i], default_sdl2_include[i], MAX_CONFIG_VALUE_LEN - 1);
-    }
-    
-    // Default SDL2 library paths
-    const char* default_sdl2_lib[] = {
-        "/usr/local/lib",
+    const char* default_lib[] = {
         "/opt/homebrew/lib",
+        "/usr/local/lib",
         "/usr/lib"
     };
-    
-    config->sdl2_lib_paths_count = 3;
-    for (int i = 0; i < 3; i++) {
-        strncpy(config->sdl2_lib_paths[i], default_sdl2_lib[i], MAX_CONFIG_VALUE_LEN - 1);
-    }
-    
-    // Default SDL3 paths (same as SDL2 for now)
-    config->sdl3_include_paths_count = 3;
-    for (int i = 0; i < 3; i++) {
-        strncpy(config->sdl3_include_paths[i], default_sdl2_include[i], MAX_CONFIG_VALUE_LEN - 1);
-    }
-    
-    config->sdl3_lib_paths_count = 3;
-    for (int i = 0; i < 3; i++) {
-        strncpy(config->sdl3_lib_paths[i], default_sdl2_lib[i], MAX_CONFIG_VALUE_LEN - 1);
-    }
-    
-    // Default tool paths
-    strcpy(config->gnuplot_path, "gnuplot");
-    strcpy(config->pkg_config_path, "pkg-config");
-    
-    // Default data directories
+    copy_path_list(config->sdl2_include_paths, &config->sdl2_include_paths_count, default_inc, 3);
+    copy_path_list(config->sdl2_lib_paths, &config->sdl2_lib_paths_count, default_lib, 3);
+    copy_path_list(config->sdl3_include_paths, &config->sdl3_include_paths_count, default_inc, 3);
+    copy_path_list(config->sdl3_lib_paths, &config->sdl3_lib_paths_count, default_lib, 3);
+
+    (void)rcre_cstr_copy_bounded(config->gnuplot_path, sizeof(config->gnuplot_path), RCRE_STR("gnuplot"));
+    (void)rcre_cstr_copy_bounded(config->pkg_config_path, sizeof(config->pkg_config_path), RCRE_STR("pkg-config"));
+    (void)rcre_cstr_copy_bounded(config->rcre_prefix, sizeof(config->rcre_prefix), RCRE_STR(""));
+
     const char* home = getenv("HOME");
-    if (home) {
-        snprintf(config->cpb_data_dir, sizeof(config->cpb_data_dir), "%s/.local/share/cpb", home);
-        snprintf(config->user_config_dir, sizeof(config->user_config_dir), "%s/.config/cpb", home);
+    if (home && home[0] != '\0') {
+        RCRE_StrBuf data_sb = RCRE_STRBUF_WRAP(config->cpb_data_dir);
+        (void)rcre_strbuf_fmt(&data_sb, "%s/.local/share/cpb", home);
+        RCRE_StrBuf cfg_sb = RCRE_STRBUF_WRAP(config->user_config_dir);
+        (void)rcre_strbuf_fmt(&cfg_sb, "%s/.config/cpb", home);
     } else {
-        strcpy(config->cpb_data_dir, "/usr/local/share/cpb");
-        strcpy(config->user_config_dir, ".cpb");
+        (void)rcre_cstr_copy_bounded(config->cpb_data_dir, sizeof(config->cpb_data_dir), RCRE_STR("/usr/local/share/cpb"));
+        (void)rcre_cstr_copy_bounded(config->user_config_dir, sizeof(config->user_config_dir), RCRE_STR(".cpb"));
     }
-    
-    // Default settings
-    config->min_gcc_version = 10;
-    config->verbose_output = 0;
-    config->skip_validation = 0;
-    
+
+    config->min_gcc_version = 13;
+    config->verbose_output = false;
+    config->skip_validation = false;
+    config->default_rcre_mode = CPB_RCRE_MODE_VENDORED;
+    config->default_test_fw = CPB_TEST_RCRE;
     return 0;
 }
 
-// Simple INI-style configuration parser
-static int parse_config_line(const char* line, cpb_config_t* config) {
-    if (!line || !config || line[0] == '#' || line[0] == '\0') {
-        return 0; // Skip comments and empty lines
+static void parse_config_line(RCRE_Slice line, cpb_config_t* config) {
+    line = rcre_slice_trim_left_ascii(rcre_slice_trim_right_ascii(line));
+    if (line.len == 0 || line.data[0] == '#' || line.data[0] == '[') {
+        return;
     }
-    
-    char key[256], value[MAX_CONFIG_VALUE_LEN];
-    if (sscanf(line, "%255[^=]=%511[^\n]", key, value) != 2) {
-        return 0; // Invalid format
+
+    size_t eq_pos = rcre_slice_find(line, RCRE_STR("="));
+    if (eq_pos == RCRE_NPOS || eq_pos == 0) {
+        return;
     }
-    
-    // Trim whitespace
-    char* key_end = key + strlen(key) - 1;
-    while (key_end > key && (*key_end == ' ' || *key_end == '\t')) {
-        *key_end-- = '\0';
+
+    RCRE_Slice key = rcre_slice_trim_right_ascii(rcre_slice_sub(line, 0, eq_pos));
+    RCRE_Slice val = rcre_slice_trim_left_ascii(rcre_slice_sub(line, eq_pos + 1, line.len));
+
+    if (rcre_slice_eq(key, RCRE_STR("min_gcc_version"))) {
+        int64_t parsed = 0;
+        if (rcre_slice_parse_i64(val, &parsed) && parsed >= 1 && parsed <= 99) {
+            config->min_gcc_version = (int)parsed;
+        }
+    } else if (rcre_slice_eq(key, RCRE_STR("verbose_output"))) {
+        bool b = false;
+        if (rcre_slice_parse_bool(val, &b)) config->verbose_output = b;
+    } else if (rcre_slice_eq(key, RCRE_STR("skip_validation"))) {
+        bool b = false;
+        if (rcre_slice_parse_bool(val, &b)) config->skip_validation = b;
+    } else if (rcre_slice_eq(key, RCRE_STR("default_rcre_mode"))) {
+        if (rcre_slice_eq(val, RCRE_STR("system"))) {
+            config->default_rcre_mode = CPB_RCRE_MODE_SYSTEM;
+        } else if (rcre_slice_eq(val, RCRE_STR("vendored"))) {
+            config->default_rcre_mode = CPB_RCRE_MODE_VENDORED;
+        }
+    } else if (rcre_slice_eq(key, RCRE_STR("default_test_fw"))) {
+        if (rcre_slice_eq(val, RCRE_STR("unity"))) {
+            config->default_test_fw = CPB_TEST_UNITY;
+        } else if (rcre_slice_eq(val, RCRE_STR("rcre"))) {
+            config->default_test_fw = CPB_TEST_RCRE;
+        }
+    } else if (rcre_slice_eq(key, RCRE_STR("gnuplot_path"))) {
+        (void)rcre_cstr_copy_bounded(config->gnuplot_path, sizeof(config->gnuplot_path), val);
+    } else if (rcre_slice_eq(key, RCRE_STR("pkg_config_path"))) {
+        (void)rcre_cstr_copy_bounded(config->pkg_config_path, sizeof(config->pkg_config_path), val);
+    } else if (rcre_slice_eq(key, RCRE_STR("cpb_data_dir"))) {
+        (void)rcre_cstr_copy_bounded(config->cpb_data_dir, sizeof(config->cpb_data_dir), val);
+    } else if (rcre_slice_eq(key, RCRE_STR("rcre_prefix"))) {
+        (void)rcre_cstr_copy_bounded(config->rcre_prefix, sizeof(config->rcre_prefix), val);
+    } else if (rcre_slice_eq(key, RCRE_STR("gcc_paths"))) {
+        parse_colon_path_list(val, config->gcc_paths, &config->gcc_paths_count);
+    } else if (rcre_slice_eq(key, RCRE_STR("mpi_paths"))) {
+        parse_colon_path_list(val, config->mpi_paths, &config->mpi_paths_count);
+    } else if (rcre_slice_eq(key, RCRE_STR("sdl2_include_paths"))) {
+        parse_colon_path_list(val, config->sdl2_include_paths, &config->sdl2_include_paths_count);
+    } else if (rcre_slice_eq(key, RCRE_STR("sdl2_lib_paths"))) {
+        parse_colon_path_list(val, config->sdl2_lib_paths, &config->sdl2_lib_paths_count);
+    } else if (rcre_slice_eq(key, RCRE_STR("sdl3_include_paths"))) {
+        parse_colon_path_list(val, config->sdl3_include_paths, &config->sdl3_include_paths_count);
+    } else if (rcre_slice_eq(key, RCRE_STR("sdl3_lib_paths"))) {
+        parse_colon_path_list(val, config->sdl3_lib_paths, &config->sdl3_lib_paths_count);
     }
-    
-    char* value_start = value;
-    while (*value_start == ' ' || *value_start == '\t') value_start++;
-    
-    // Parse different configuration options
-    if (strcmp(key, "min_gcc_version") == 0) {
-        config->min_gcc_version = atoi(value_start);
-    } else if (strcmp(key, "verbose_output") == 0) {
-        config->verbose_output = (strcmp(value_start, "true") == 0 || strcmp(value_start, "1") == 0);
-    } else if (strcmp(key, "skip_validation") == 0) {
-        config->skip_validation = (strcmp(value_start, "true") == 0 || strcmp(value_start, "1") == 0);
-    } else if (strcmp(key, "gnuplot_path") == 0) {
-        strncpy(config->gnuplot_path, value_start, MAX_CONFIG_VALUE_LEN - 1);
-    } else if (strcmp(key, "pkg_config_path") == 0) {
-        strncpy(config->pkg_config_path, value_start, MAX_CONFIG_VALUE_LEN - 1);
-    } else if (strcmp(key, "cpb_data_dir") == 0) {
-        strncpy(config->cpb_data_dir, value_start, MAX_CONFIG_VALUE_LEN - 1);
-    }
-    // Add more configuration options as needed
-    
-    return 0;
 }
 
-// Load configuration from file
-int load_config(cpb_config_t *config) {
-    if (!config) return 1;
-    
-    char* config_file = get_config_file_path();
-    FILE* fp = fopen(config_file, "r");
-    
-    if (!fp) {
-        // Config file doesn't exist, use defaults
-        return 0;
+int load_config_from_path(cpb_config_t* config, const char* path) {
+    if (!config || !path) return 1;
+    if (!cpb_is_regular_file(path)) {
+        return 0; /* Missing config file is normal; keep defaults */
     }
-    
-    char line[1024];
-    while (fgets(line, sizeof(line), fp)) {
-        // Remove newline
-        char* newline = strchr(line, '\n');
-        if (newline) *newline = '\0';
-        
+
+    RCRE_Arena* arena = rcre_arena_create(64 * 1024);
+    if (!arena) return 1;
+
+    RCRE_Slice content = {0};
+    if (cpb_read_file(arena, path, &content) != 0) {
+        rcre_arena_destroy(arena);
+        return 1;
+    }
+
+    RCRE_Slice cursor = content;
+    RCRE_Slice line = {0};
+    while (rcre_split_line_next(&cursor, &line)) {
         parse_config_line(line, config);
     }
-    
-    fclose(fp);
+
+    rcre_arena_destroy(arena);
     return 0;
 }
 
-// Save configuration to file
-int save_config(const cpb_config_t *config) {
-    if (!config) return 1;
-    
-    char* config_dir = get_config_dir_path();
-    char* config_file = get_config_file_path();
-    
-    // Create config directory if it doesn't exist
-    if (create_directory(config_dir) != 0) {
-        printf("Warning: Failed to create config directory: %s\n", config_dir);
-        return 1;
-    }
-    
-    FILE* fp = fopen(config_file, "w");
-    if (!fp) {
-        printf("Error: Failed to create config file: %s\n", config_file);
-        return 1;
-    }
-    
-    fprintf(fp, "# CPB Configuration File\n");
-    fprintf(fp, "# Generated automatically - edit with caution\n\n");
-    
-    fprintf(fp, "[General]\n");
-    fprintf(fp, "min_gcc_version=%d\n", config->min_gcc_version);
-    fprintf(fp, "verbose_output=%s\n", config->verbose_output ? "true" : "false");
-    fprintf(fp, "skip_validation=%s\n", config->skip_validation ? "true" : "false");
-    fprintf(fp, "\n");
-    
-    fprintf(fp, "[Tools]\n");
-    fprintf(fp, "gnuplot_path=%s\n", config->gnuplot_path);
-    fprintf(fp, "pkg_config_path=%s\n", config->pkg_config_path);
-    fprintf(fp, "\n");
-    
-    fprintf(fp, "[Directories]\n");
-    fprintf(fp, "cpb_data_dir=%s\n", config->cpb_data_dir);
-    fprintf(fp, "\n");
-    
-    fclose(fp);
-    
-    printf("Configuration saved to: %s\n", config_file);
-    return 0;
+int load_config(cpb_config_t* config) {
+    return load_config_from_path(config, get_config_file_path());
 }
 
-// Logging system implementation
-static FILE* g_log_file = NULL;
-static int g_logging_initialized = 0;
+int save_config_to_path(const cpb_config_t* config, const char* path) {
+    if (!config || !path) return 1;
 
-// Get log file path
-char* get_log_file_path(void) {
-    static char log_file[MAX_PATH_LEN];
-    char* config_dir = get_config_dir_path();
+    RCRE_Slice dir_slice = rcre_path_dirname(rcre_slice_from_cstr(path));
+    if (dir_slice.len > 0) {
+        RCRE_STRBUF_STACK(dir_buf, MAX_PATH_LEN);
+        if (!rcre_strbuf_copy(&dir_buf, dir_slice) || cpb_mkdir_p(rcre_strbuf_cstr(&dir_buf)) != 0) {
+            return 1;
+        }
+    }
 
-    snprintf(log_file, sizeof(log_file), "%s/cpb.log", config_dir);
-    return log_file;
+    RCRE_Arena* arena = rcre_arena_create(32 * 1024);
+    if (!arena) return 1;
+
+    RCRE_StrBuilder sb = rcre_sb_init(arena, 8192);
+    (void)rcre_sb_append_slice(&sb, RCRE_STR(
+        "# C Project Builder (CPB) Configuration File\n"
+        "# Managed via 'cpb config set <key> <value>'\n\n"
+        "[General]\n"));
+    (void)rcre_sb_append_fmt(&sb, "min_gcc_version=%d\n", config->min_gcc_version);
+    (void)rcre_sb_append_fmt(&sb, "verbose_output=%s\n", config->verbose_output ? "true" : "false");
+    (void)rcre_sb_append_fmt(&sb, "skip_validation=%s\n", config->skip_validation ? "true" : "false");
+    (void)rcre_sb_append_fmt(&sb, "default_rcre_mode=%s\n", cpb_rcre_mode_to_string(config->default_rcre_mode));
+    (void)rcre_sb_append_fmt(&sb, "default_test_fw=%s\n\n", cpb_test_fw_to_string(config->default_test_fw));
+
+    (void)rcre_sb_append_slice(&sb, RCRE_STR("[Tools]\n"));
+    (void)rcre_sb_append_fmt(&sb, "gnuplot_path=%s\n", config->gnuplot_path);
+    (void)rcre_sb_append_fmt(&sb, "pkg_config_path=%s\n\n", config->pkg_config_path);
+
+    (void)rcre_sb_append_slice(&sb, RCRE_STR("[Directories]\n"));
+    (void)rcre_sb_append_fmt(&sb, "cpb_data_dir=%s\n", config->cpb_data_dir);
+    (void)rcre_sb_append_fmt(&sb, "rcre_prefix=%s\n\n", config->rcre_prefix);
+
+    (void)rcre_sb_append_slice(&sb, RCRE_STR("[SearchPaths]\n"));
+    append_colon_path_list(&sb, "gcc_paths", config->gcc_paths, config->gcc_paths_count);
+    append_colon_path_list(&sb, "mpi_paths", config->mpi_paths, config->mpi_paths_count);
+    append_colon_path_list(&sb, "sdl2_include_paths", config->sdl2_include_paths, config->sdl2_include_paths_count);
+    append_colon_path_list(&sb, "sdl2_lib_paths", config->sdl2_lib_paths, config->sdl2_lib_paths_count);
+    append_colon_path_list(&sb, "sdl3_include_paths", config->sdl3_include_paths, config->sdl3_include_paths_count);
+    append_colon_path_list(&sb, "sdl3_lib_paths", config->sdl3_lib_paths, config->sdl3_lib_paths_count);
+
+    int rc = cpb_write_file(path, rcre_sb_to_slice(&sb));
+    rcre_arena_destroy(arena);
+    return rc;
 }
 
-// Initialize logging system
+int save_config(const cpb_config_t* config) {
+    return save_config_to_path(config, get_config_file_path());
+}
+
+cpb_config_t* get_global_config(void) {
+    if (!g_config_loaded) {
+        (void)init_default_config(&g_config);
+        (void)load_config(&g_config);
+        g_config_loaded = true;
+    }
+    return &g_config;
+}
+
+/* ========================================================================= */
+/* Logging (recursive mkdir_p, localtime_r, latched failure guard)           */
+/* ========================================================================= */
+
+static void format_timestamp(char* buf, size_t cap) {
+    time_t now = time(nullptr);
+    struct tm tm_buf;
+    if (localtime_r(&now, &tm_buf) != nullptr) {
+        (void)strftime(buf, cap, "%Y-%m-%d %H:%M:%S", &tm_buf);
+    } else {
+        (void)rcre_cstr_copy_bounded(buf, cap, RCRE_STR("0000-00-00 00:00:00"));
+    }
+}
+
+static const char* log_level_label(log_level_t level) {
+    switch (level) {
+        case LOG_DEBUG:   return "DEBUG";
+        case LOG_INFO:    return "INFO";
+        case LOG_WARNING: return "WARN";
+        case LOG_ERROR:   return "ERROR";
+        default:          return "INFO";
+    }
+}
+
 int init_logging(void) {
-    if (g_logging_initialized) {
-        return 0; // Already initialized
-    }
+    if (g_logging_initialized) return 0;
+    if (g_logging_failed) return 1;
 
-    char* config_dir = get_config_dir_path();
-    char* log_file = get_log_file_path();
+    const char* config_dir = get_config_dir_path();
+    const char* log_file = get_log_file_path();
 
-    // Create config directory if it doesn't exist
-    if (create_directory(config_dir) != 0) {
-        // If we can't create the directory, log to stderr
-        fprintf(stderr, "Warning: Failed to create config directory for logging: %s\n", config_dir);
+    if (cpb_mkdir_p(config_dir) != 0) {
+        g_logging_failed = true;
+        fprintf(stderr, "Warning: Could not create log directory '%s' (logging disabled)\n", config_dir);
         return 1;
     }
 
-    // Open log file in append mode
     g_log_file = fopen(log_file, "a");
     if (!g_log_file) {
-        fprintf(stderr, "Warning: Failed to open log file: %s\n", log_file);
+        g_logging_failed = true;
+        fprintf(stderr, "Warning: Could not open log file '%s' (logging disabled)\n", log_file);
         return 1;
     }
 
-    g_logging_initialized = 1;
-
-    // Log initialization
-    log_info("CPB logging system initialized");
-    log_info("Log file: %s", log_file);
-
+    g_logging_initialized = true;
+    log_info("CPB v%s session started", CPB_VERSION);
     return 0;
 }
 
-// Cleanup logging system
 void cleanup_logging(void) {
     if (g_log_file) {
-        log_info("CPB logging system shutting down");
+        log_info("CPB session finished");
         fclose(g_log_file);
-        g_log_file = NULL;
+        g_log_file = nullptr;
     }
-    g_logging_initialized = 0;
+    g_logging_initialized = false;
+    g_logging_failed = false;
 }
 
-// Get current timestamp string
-static void get_timestamp(char* buffer, size_t size) {
-    time_t now = time(NULL);
-    struct tm* tm_info = localtime(&now);
-    strftime(buffer, size, "%Y-%m-%d %H:%M:%S", tm_info);
-}
+static void log_vmessage(log_level_t level, const char* format, va_list args) {
+    if (!g_logging_initialized && !g_logging_failed) {
+        (void)init_logging();
+    }
 
-// Get log level string
-static const char* get_log_level_string(log_level_t level) {
-    switch (level) {
-        case LOG_DEBUG: return "DEBUG";
-        case LOG_INFO: return "INFO";
-        case LOG_WARNING: return "WARN";
-        case LOG_ERROR: return "ERROR";
-        default: return "UNKNOWN";
+    RCRE_STRBUF_STACK(msg_buf, 1024);
+    (void)rcre_strbuf_vfmt(&msg_buf, format, args);
+
+    if (g_log_file) {
+        char ts[32];
+        format_timestamp(ts, sizeof(ts));
+        fprintf(g_log_file, "[%s] [%s] %s\n", ts, log_level_label(level), rcre_strbuf_cstr(&msg_buf));
+        fflush(g_log_file);
+    }
+
+    /* Honor verbose_output config setting cleanly */
+    if (g_config_loaded && g_config.verbose_output && level != LOG_DEBUG) {
+        fprintf(stderr, "[cpb:%s] %s\n", log_level_label(level), rcre_strbuf_cstr(&msg_buf));
     }
 }
 
-// Core logging function
 void log_message(log_level_t level, const char* format, ...) {
-    if (!g_logging_initialized) {
-        init_logging(); // Auto-initialize if not done
-    }
-
-    if (!g_log_file) {
-        return; // Can't log if file isn't open
-    }
-
-    char timestamp[64];
-    get_timestamp(timestamp, sizeof(timestamp));
-
-    // Write timestamp and log level
-    fprintf(g_log_file, "[%s] [%s] ", timestamp, get_log_level_string(level));
-
-    // Write the actual message
     va_list args;
     va_start(args, format);
-    vfprintf(g_log_file, format, args);
+    log_vmessage(level, format, args);
     va_end(args);
-
-    fprintf(g_log_file, "\n");
-    fflush(g_log_file); // Ensure immediate write
 }
 
-// Convenience logging functions
 void log_debug(const char* format, ...) {
     va_list args;
     va_start(args, format);
-    char buffer[1024];
-    vsnprintf(buffer, sizeof(buffer), format, args);
+    log_vmessage(LOG_DEBUG, format, args);
     va_end(args);
-    log_message(LOG_DEBUG, "%s", buffer);
 }
 
 void log_info(const char* format, ...) {
     va_list args;
     va_start(args, format);
-    char buffer[1024];
-    vsnprintf(buffer, sizeof(buffer), format, args);
+    log_vmessage(LOG_INFO, format, args);
     va_end(args);
-    log_message(LOG_INFO, "%s", buffer);
 }
 
 void log_warning(const char* format, ...) {
     va_list args;
     va_start(args, format);
-    char buffer[1024];
-    vsnprintf(buffer, sizeof(buffer), format, args);
+    log_vmessage(LOG_WARNING, format, args);
     va_end(args);
-    log_message(LOG_WARNING, "%s", buffer);
 }
 
 void log_error(const char* format, ...) {
     va_list args;
     va_start(args, format);
-    char buffer[1024];
-    vsnprintf(buffer, sizeof(buffer), format, args);
+    log_vmessage(LOG_ERROR, format, args);
     va_end(args);
-    log_message(LOG_ERROR, "%s", buffer);
 }
