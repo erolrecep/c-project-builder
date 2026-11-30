@@ -83,7 +83,19 @@ void print_help(void) {
     printf("  --profile=core|cv|ds|full      Override RCRE single-header profile size\n");
     printf("  --test=rcre|unity              Test library: RCRE test_framework.h (default) or Unity\n");
     printf("  --std=c23|c99                  C standard (default: c23; c99 for non-RCRE templates)\n\n");
-    printf("Examples:\n");
+    printf("Available Templates:\n");
+    printf("  %-18s %-10s %s\n", "Template", "RCRE", "Description");
+    printf("  %-18s %-10s %s\n", "------------------", "----------", "------------------------------------------------------------");
+    for (int i = 0; i < TEMPLATE_COUNT; i++) {
+        const cpb_template_meta_t* m = cpb_get_template_meta((template_type_t)i);
+        if (!m) continue;
+        printf("  %-18s %-10s %s\n",
+               m->name,
+               m->uses_rcre ? cpb_rcre_profile_to_string(m->min_profile) : "none",
+               m->summary);
+    }
+    printf("\nExamples:\n");
+    printf("  cpb create MyRcreApp --template=rcre\n");
     printf("  cpb create MyAnalytics --template=data-science\n");
     printf("  cpb create VisionLab --template=image-processing --rcre=vendored\n");
     printf("  cpb create HybridDSCV --template=data-science,image-processing --rcre=system\n");

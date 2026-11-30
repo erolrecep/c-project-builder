@@ -3,7 +3,7 @@
 # License: GNU AGPL-3.0 / Commercial
 # ==============================================================================
 
-.DEFAULT_GOAL := all
+.DEFAULT_GOAL := help
 
 CC ?= cc
 CFLAGS ?= -std=c2x -Wall -Wextra -Wpedantic -O2 -ffp-contract=off
@@ -115,13 +115,23 @@ clean:
 	@rm -rf $(BUILDDIR)
 
 help:
-	@echo "C Project Builder (CPB) v2.0 — Build Targets"
+	@echo "C Project Builder (CPB) v2.0 — Available Make Commands"
 	@echo ""
-	@echo "  make               Build build/cpb (ISO C23, RCRE-powered)"
-	@echo "  make test          Run ASan/UBSan unit tests + full E2E template matrix"
-	@echo "  make test-unit     Run CPB C unit tests under ASan/UBSan"
-	@echo "  make test-e2e      Run E2E project creation, compile, test & update checks"
-	@echo "  make sync-rcre     Re-amalgamate core/cv/ds/full profiles from ../rcre"
-	@echo "  make install-user  Install binary & assets to ~/.local (no sudo)"
-	@echo "  make install       Install binary & assets to /usr/local (sudo)"
-	@echo "  make clean         Remove build artifacts"
+	@echo "Build & Run:"
+	@echo "  make                 Show this help message (default)"
+	@echo "  make all             Build build/cpb (ISO C23, RCRE-powered)"
+	@echo "  make run             Build and display 'cpb help'"
+	@echo "  make clean           Remove build artifacts"
+	@echo ""
+	@echo "Testing & Sync:"
+	@echo "  make test            Run ASan/UBSan unit tests + full E2E template matrix"
+	@echo "  make test-unit       Run CPB C unit tests under ASan/UBSan"
+	@echo "  make test-e2e        Run E2E project creation, compile, test & update checks"
+	@echo "  make sync-rcre       Re-amalgamate core/cv/ds/full profiles from ../rcre"
+	@echo ""
+	@echo "Installation:"
+	@echo "  make install-user    Install binary & assets to ~/.local (no sudo)"
+	@echo "  make uninstall-user  Remove user installation from ~/.local"
+	@echo "  make install         Install binary & assets to /usr/local (sudo)"
+	@echo "  make uninstall       Remove system installation from /usr/local"
+	@echo "  make help            Show this help message"
