@@ -1,438 +1,566 @@
+/**
+ * @file project.c
+ * @brief Unified Project Scaffolding, Asset Copy, Library & Test Generation
+ *
+ * Uses one unified pipeline for single-template and multi-template creation,
+ * supports RCRE vendored (isolated src/rcre_impl.c) & system modes, supports
+ * RCRE test_framework.h (default) & Unity (--test=unity), and rolls back
+ * partial directories on failure.
+ */
+
 #include "cpb.h"
 
-int create_project(const char *project_name, template_type_t template) {
-    log_info("Creating project '%s' with template '%s'", project_name, template_to_string(template));
+#include <ctype.h>
+#include <string.h>
 
-    char project_path[MAX_PATH_LEN];
-    snprintf(project_path, sizeof(project_path), "./%s", project_name);
-
-    // Check if project already exists
-    if (file_exists(project_path)) {
-        log_error("Project '%s' already exists at path: %s", project_name, project_path);
-        printf("Error: Project '%s' already exists\n", project_name);
-        return 1;
+static int validate_project_dependencies(const cpb_project_spec_t* spec) {
+    cpb_config_t* cfg = get_global_config();
+    if (cfg->skip_validation) {
+        log_warning("Skipping dependency validation (skip_validation=true)");
+        return 0;
     }
 
-    // Validate compiler requirements for specific templates
-    if (template == TEMPLATE_OPENMP || template == TEMPLATE_HPC) {
-        log_info("Validating OpenMP compiler for template: %s", template_to_string(template));
-        if (!validate_openmp_compiler()) {
-            log_error("OpenMP compiler validation failed for project '%s'", project_name);
-            printf("Cannot create OpenMP project due to compiler requirements.\n");
-            return 1;
-        }
-        log_info("OpenMP compiler validation successful");
+    for (int i = 0; i < spec->templates.count; i++) {
+        const cpb_template_meta_t* m = cpb_get_template_meta(spec->templates.templates[i]);
+        if (!m) continue;
+        if (m->requires_openmp && !cpb_validate_openmp()) return 1;
+        if (m->requires_mpi && !cpb_validate_mpi())       return 1;
+        if (m->requires_sdl2 && !cpb_validate_sdl2())     return 1;
+        if (m->requires_sdl3 && !cpb_validate_sdl3())     return 1;
+        if (m->requires_cuda && !cpb_validate_cuda())     return 1;
     }
 
-    if (template == TEMPLATE_MPI || template == TEMPLATE_HPC) {
-        if (!validate_mpi_compiler()) {
-            printf("Cannot create MPI project due to compiler requirements.\n");
-            return 1;
-        }
-    }
-
-    // For HPC template, validate all parallel programming requirements
-    if (template == TEMPLATE_HPC) {
-        printf("Validating HPC requirements (OpenMP + MPI + pthreads)...\n");
-
-        // Check for pthreads (usually available on Unix systems)
-        char pthread_test[512];
-        snprintf(pthread_test, sizeof(pthread_test),
-                "echo '#include <pthread.h>\nint main(){pthread_t t;return 0;}' | "
-                "gcc -pthread -x c - -o /tmp/pthread_test 2>/dev/null && rm -f /tmp/pthread_test");
-
-        if (system(pthread_test) == 0) {
-            printf("✓ pthreads support detected\n");
+    cpb_rcre_profile_t prof = cpb_resolve_rcre_profile(spec);
+    if (prof != CPB_RCRE_PROFILE_NONE && spec->rcre_mode == CPB_RCRE_MODE_SYSTEM) {
+        char cf[256], ld[256];
+        if (!cpb_probe_system_rcre(cf, sizeof(cf), ld, sizeof(ld))) {
+            printf("Warning: System RCRE library (pkg-config rcre / librcre.a) not detected.\n");
+            printf("         Build will look under RCRE_HOME or /usr/local. Configure via:\n");
+            printf("         cpb config set rcre_prefix /path/to/rcre\n");
         } else {
-            printf("✗ pthreads support not found\n");
-            printf("Cannot create HPC project due to missing pthreads support.\n");
-            return 1;
-        }
-
-        printf("✓ All HPC requirements satisfied (OpenMP + MPI + pthreads)\n");
-    }
-
-    // For Data Science template, validate required libraries
-    if (template == TEMPLATE_DATA_SCIENCE) {
-        printf("Validating Data Science requirements (GSL + libcsv + gnuplot)...\n");
-
-        // Use configured tool paths when available
-        cpb_config_t* cfg = get_global_config();
-        const char* pkg = (cfg && strlen(cfg->pkg_config_path) > 0) ? cfg->pkg_config_path : "pkg-config";
-        const char* gnu = (cfg && strlen(cfg->gnuplot_path) > 0) ? cfg->gnuplot_path : "gnuplot";
-
-        // Check for GSL using configured pkg-config or fallback
-        int gsl_found = 0;
-        {
-            char cmd[512];
-            snprintf(cmd, sizeof(cmd), "%s --exists gsl 2>/dev/null", pkg);
-            if (system(cmd) == 0) {
-                printf("✓ GSL found via pkg-config (%s)\n", pkg);
-                gsl_found = 1;
-            } else {
-                // Fallback: try compilation test
-                char gsl_test[512];
-                snprintf(gsl_test, sizeof(gsl_test),
-                        "echo '#include <gsl/gsl_statistics.h>\nint main(){return 0;}' | "
-                        "gcc -lgsl -lgslcblas -x c - -o /tmp/gsl_test 2>/dev/null && rm -f /tmp/gsl_test");
-                if (system(gsl_test) == 0) {
-                    printf("✓ GSL found via compilation test\n");
-                    gsl_found = 1;
-                }
-            }
-        }
-
-        if (!gsl_found) {
-            printf("✗ GSL not found. Configure pkg_config_path or install: brew install gsl (macOS) or apt install libgsl-dev (Ubuntu)\n");
-            printf("Cannot create Data Science project due to missing GSL.\n");
-            return 1;
-        }
-
-        // Check for libcsv using configured pkg-config or fallback
-        int csv_found = 0;
-        {
-            char cmd[512];
-            snprintf(cmd, sizeof(cmd), "%s --exists libcsv 2>/dev/null", pkg);
-            if (system(cmd) == 0) {
-                printf("✓ libcsv found via pkg-config (%s)\n", pkg);
-                csv_found = 1;
-            } else {
-                // Fallback 1: header/library presence in common locations
-                const char* inc_candidates[] = { "/opt/homebrew/include/csv.h", "/usr/local/include/csv.h", "/usr/include/csv.h" };
-                const char* lib_candidates[] = { "/opt/homebrew/lib/libcsv.dylib", "/opt/homebrew/lib/libcsv.a", "/usr/local/lib/libcsv.dylib", "/usr/local/lib/libcsv.a", "/usr/lib/libcsv.dylib", "/usr/lib/libcsv.a" };
-                int header_ok = 0, lib_ok = 0;
-                for (size_t i = 0; i < sizeof(inc_candidates)/sizeof(inc_candidates[0]); ++i) {
-                    char testcmd[512];
-                    snprintf(testcmd, sizeof(testcmd), "test -f %s", inc_candidates[i]);
-                    if (system(testcmd) == 0) { header_ok = 1; break; }
-                }
-                for (size_t i = 0; i < sizeof(lib_candidates)/sizeof(lib_candidates[0]); ++i) {
-                    char testcmd[512];
-                    snprintf(testcmd, sizeof(testcmd), "test -f %s", lib_candidates[i]);
-                    if (system(testcmd) == 0) { lib_ok = 1; break; }
-                }
-                if (header_ok && lib_ok) {
-                    printf("✓ libcsv headers and library found in standard locations\n");
-                    csv_found = 1;
-                } else {
-                    // Fallback 2: try compilation test with common include/lib paths
-                    char csv_test[1024];
-                    snprintf(csv_test, sizeof(csv_test),
-                            "echo '#include <csv.h>\nint main(){return 0;}' | "
-                            "gcc -I/opt/homebrew/include -I/usr/local/include -L/opt/homebrew/lib -L/usr/local/lib -lcsv -x c - -o /tmp/csv_test 2>/dev/null && rm -f /tmp/csv_test");
-                    if (system(csv_test) == 0) {
-                        printf("✓ libcsv found via compilation test with common paths\n");
-                        csv_found = 1;
-                    }
-                }
-            }
-        }
-
-        if (!csv_found) {
-            printf("✗ libcsv not found. Configure pkg_config_path or install: brew install libcsv (macOS) or apt install libcsv-dev (Ubuntu)\n");
-            printf("Cannot create Data Science project due to missing libcsv.\n");
-            return 1;
-        }
-
-        // Check for gnuplot using configured path
-        {
-            char cmd[512];
-            snprintf(cmd, sizeof(cmd), "%s --version > /dev/null 2>&1", gnu);
-            if (system(cmd) == 0) {
-                printf("✓ gnuplot detected at configured path: %s\n", gnu);
-            } else {
-                // Fallback to which
-                if (system("which gnuplot > /dev/null 2>&1") == 0) {
-                    char gnuplot_path[256];
-                    FILE *fp = popen("which gnuplot", "r");
-                    if (fp && fgets(gnuplot_path, sizeof(gnuplot_path), fp)) {
-                        gnuplot_path[strcspn(gnuplot_path, "\n")] = 0;
-                        printf("✓ gnuplot found at: %s\n", gnuplot_path);
-                        pclose(fp);
-                    } else {
-                        printf("✓ gnuplot detected\n");
-                        if (fp) pclose(fp);
-                    }
-                } else {
-                    printf("✗ gnuplot not found. Configure gnuplot_path or install gnuplot.\n");
-                    printf("Cannot create Data Science project due to missing gnuplot.\n");
-                    return 1;
-                }
-            }
-        }
-
-        printf("✓ All Data Science requirements satisfied (GSL + libcsv + gnuplot)\n");
-    }
-
-    if (template == TEMPLATE_COMPUTER_VISION || template == TEMPLATE_SDL2) {
-        if (!validate_sdl2_installation()) {
-            printf("Cannot create SDL2/Computer Vision project due to SDL2 requirements.\n");
-            return 1;
+            printf("✓ System RCRE library detected (%s)\n", ld);
         }
     }
-
-    if (template == TEMPLATE_SDL3) {
-        if (!validate_sdl3_installation()) {
-            printf("Cannot create SDL3 project due to SDL3 requirements.\n");
-            return 1;
-        }
-    }
-
-    // Create project directory
-    if (create_directory(project_path) != 0) {
-        printf("Error: Failed to create project directory\n");
-        return 1;
-    }
-
-    // Create directory structure
-    if (create_directory_structure(project_path) != 0) {
-        printf("Error: Failed to create directory structure\n");
-        return 1;
-    }
-
-    // Generate files
-    if (generate_makefile(project_path, template) != 0) {
-        printf("Error: Failed to generate Makefile\n");
-        return 1;
-    }
-
-    if (generate_main_file(project_path, template) != 0) {
-        printf("Error: Failed to generate main.c\n");
-        return 1;
-    }
-
-    if (generate_readme(project_path, project_name, template) != 0) {
-        printf("Error: Failed to generate README.md\n");
-        return 1;
-    }
-
-    // Copy Unity test framework
-    if (copy_test_framework(project_path) != 0) {
-        printf("Warning: Failed to copy test framework\n");
-        // Don't fail the entire project creation for this
-    }
-
-    // Copy image processing files if needed
-    if (template == TEMPLATE_IMAGE_PROCESSING || template == TEMPLATE_COMPUTER_VISION) {
-        if (copy_image_processing_files(project_path) != 0) {
-            printf("Error: Failed to copy image processing files\n");
-            return 1;
-        }
-    }
-
-    log_info("Project '%s' created successfully with template '%s'", project_name, template_to_string(template));
-    printf("Project '%s' created successfully!\n", project_name);
-    printf("Directory structure:\n");
-    printf("  %s/\n", project_name);
-    printf("  ├── README.md\n");
-    printf("  ├── Makefile\n");
-    printf("  ├── src/\n");
-    printf("  │   └── main.c\n");
-    printf("  ├── include/\n");
-    printf("  ├── test/\n");
-    printf("  └── build/\n");
-    printf("\nTo get started:\n");
-    printf("  cd %s\n", project_name);
-    printf("  make\n");
-    printf("  ./build/%s\n", project_name);
 
     return 0;
 }
 
-int create_project_multi(const char *project_name, template_set_t *template_set) {
-    if (!template_set || template_set->count == 0) {
-        printf("Error: No templates specified\n");
+static int install_test_framework(const char* project_path, cpb_test_fw_t fw) {
+    RCRE_STRBUF_STACK(dest_dir, MAX_PATH_LEN);
+    if (!rcre_strbuf_fmt(&dest_dir, "%s/test/test-framework", project_path) ||
+        cpb_mkdir_p(rcre_strbuf_cstr(&dest_dir)) != 0) {
         return 1;
     }
 
-    char project_path[MAX_PATH_LEN];
-    snprintf(project_path, sizeof(project_path), "./%s", project_name);
-
-    // Check if project already exists
-    if (file_exists(project_path)) {
-        printf("Error: Project '%s' already exists\n", project_name);
-        return 1;
-    }
-
-    // Validate all template requirements
-    for (int i = 0; i < template_set->count; i++) {
-        template_type_t template = template_set->templates[i];
-
-        if ((template == TEMPLATE_OPENMP || template == TEMPLATE_HPC) &&
-            !has_template(template_set, TEMPLATE_HPC)) {
-            if (!validate_openmp_compiler()) {
-                printf("Cannot create project with OpenMP template due to compiler requirements.\n");
-                return 1;
-            }
-        }
-
-        if ((template == TEMPLATE_MPI || template == TEMPLATE_HPC) &&
-            !has_template(template_set, TEMPLATE_HPC)) {
-            if (!validate_mpi_compiler()) {
-                printf("Cannot create project with MPI template due to compiler requirements.\n");
-                return 1;
-            }
-        }
-
-        if (template == TEMPLATE_HPC) {
-            printf("Validating HPC requirements (OpenMP + MPI + pthreads)...\n");
-
-            if (!validate_openmp_compiler() || !validate_mpi_compiler()) {
-                return 1;
-            }
-
-            // Check for pthreads
-            char pthread_test[512];
-            snprintf(pthread_test, sizeof(pthread_test),
-                    "echo '#include <pthread.h>\nint main(){pthread_t t;return 0;}' | "
-                    "gcc -pthread -x c - -o /tmp/pthread_test 2>/dev/null && rm -f /tmp/pthread_test");
-
-            if (system(pthread_test) == 0) {
-                printf("✓ pthreads support detected\n");
-            } else {
-                printf("✗ pthreads support not found\n");
-                printf("Cannot create HPC project due to missing pthreads support.\n");
-                return 1;
-            }
-            printf("✓ All HPC requirements satisfied (OpenMP + MPI + pthreads)\n");
-        }
-
-        if (template == TEMPLATE_CUDA || template == TEMPLATE_HPC) {
-            // CUDA validation would go here
-            printf("Note: CUDA template requires NVIDIA CUDA toolkit\n");
-        }
-
-        if (template == TEMPLATE_DATA_SCIENCE) {
-            printf("Note: Data science template requires GSL and gnuplot\n");
-        }
-
-        if ((template == TEMPLATE_COMPUTER_VISION || template == TEMPLATE_SDL2) &&
-            !has_template(template_set, TEMPLATE_SDL3)) {
-            if (!validate_sdl2_installation()) {
-                printf("Cannot create project with SDL2 template due to SDL2 requirements.\n");
-                return 1;
-            }
-        }
-
-        if (template == TEMPLATE_SDL3) {
-            if (!validate_sdl3_installation()) {
-                printf("Cannot create project with SDL3 template due to SDL3 requirements.\n");
-                return 1;
-            }
-        }
-    }
-
-    // Create project directory and structure
-    if (create_directory(project_path) != 0) {
-        printf("Error: Failed to create project directory\n");
-        return 1;
-    }
-
-    if (create_directory_structure(project_path) != 0) {
-        printf("Error: Failed to create directory structure\n");
-        return 1;
-    }
-
-    // Generate files based on combined templates
-    if (generate_makefile_multi(project_path, project_name, template_set) != 0) {
-        printf("Error: Failed to generate Makefile\n");
-        return 1;
-    }
-
-    if (generate_main_file_multi(project_path, template_set) != 0) {
-        printf("Error: Failed to generate main.c\n");
-        return 1;
-    }
-
-    if (generate_readme_multi(project_path, project_name, template_set) != 0) {
-        printf("Error: Failed to generate README.md\n");
-        return 1;
-    }
-
-    // Copy Unity test framework
-    if (copy_test_framework(project_path) != 0) {
-        printf("Warning: Failed to copy test framework\n");
-    }
-
-    // Copy additional files based on templates
-    if (has_template(template_set, TEMPLATE_IMAGE_PROCESSING) ||
-        has_template(template_set, TEMPLATE_COMPUTER_VISION)) {
-        if (copy_image_processing_files(project_path) != 0) {
-            printf("Error: Failed to copy image processing files\n");
+    if (fw == CPB_TEST_RCRE) {
+        char src[MAX_PATH_LEN];
+        if (cpb_resolve_asset_path("test-frameworks/rcre/test_framework.h", src, sizeof(src)) != 0) {
+            printf("Error: RCRE test_framework.h asset not found (check cpb_data_dir)\n");
             return 1;
         }
+        RCRE_STRBUF_STACK(dst, MAX_PATH_LEN);
+        if (!rcre_strbuf_fmt(&dst, "%s/test_framework.h", rcre_strbuf_cstr(&dest_dir))) return 1;
+        return cpb_copy_file(src, rcre_strbuf_cstr(&dst));
     }
 
-    char *template_str = template_set_to_string(template_set);
-    printf("Project '%s' created successfully with templates: %s!\n",
-           project_name, template_str ? template_str : "basic");
-
-    printf("Directory structure:\n");
-    printf("  %s/\n", project_name);
-    printf("  ├── README.md\n");
-    printf("  ├── Makefile\n");
-    printf("  ├── src/\n");
-    printf("  │   └── main.c\n");
-    printf("  ├── include/\n");
-    printf("  ├── test/\n");
-    printf("  └── build/\n");
-    printf("\nTo get started:\n");
-    printf("  cd %s\n", project_name);
-    printf("  make\n");
-    printf("  ./build/%s\n", project_name);
-
-    if (template_str) free(template_str);
+    const char* unity_files[] = {"unity.h", "unity.c", "unity_config.h", "unity_internals.h"};
+    for (size_t i = 0; i < 4; i++) {
+        RCRE_STRBUF_STACK(rel, MAX_PATH_LEN);
+        if (!rcre_strbuf_fmt(&rel, "test-frameworks/unity/%s", unity_files[i])) return 1;
+        char src[MAX_PATH_LEN];
+        if (cpb_resolve_asset_path(rcre_strbuf_cstr(&rel), src, sizeof(src)) != 0) {
+            printf("Error: Unity asset '%s' not found (check cpb_data_dir)\n", unity_files[i]);
+            return 1;
+        }
+        RCRE_STRBUF_STACK(dst, MAX_PATH_LEN);
+        if (!rcre_strbuf_fmt(&dst, "%s/%s", rcre_strbuf_cstr(&dest_dir), unity_files[i])) return 1;
+        if (cpb_copy_file(src, rcre_strbuf_cstr(&dst)) != 0) return 1;
+    }
     return 0;
 }
 
-int create_directory_structure(const char *project_path) {
-    char dir_path[MAX_PATH_LEN];
+static int install_rcre_assets(const char* project_path, const cpb_project_spec_t* spec) {
+    cpb_rcre_profile_t prof = cpb_resolve_rcre_profile(spec);
+    if (prof == CPB_RCRE_PROFILE_NONE) return 0;
 
-    // Create src directory
-    snprintf(dir_path, sizeof(dir_path), "%s/src", project_path);
-    if (create_directory(dir_path) != 0) return 1;
+    /* Copy AGPL-3.0 / Commercial license notice for transparency */
+    char lic_src[MAX_PATH_LEN];
+    if (cpb_resolve_asset_path("rcre/LICENSE.RCRE", lic_src, sizeof(lic_src)) == 0) {
+        RCRE_STRBUF_STACK(lic_dst, MAX_PATH_LEN);
+        if (rcre_strbuf_fmt(&lic_dst, "%s/LICENSE.RCRE", project_path)) {
+            (void)cpb_copy_file(lic_src, rcre_strbuf_cstr(&lic_dst));
+        }
+    }
 
-    // Create include directory
-    snprintf(dir_path, sizeof(dir_path), "%s/include", project_path);
-    if (create_directory(dir_path) != 0) return 1;
+    if (spec->rcre_mode == CPB_RCRE_MODE_SYSTEM) {
+        return 0; /* Headers & lib come from pkg-config / RCRE_HOME */
+    }
 
-    // Create test directory
-    snprintf(dir_path, sizeof(dir_path), "%s/test", project_path);
-    if (create_directory(dir_path) != 0) return 1;
+    const char* hdr_name = cpb_rcre_profile_header_name(prof);
+    if (!hdr_name) return 1;
 
-    // Create build directory
-    snprintf(dir_path, sizeof(dir_path), "%s/build", project_path);
-    if (create_directory(dir_path) != 0) return 1;
+    RCRE_STRBUF_STACK(rel, MAX_PATH_LEN);
+    if (!rcre_strbuf_fmt(&rel, "rcre/%s", hdr_name)) return 1;
 
-    return 0;
+    char src[MAX_PATH_LEN];
+    if (cpb_resolve_asset_path(rcre_strbuf_cstr(&rel), src, sizeof(src)) != 0) {
+        printf("Error: RCRE header asset '%s' not found (check cpb_data_dir)\n", hdr_name);
+        return 1;
+    }
+
+    RCRE_STRBUF_STACK(dst_hdr, MAX_PATH_LEN);
+    if (!rcre_strbuf_fmt(&dst_hdr, "%s/include/rcre.h", project_path)) return 1;
+    if (cpb_copy_file(src, rcre_strbuf_cstr(&dst_hdr)) != 0) return 1;
+
+    /* Isolated single TU for RCRE implementation -> compiles once, <0.1s incremental edits */
+    RCRE_STRBUF_STACK(impl_path, MAX_PATH_LEN);
+    if (!rcre_strbuf_fmt(&impl_path, "%s/src/rcre_impl.c", project_path)) return 1;
+    const char* impl_code =
+        "/**\n"
+        " * @file rcre_impl.c\n"
+        " * @brief Dedicated RCRE implementation translation unit.\n"
+        " *        Compiled once into build/rcre_impl.o so edits to src/main.c rebuild instantly.\n"
+        " */\n\n"
+        "#define RCRE_IMPLEMENTATION\n"
+        "#include \"rcre.h\"\n";
+    return cpb_write_cstr(rcre_strbuf_cstr(&impl_path), impl_code);
 }
 
-int generate_readme(const char *project_path, const char *project_name, template_type_t template) {
-    char readme_path[MAX_PATH_LEN];
-    char content[2048];
-    
-    snprintf(readme_path, sizeof(readme_path), "%s/README.md", project_path);
-    
-    snprintf(content, sizeof(content),
+static int install_primary_main(const char* project_path, const cpb_project_spec_t* spec) {
+    template_type_t primary = cpb_select_primary_template(&spec->templates);
+    const cpb_template_meta_t* meta = cpb_get_template_meta(primary);
+    if (!meta) return 1;
+
+    char src[MAX_PATH_LEN];
+    if (cpb_resolve_asset_path(meta->template_file, src, sizeof(src)) != 0) {
+        printf("Error: Template source '%s' not found (check cpb_data_dir)\n", meta->template_file);
+        return 1;
+    }
+
+    RCRE_STRBUF_STACK(dst, MAX_PATH_LEN);
+    if (!rcre_strbuf_fmt(&dst, "%s/%s", project_path, meta->dest_main)) return 1;
+    return cpb_copy_file(src, rcre_strbuf_cstr(&dst));
+}
+
+static int install_starter_test(const char* project_path, const cpb_project_spec_t* spec) {
+    cpb_rcre_profile_t prof = cpb_resolve_rcre_profile(spec);
+    bool uses_rcre = (prof != CPB_RCRE_PROFILE_NONE);
+
+    RCRE_STRBUF_STACK(test_path, MAX_PATH_LEN);
+    if (!rcre_strbuf_fmt(&test_path, "%s/test/test_smoke.c", project_path)) return 1;
+
+    RCRE_Arena* arena = rcre_arena_create(16 * 1024);
+    if (!arena) return 1;
+    RCRE_StrBuilder sb = rcre_sb_init(arena, 4096);
+
+    if (spec->test_fw == CPB_TEST_RCRE) {
+        (void)rcre_sb_append_slice(&sb, RCRE_STR("#include \"test_framework.h\"\n"));
+        if (uses_rcre) (void)rcre_sb_append_slice(&sb, RCRE_STR("#include \"rcre.h\"\n"));
+        (void)rcre_sb_append_slice(&sb, RCRE_STR("\nstatic void test_smoke_basic(void) {\n"));
+        if (uses_rcre) {
+            (void)rcre_sb_append_slice(&sb, RCRE_STR(
+                "    rcre_hal_init();\n"
+                "    RCRE_Arena* arena = rcre_arena_create(64 * 1024);\n"
+                "    ASSERT_NOT_NULL(arena);\n"
+                "    size_t shape[2] = {4, 4};\n"
+                "    RCRE_Tensor t = rcre_tensor_create(shape, 2, RCRE_DTYPE_F32, RCRE_LAYOUT_HWC, arena);\n"
+                "    ASSERT_NOT_NULL(t.data);\n"
+                "    ASSERT_UINT_EQ(16, t.numel);\n"
+                "    rcre_arena_destroy(arena);\n"));
+        } else {
+            (void)rcre_sb_append_slice(&sb, RCRE_STR(
+                "    ASSERT_INT_EQ(4, 2 + 2);\n"
+                "    ASSERT_DOUBLE_NEAR(1.0, 0.5 + 0.5, 1e-12);\n"));
+        }
+        (void)rcre_sb_append_fmt(&sb,
+            "}\n\n"
+            "int main(void) {\n"
+            "    test_suite_begin(\"%s Smoke Tests\");\n"
+            "    TEST_RUN(test_smoke_basic);\n"
+            "    return test_suite_report();\n"
+            "}\n",
+            spec->name);
+    } else {
+        (void)rcre_sb_append_slice(&sb, RCRE_STR("#include \"unity.h\"\n"));
+        if (uses_rcre) (void)rcre_sb_append_slice(&sb, RCRE_STR("#include \"rcre.h\"\n"));
+        (void)rcre_sb_append_slice(&sb, RCRE_STR(
+            "\nvoid setUp(void) {}\n"
+            "void tearDown(void) {}\n\n"
+            "void test_smoke_basic(void) {\n"));
+        if (uses_rcre) {
+            (void)rcre_sb_append_slice(&sb, RCRE_STR(
+                "    rcre_hal_init();\n"
+                "    RCRE_Arena* arena = rcre_arena_create(64 * 1024);\n"
+                "    TEST_ASSERT_NOT_NULL(arena);\n"
+                "    rcre_arena_destroy(arena);\n"));
+        } else {
+            (void)rcre_sb_append_slice(&sb, RCRE_STR("    TEST_ASSERT_EQUAL_INT(4, 2 + 2);\n"));
+        }
+        (void)rcre_sb_append_slice(&sb, RCRE_STR(
+            "}\n\n"
+            "int main(void) {\n"
+            "    UNITY_BEGIN();\n"
+            "    RUN_TEST(test_smoke_basic);\n"
+            "    return UNITY_END();\n"
+            "}\n"));
+    }
+
+    int rc = cpb_write_file(rcre_strbuf_cstr(&test_path), rcre_sb_to_slice(&sb));
+    rcre_arena_destroy(arena);
+    return rc;
+}
+
+int generate_project_readme(const char* project_path, const cpb_project_spec_t* spec) {
+    if (!project_path || !spec) return 1;
+
+    RCRE_Arena* arena = rcre_arena_create(32 * 1024);
+    if (!arena) return 1;
+
+    RCRE_Slice tlist = template_set_to_slice(arena, &spec->templates);
+    cpb_rcre_profile_t prof = cpb_resolve_rcre_profile(spec);
+    bool uses_rcre = (prof != CPB_RCRE_PROFILE_NONE);
+
+    RCRE_StrBuilder sb = rcre_sb_init(arena, 4096);
+    (void)rcre_sb_append_fmt(&sb,
         "# %s\n\n"
-        "A C project created with C Project Builder using the '%s' template.\n\n"
-        "## Building\n\n"
-        "```bash\n"
-        "make\n"
-        "```\n\n"
-        "## Running\n\n"
-        "```bash\n"
-        "./build/%s\n"
-        "```\n\n"
-        "## Testing\n\n"
-        "```bash\n"
-        "make test\n"
-        "```\n\n"
-        "## Cleaning\n\n"
-        "```bash\n"
-        "make clean\n"
-        "```\n",
-        project_name, template_to_string(template), project_name);
+        "Generated by **C Project Builder (CPB) v%s**.\n\n"
+        "- **Templates:** `",
+        spec->name, CPB_VERSION);
+    (void)rcre_sb_append_slice(&sb, tlist);
+    (void)rcre_sb_append_fmt(&sb,
+        "`\n"
+        "- **C Standard:** `%s`\n"
+        "- **Test Framework:** `%s` (runs with AddressSanitizer & UBSan)\n",
+        cpb_c_std_to_string(spec->c_std),
+        cpb_test_fw_to_string(spec->test_fw));
 
-    return write_file(readme_path, content);
+    if (uses_rcre) {
+        (void)rcre_sb_append_fmt(&sb,
+            "- **RCRE Runtime:** `%s` (profile: `%s`)\n"
+            "- **License Notice:** Uses RCRE (GNU AGPL-3.0 / Commercial — see `LICENSE.RCRE`).\n",
+            cpb_rcre_mode_to_string(spec->rcre_mode),
+            cpb_rcre_profile_to_string(prof));
+    }
+
+    (void)rcre_sb_append_slice(&sb, RCRE_STR("\n## Included Capabilities\n\n"));
+    for (int i = 0; i < spec->templates.count; i++) {
+        const cpb_template_meta_t* m = cpb_get_template_meta(spec->templates.templates[i]);
+        if (m) {
+            (void)rcre_sb_append_fmt(&sb, "- **%s**: %s\n", m->name, m->summary);
+        }
+    }
+
+    (void)rcre_sb_append_slice(&sb, RCRE_STR(
+        "\n## Quick Commands\n\n"
+        "```bash\n"
+        "make          # Build optimized application\n"
+        "make run      # Build and run\n"
+        "make test     # Build and run all tests under ASan + UBSan\n"
+        "make clean    # Clean build directory\n"
+        "```\n\n"
+        "## Extending the Project\n\n"
+        "```bash\n"
+        "cpb add library my_module\n"
+        "cpb add test-file test_my_module --for=my_module\n"
+        "cpb update makefile\n"
+        "make test\n"
+        "```\n"));
+
+    RCRE_STRBUF_STACK(path, MAX_PATH_LEN);
+    int rc = 1;
+    if (rcre_strbuf_fmt(&path, "%s/README.md", project_path)) {
+        rc = cpb_write_file(rcre_strbuf_cstr(&path), rcre_sb_to_slice(&sb));
+    }
+    rcre_arena_destroy(arena);
+    return rc;
+}
+
+int create_project_from_spec(const cpb_project_spec_t* spec) {
+    if (!spec) return 1;
+
+    if (!cpb_is_valid_project_name(spec->name)) {
+        printf("Error: Invalid project name '%s' (use letters, digits, '_', '-', '.'; no slashes or '..')\n",
+               spec->name);
+        return 1;
+    }
+
+    if (validate_template_compatibility(&spec->templates, spec->c_std) != 0) {
+        return 1;
+    }
+
+    RCRE_STRBUF_STACK(project_path, MAX_PATH_LEN);
+    if (!rcre_strbuf_fmt(&project_path, "./%s", spec->name)) {
+        printf("Error: Project path too long\n");
+        return 1;
+    }
+
+    if (cpb_path_exists(rcre_strbuf_cstr(&project_path))) {
+        log_error("Project path already exists: %s", rcre_strbuf_cstr(&project_path));
+        printf("Error: Directory or file '%s' already exists\n", spec->name);
+        return 1;
+    }
+
+    if (validate_project_dependencies(spec) != 0) {
+        log_error("Dependency validation failed for project '%s'", spec->name);
+        return 1;
+    }
+
+    log_info("Creating project '%s'", spec->name);
+
+    const char* subdirs[] = {"src", "include", "test", "build"};
+    if (cpb_mkdir_p(rcre_strbuf_cstr(&project_path)) != 0) {
+        printf("Error: Failed to create directory '%s'\n", spec->name);
+        return 1;
+    }
+
+    int rc = 0;
+    for (size_t i = 0; i < 4 && rc == 0; i++) {
+        RCRE_STRBUF_STACK(sub, MAX_PATH_LEN);
+        if (!rcre_strbuf_fmt(&sub, "%s/%s", rcre_strbuf_cstr(&project_path), subdirs[i]) ||
+            cpb_mkdir_p(rcre_strbuf_cstr(&sub)) != 0) {
+            rc = 1;
+        }
+    }
+
+    if (rc == 0) rc = cpb_write_manifest(rcre_strbuf_cstr(&project_path), spec);
+    if (rc == 0) rc = generate_project_makefile(rcre_strbuf_cstr(&project_path), spec);
+    if (rc == 0) rc = install_rcre_assets(rcre_strbuf_cstr(&project_path), spec);
+    if (rc == 0) rc = install_primary_main(rcre_strbuf_cstr(&project_path), spec);
+    if (rc == 0) rc = install_test_framework(rcre_strbuf_cstr(&project_path), spec->test_fw);
+    if (rc == 0) rc = install_starter_test(rcre_strbuf_cstr(&project_path), spec);
+    if (rc == 0) rc = generate_project_readme(rcre_strbuf_cstr(&project_path), spec);
+
+    if (rc != 0) {
+        log_error("Project creation failed for '%s'; rolling back directory", spec->name);
+        (void)cpb_remove_tree(rcre_strbuf_cstr(&project_path));
+        printf("Error: Failed to create project '%s' (rolled back)\n", spec->name);
+        return 1;
+    }
+
+    cpb_rcre_profile_t prof = cpb_resolve_rcre_profile(spec);
+    log_info("Project '%s' created successfully", spec->name);
+    printf("✓ Project '%s' created successfully!\n", spec->name);
+    printf("  C Standard:     %s\n", cpb_c_std_to_string(spec->c_std));
+    printf("  Test Framework: %s\n", cpb_test_fw_to_string(spec->test_fw));
+    if (prof != CPB_RCRE_PROFILE_NONE) {
+        printf("  RCRE Engine:    %s (profile=%s)\n",
+               cpb_rcre_mode_to_string(spec->rcre_mode),
+               cpb_rcre_profile_to_string(prof));
+    }
+    printf("\nNext steps:\n");
+    printf("  cd %s && make && make test\n", spec->name);
+    return 0;
+}
+
+/* ========================================================================= */
+/* Library & Test Scaffolding                                                */
+/* ========================================================================= */
+
+int add_library(const char* library_name) {
+    if (!cpb_is_regular_file("Makefile") || !cpb_is_directory("src") || !cpb_is_directory("include")) {
+        printf("Error: Not in a CPB project directory\n");
+        return 1;
+    }
+    if (!cpb_is_valid_c_identifier(library_name)) {
+        printf("Error: Library name '%s' must be a valid C identifier (e.g. math_utils)\n",
+               library_name ? library_name : "");
+        return 1;
+    }
+
+    RCRE_STRBUF_STACK(hdr_path, MAX_PATH_LEN);
+    RCRE_STRBUF_STACK(src_path, MAX_PATH_LEN);
+    if (!rcre_strbuf_fmt(&hdr_path, "include/%s.h", library_name) ||
+        !rcre_strbuf_fmt(&src_path, "src/%s.c", library_name)) {
+        return 1;
+    }
+
+    if (cpb_path_exists(rcre_strbuf_cstr(&hdr_path)) || cpb_path_exists(rcre_strbuf_cstr(&src_path))) {
+        printf("Error: Library '%s' already exists\n", library_name);
+        return 1;
+    }
+
+    RCRE_Arena* arena = rcre_arena_create(32 * 1024);
+    if (!arena) return 1;
+
+    RCRE_Slice upper = rcre_str_to_upper_ascii(arena, rcre_slice_from_cstr(library_name));
+
+    RCRE_StrBuilder hdr = rcre_sb_init(arena, 2048);
+    (void)rcre_sb_append_slice(&hdr, RCRE_STR("#ifndef "));
+    (void)rcre_sb_append_slice(&hdr, upper);
+    (void)rcre_sb_append_slice(&hdr, RCRE_STR("_H\n#define "));
+    (void)rcre_sb_append_slice(&hdr, upper);
+    (void)rcre_sb_append_fmt(&hdr,
+        "_H\n\n"
+        "#ifdef __cplusplus\n"
+        "extern \"C\" {\n"
+        "#endif\n\n"
+        "int  %s_init(void);\n"
+        "void %s_cleanup(void);\n"
+        "int  %s_add(int a, int b);\n\n"
+        "#ifdef __cplusplus\n"
+        "}\n"
+        "#endif\n\n"
+        "#endif /* ",
+        library_name, library_name, library_name);
+    (void)rcre_sb_append_slice(&hdr, upper);
+    (void)rcre_sb_append_slice(&hdr, RCRE_STR("_H */\n"));
+
+    RCRE_StrBuilder src = rcre_sb_init(arena, 2048);
+    (void)rcre_sb_append_fmt(&src,
+        "#include \"%s.h\"\n\n"
+        "static int g_%s_initialized = 0;\n\n"
+        "int %s_init(void) {\n"
+        "    g_%s_initialized = 1;\n"
+        "    return 0;\n"
+        "}\n\n"
+        "void %s_cleanup(void) {\n"
+        "    g_%s_initialized = 0;\n"
+        "}\n\n"
+        "int %s_add(int a, int b) {\n"
+        "    if (!g_%s_initialized) (void)%s_init();\n"
+        "    return a + b;\n"
+        "}\n",
+        library_name, library_name,
+        library_name, library_name,
+        library_name, library_name,
+        library_name, library_name, library_name);
+
+    int rc = 0;
+    if (cpb_write_file(rcre_strbuf_cstr(&hdr_path), rcre_sb_to_slice(&hdr)) != 0 ||
+        cpb_write_file(rcre_strbuf_cstr(&src_path), rcre_sb_to_slice(&src)) != 0) {
+        rc = 1;
+    }
+
+    rcre_arena_destroy(arena);
+    if (rc == 0) {
+        printf("✓ Created library '%s':\n  - %s\n  - %s\n",
+               library_name, rcre_strbuf_cstr(&hdr_path), rcre_strbuf_cstr(&src_path));
+        printf("  Add tests: cpb add test-file test_%s --for=%s\n", library_name, library_name);
+    }
+    return rc;
+}
+
+int add_test_file(const char* test_name, const char* library_name, bool override_fw, cpb_test_fw_t fw) {
+    if (!cpb_is_regular_file("Makefile") || !cpb_is_directory("src") || !cpb_is_directory("test")) {
+        printf("Error: Not in a CPB project directory\n");
+        return 1;
+    }
+    if (!cpb_is_valid_c_identifier(test_name)) {
+        printf("Error: Test name '%s' must be a valid C identifier (e.g. test_math)\n",
+               test_name ? test_name : "");
+        return 1;
+    }
+
+    if (library_name) {
+        if (!cpb_is_valid_c_identifier(library_name)) {
+            printf("Error: Invalid library name '%s'\n", library_name);
+            return 1;
+        }
+        RCRE_STRBUF_STACK(lh, MAX_PATH_LEN);
+        RCRE_STRBUF_STACK(ls, MAX_PATH_LEN);
+        if (!rcre_strbuf_fmt(&lh, "include/%s.h", library_name) ||
+            !rcre_strbuf_fmt(&ls, "src/%s.c", library_name) ||
+            !cpb_is_regular_file(rcre_strbuf_cstr(&lh)) ||
+            !cpb_is_regular_file(rcre_strbuf_cstr(&ls))) {
+            printf("Error: Library '%s' does not exist. Run: cpb add library %s\n",
+                   library_name, library_name);
+            return 1;
+        }
+    }
+
+    /* Detect project's test framework from .cpb.ini unless overridden */
+    cpb_test_fw_t effective_fw = fw;
+    if (!override_fw) {
+        cpb_project_spec_t manifest;
+        if (cpb_read_manifest(".", &manifest) == 0) {
+            effective_fw = manifest.test_fw;
+        } else if (cpb_is_regular_file("test/test-framework/unity.h") &&
+                   !cpb_is_regular_file("test/test-framework/test_framework.h")) {
+            effective_fw = CPB_TEST_UNITY;
+        } else {
+            effective_fw = CPB_TEST_RCRE;
+        }
+    }
+
+    RCRE_STRBUF_STACK(test_path, MAX_PATH_LEN);
+    if (!rcre_strbuf_fmt(&test_path, "test/%s.c", test_name)) return 1;
+    if (cpb_path_exists(rcre_strbuf_cstr(&test_path))) {
+        printf("Error: Test file '%s' already exists\n", rcre_strbuf_cstr(&test_path));
+        return 1;
+    }
+
+    RCRE_Arena* arena = rcre_arena_create(16 * 1024);
+    if (!arena) return 1;
+    RCRE_StrBuilder sb = rcre_sb_init(arena, 4096);
+
+    if (effective_fw == CPB_TEST_RCRE) {
+        (void)rcre_sb_append_slice(&sb, RCRE_STR("#include \"test_framework.h\"\n"));
+        if (library_name) {
+            (void)rcre_sb_append_fmt(&sb, "#include \"%s.h\"\n\n", library_name);
+            (void)rcre_sb_append_fmt(&sb,
+                "static void test_%s_lifecycle(void) {\n"
+                "    ASSERT_INT_EQ(0, %s_init());\n"
+                "    ASSERT_INT_EQ(7, %s_add(3, 4));\n"
+                "    %s_cleanup();\n"
+                "}\n\n"
+                "int main(void) {\n"
+                "    test_suite_begin(\"%s Tests\");\n"
+                "    TEST_RUN(test_%s_lifecycle);\n"
+                "    return test_suite_report();\n"
+                "}\n",
+                library_name, library_name, library_name, library_name,
+                library_name, library_name);
+        } else {
+            (void)rcre_sb_append_fmt(&sb,
+                "\nstatic void test_%s_basic(void) {\n"
+                "    ASSERT_INT_EQ(1, 1);\n"
+                "    ASSERT_DOUBLE_NEAR(3.0, 1.5 + 1.5, 1e-12);\n"
+                "}\n\n"
+                "int main(void) {\n"
+                "    test_suite_begin(\"%s\");\n"
+                "    TEST_RUN(test_%s_basic);\n"
+                "    return test_suite_report();\n"
+                "}\n",
+                test_name, test_name, test_name);
+        }
+    } else {
+        (void)rcre_sb_append_slice(&sb, RCRE_STR("#include \"unity.h\"\n"));
+        if (library_name) {
+            (void)rcre_sb_append_fmt(&sb, "#include \"%s.h\"\n\n", library_name);
+            (void)rcre_sb_append_fmt(&sb,
+                "void setUp(void) { (void)%s_init(); }\n"
+                "void tearDown(void) { %s_cleanup(); }\n\n"
+                "void test_%s_add(void) {\n"
+                "    TEST_ASSERT_EQUAL_INT(7, %s_add(3, 4));\n"
+                "}\n\n"
+                "int main(void) {\n"
+                "    UNITY_BEGIN();\n"
+                "    RUN_TEST(test_%s_add);\n"
+                "    return UNITY_END();\n"
+                "}\n",
+                library_name, library_name, library_name, library_name, library_name);
+        } else {
+            (void)rcre_sb_append_fmt(&sb,
+                "\nvoid setUp(void) {}\n"
+                "void tearDown(void) {}\n\n"
+                "void test_%s_basic(void) {\n"
+                "    TEST_ASSERT_EQUAL_INT(1, 1);\n"
+                "}\n\n"
+                "int main(void) {\n"
+                "    UNITY_BEGIN();\n"
+                "    RUN_TEST(test_%s_basic);\n"
+                "    return UNITY_END();\n"
+                "}\n",
+                test_name, test_name);
+        }
+    }
+
+    int rc = cpb_write_file(rcre_strbuf_cstr(&test_path), rcre_sb_to_slice(&sb));
+    rcre_arena_destroy(arena);
+    if (rc == 0) {
+        printf("✓ Created %s test file: %s\n",
+               cpb_test_fw_to_string(effective_fw), rcre_strbuf_cstr(&test_path));
+        printf("  Run tests: make test\n");
+    }
+    return rc;
 }

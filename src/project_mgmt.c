@@ -1,144 +1,100 @@
+/**
+ * @file project_mgmt.c
+ * @brief Cross-Platform Project Management (run, clean, manifest-preserving update)
+ *
+ * Zero system() calls: uses fork/execvp for make invocations and POSIX opendir
+ * via cpb_count_c_files().
+ */
+
 #include "cpb.h"
 
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int run_make_target(const char* target) {
+    pid_t pid = fork();
+    if (pid < 0) return 1;
+    if (pid == 0) {
+        if (target && target[0] != '\0') {
+            const char* argv[] = {"make", target, nullptr};
+            execvp("make", (char* const*)argv);
+        } else {
+            const char* argv[] = {"make", nullptr};
+            execvp("make", (char* const*)argv);
+        }
+        _exit(127);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) return 1;
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : 1;
+}
+
 int run_project(void) {
-    // Check if we're in a CPB project
-    if (!file_exists("Makefile")) {
+    if (!cpb_is_regular_file("Makefile")) {
         printf("Error: Not in a CPB project directory (no Makefile found)\n");
         return 1;
     }
-    
-    printf("Building and running project...\n");
-    
-    // Build the project first
-    int build_result = system("make");
-    if (build_result != 0) {
-        printf("Error: Build failed\n");
-        return 1;
-    }
-    
-    // Find the executable in build directory
-    // For now, assume it's the first executable found
-    system("find build -type f -executable -exec {} \\;");
-    
-    return 0;
+    return run_make_target("run");
 }
 
 int clean_project(void) {
-    // Check if we're in a CPB project
-    if (!file_exists("Makefile")) {
+    if (!cpb_is_regular_file("Makefile")) {
         printf("Error: Not in a CPB project directory (no Makefile found)\n");
         return 1;
     }
-    
-    printf("Cleaning project...\n");
-    
-    int result = system("make clean");
-    if (result == 0) {
-        printf("Project cleaned successfully\n");
-    } else {
-        printf("Error: Clean failed\n");
-    }
-    
-    return result;
+    return run_make_target("clean");
 }
 
 int update_makefile(void) {
-    // Check if we're in a CPB project
-    if (!file_exists("Makefile")) {
+    if (!cpb_is_regular_file("Makefile")) {
         printf("Error: Not in a CPB project directory (no Makefile found)\n");
         return 1;
     }
 
-    printf("🔄 Analyzing project structure and updating Makefile...\n");
+    cpb_project_spec_t spec;
+    bool has_manifest = (cpb_read_manifest(".", &spec) == 0);
 
-    // Get current directory name as project name
-    char cwd[MAX_PATH_LEN];
-    if (getcwd(cwd, sizeof(cwd)) == NULL) {
-        perror("getcwd");
+    if (!has_manifest) {
+        printf("Warning: No .cpb.ini manifest found (legacy CPB project); inferring basic C23 layout.\n");
+        char cwd[MAX_PATH_LEN];
+        if (!getcwd(cwd, sizeof(cwd))) return 1;
+        RCRE_Slice base = rcre_path_basename(rcre_slice_from_cstr(cwd));
+        (void)rcre_cstr_copy_bounded(spec.name, sizeof(spec.name), base);
+        spec.templates.templates[0] = cpb_is_regular_file("include/rcre.h") ? TEMPLATE_RCRE : TEMPLATE_BASIC;
+        spec.templates.count = 1;
+        spec.rcre_mode = CPB_RCRE_MODE_VENDORED;
+        spec.rcre_profile = cpb_is_regular_file("include/rcre.h") ? CPB_RCRE_PROFILE_FULL : CPB_RCRE_PROFILE_NONE;
+        spec.profile_explicit = false;
+        spec.test_fw = (cpb_is_regular_file("test/test-framework/unity.h") &&
+                        !cpb_is_regular_file("test/test-framework/test_framework.h"))
+                           ? CPB_TEST_UNITY
+                           : CPB_TEST_RCRE;
+        spec.c_std = CPB_STD_C23;
+    }
+
+    int src_count = cpb_count_c_files("src", false);
+    int test_count = cpb_count_c_files("test", true);
+
+    printf("Project analysis (%s):\n", spec.name);
+    printf("  Sources:        %d\n", src_count);
+    printf("  Test files:     %d\n", test_count);
+    printf("  Test framework: %s\n", cpb_test_fw_to_string(spec.test_fw));
+    printf("  Manifest:       %s\n", has_manifest ? ".cpb.ini (all template flags preserved)" : "inferred");
+
+    if (cpb_copy_file("Makefile", "Makefile.backup") != 0) {
+        printf("Warning: Could not create Makefile.backup\n");
+    }
+
+    if (generate_project_makefile(".", &spec) != 0) {
+        printf("Error: Failed to regenerate Makefile (restoring backup)\n");
+        (void)cpb_copy_file("Makefile.backup", "Makefile");
         return 1;
     }
 
-    const char *project_name = strrchr(cwd, '/');
-    if (project_name) {
-        project_name++; // Skip the '/'
-    } else {
-        project_name = cwd;
+    if (!has_manifest) {
+        (void)cpb_write_manifest(".", &spec);
     }
 
-    // Analyze project structure
-    printf("📁 Scanning project structure...\n");
-
-    // Count source files
-    int src_count = 0;
-    int test_count = 0;
-    int lib_count = 0;
-    bool has_unity = false;
-
-    // Check source files
-    system("find src -name '*.c' 2>/dev/null | wc -l > /tmp/src_count");
-    FILE *f = fopen("/tmp/src_count", "r");
-    if (f) {
-        fscanf(f, "%d", &src_count);
-        fclose(f);
-        unlink("/tmp/src_count");
-    }
-
-    // Check test files
-    system("find test -name '*.c' -not -path '*/test-framework/*' 2>/dev/null | wc -l > /tmp/test_count");
-    f = fopen("/tmp/test_count", "r");
-    if (f) {
-        fscanf(f, "%d", &test_count);
-        fclose(f);
-        unlink("/tmp/test_count");
-    }
-
-    // Check for Unity framework
-    has_unity = file_exists("test/test-framework/unity.c");
-
-    // Count library files (exclude main.c)
-    lib_count = src_count - (file_exists("src/main.c") ? 1 : 0);
-
-    printf("📊 Project analysis:\n");
-    printf("  • Source files: %d\n", src_count);
-    printf("  • Library files: %d\n", lib_count);
-    printf("  • Test files: %d\n", test_count);
-    printf("  • Unity framework: %s\n", has_unity ? "✅ Present" : "❌ Missing");
-
-    // Backup existing Makefile
-    printf("💾 Creating backup: Makefile.backup\n");
-    system("cp Makefile Makefile.backup");
-
-    // Generate enhanced Makefile based on project structure
-    if (generate_enhanced_makefile(project_name, lib_count > 0, test_count > 0, has_unity) == 0) {
-        printf("✅ Makefile updated successfully!\n");
-        printf("📄 Backup saved as Makefile.backup\n");
-
-        if (lib_count > 0 || test_count > 0) {
-            printf("\n💡 Enhanced features added:\n");
-            if (lib_count > 0) {
-                printf("  • Library compilation support\n");
-                printf("  • Separate main.o from library objects\n");
-            }
-            if (test_count > 0) {
-                printf("  • Test compilation with library linking\n");
-            }
-            if (has_unity) {
-                printf("  • Unity test framework integration\n");
-            }
-        }
-
-        printf("\n🚀 Try these commands:\n");
-        printf("  make        # Build the project\n");
-        if (test_count > 0) {
-            printf("  make test   # Run all tests\n");
-        }
-        printf("  make clean  # Clean build files\n");
-
-        return 0;
-    } else {
-        printf("❌ Error: Failed to update Makefile\n");
-        // Restore backup
-        system("mv Makefile.backup Makefile");
-        return 1;
-    }
+    printf("✓ Makefile regenerated successfully (backup saved to Makefile.backup)\n");
+    return 0;
 }
