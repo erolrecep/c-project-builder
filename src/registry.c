@@ -346,9 +346,7 @@ int cpb_write_manifest(const char* project_path, const cpb_project_spec_t* spec)
     (void)rcre_sb_append_slice(&sb, RCRE_STR("# C Project Builder Project Manifest (do not delete)\n"));
     (void)rcre_sb_append_fmt(&sb, "cpb_version=%s\n", CPB_VERSION);
     (void)rcre_sb_append_fmt(&sb, "name=%s\n", spec->name);
-    (void)rcre_sb_append_slice(&sb, RCRE_STR("templates="));
-    (void)rcre_sb_append_slice(&sb, tlist);
-    (void)rcre_sb_append_slice(&sb, RCRE_STR("\n"));
+    (void)rcre_sb_append_fmt(&sb, "templates=" RCRE_STR_FMT "\n", RCRE_STR_ARG(tlist));
     (void)rcre_sb_append_fmt(&sb, "rcre_mode=%s\n", cpb_rcre_mode_to_string(spec->rcre_mode));
     (void)rcre_sb_append_fmt(&sb, "rcre_profile=%s\n", cpb_rcre_profile_to_string(resolved_profile));
     (void)rcre_sb_append_fmt(&sb, "test_fw=%s\n", cpb_test_fw_to_string(spec->test_fw));

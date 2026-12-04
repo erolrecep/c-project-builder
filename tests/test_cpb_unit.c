@@ -135,7 +135,9 @@ static void test_manifest_and_makefile_generation(void) {
 
     RCRE_Slice mf = {0};
     ASSERT_INT_EQ(0, cpb_read_file(arena, rcre_strbuf_cstr(&mf_path), &mf));
+    ASSERT_TRUE(rcre_slice_contains(mf, RCRE_STR("# Templates: data-science,image-processing\n")));
     ASSERT_TRUE(rcre_slice_contains(mf, RCRE_STR(".DEFAULT_GOAL := all")));
+    ASSERT_TRUE(rcre_slice_contains(mf, RCRE_STR("CFLAGS = -std=c2x")));
     ASSERT_TRUE(rcre_slice_contains(mf, RCRE_STR("RCRE_CFLAGS :=")));
     ASSERT_TRUE(rcre_slice_contains(mf, RCRE_STR("UNITY_SRC =")));
     ASSERT_TRUE(rcre_slice_contains(mf, RCRE_STR("-fsanitize=address,undefined")));
@@ -143,6 +145,27 @@ static void test_manifest_and_makefile_generation(void) {
 
     rcre_arena_destroy(arena);
     ASSERT_INT_EQ(0, cpb_remove_tree(tmp_dir));
+}
+
+static void test_rcre_slice_formatting(void) {
+    RCRE_Arena* arena = rcre_arena_create(16 * 1024);
+    ASSERT_NOT_NULL(arena);
+
+    /* Sub-slice is intentionally NOT NUL-terminated at its end */
+    RCRE_Slice full = RCRE_STR("prefix:alpha,beta:suffix");
+    RCRE_Slice sub  = rcre_slice_sub(full, 7, 17);
+    RCRE_Slice empty = RCRE_STR("");
+
+    RCRE_StrBuilder sb = rcre_sb_init(arena, 128);
+    ASSERT_TRUE(rcre_sb_append_fmt(&sb, "[" RCRE_STR_FMT "|" RCRE_STR_FMT "]",
+                                   RCRE_STR_ARG(sub), RCRE_STR_ARG(empty)));
+    ASSERT_TRUE(rcre_slice_eq(rcre_sb_to_slice(&sb), RCRE_STR("[alpha,beta|]")));
+
+    RCRE_STRBUF_STACK(buf, 64);
+    ASSERT_TRUE(rcre_strbuf_fmt(&buf, "tpl=" RCRE_STR_FMT, RCRE_STR_ARG(sub)));
+    ASSERT_STR_EQ("tpl=alpha,beta", rcre_strbuf_cstr(&buf));
+
+    rcre_arena_destroy(arena);
 }
 
 int main(void) {
@@ -153,5 +176,6 @@ int main(void) {
     TEST_RUN(test_profile_resolution);
     TEST_RUN(test_config_roundtrip);
     TEST_RUN(test_manifest_and_makefile_generation);
+    TEST_RUN(test_rcre_slice_formatting);
     return test_suite_report();
 }

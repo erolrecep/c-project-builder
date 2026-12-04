@@ -9,7 +9,6 @@
 #include "cpb.h"
 
 #include <fcntl.h>
-#include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -67,17 +66,19 @@ int cpb_run_cmd_capture_first_line(const char* const argv[], char* out_line, siz
         ssize_t n = read(pipefd[0], out_line + total, out_cap - 1 - total);
         if (n <= 0) break;
         total += (size_t)n;
-        char* nl = memchr(out_line, '\n', total);
-        if (nl) {
-            *nl = '\0';
+        RCRE_Slice chunk = { .data = (const uint8_t*)out_line, .len = total };
+        size_t nl = rcre_slice_find_byte(chunk, '\n');
+        if (nl != RCRE_NPOS) {
+            total = nl;
             break;
         }
     }
+    RCRE_Slice line = { .data = (const uint8_t*)out_line, .len = total };
+    size_t cr = rcre_slice_find_byte(line, '\r');
+    if (cr != RCRE_NPOS) {
+        total = cr;
+    }
     out_line[total] = '\0';
-    char* nl = strchr(out_line, '\n');
-    if (nl) *nl = '\0';
-    char* cr = strchr(out_line, '\r');
-    if (cr) *cr = '\0';
     close(pipefd[0]);
 
     int status = 0;
@@ -85,15 +86,14 @@ int cpb_run_cmd_capture_first_line(const char* const argv[], char* out_line, siz
     return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : 1;
 }
 
-static bool compile_probe_c(const char* compiler, const char* extra_flag, const char* code) {
+static bool compile_probe_c(const char* compiler, const char* extra_flag, RCRE_Slice code) {
     char src_tmpl[] = "/tmp/cpb_probe_XXXXXX";
     int sfd = mkstemp(src_tmpl);
     if (sfd < 0) return false;
 
-    size_t len = strlen(code);
-    ssize_t wr = write(sfd, code, len);
+    ssize_t wr = write(sfd, code.data, code.len);
     close(sfd);
-    if (wr != (ssize_t)len) {
+    if (wr != (ssize_t)code.len) {
         unlink(src_tmpl);
         return false;
     }
@@ -203,7 +203,7 @@ bool cpb_validate_openmp(void) {
 int cpb_probe_mpi(char* out_path, size_t out_cap) {
     const char* candidates[] = {"mpicc", "mpiicc", "mpicc.openmpi", "mpicc.mpich"};
     cpb_config_t* cfg = get_global_config();
-    const char* mpi_src = "#include <mpi.h>\nint main(void){MPI_Init(0,0);MPI_Finalize();return 0;}\n";
+    const RCRE_Slice mpi_src = RCRE_STR("#include <mpi.h>\nint main(void){MPI_Init(0,0);MPI_Finalize();return 0;}\n");
 
     for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
         for (int j = 0; j <= cfg->mpi_paths_count; j++) {

@@ -65,12 +65,13 @@ int cpb_mkdir_p(const char* path) {
         return 0;
     }
 
+    RCRE_Slice p = rcre_slice_from_cstr(path);
     char tmp[MAX_PATH_LEN];
-    if (!rcre_cstr_copy_bounded(tmp, sizeof(tmp), rcre_slice_from_cstr(path))) {
+    if (!rcre_cstr_copy_bounded(tmp, sizeof(tmp), p)) {
         return 1;
     }
 
-    size_t len = strlen(tmp);
+    size_t len = p.len;
     while (len > 1 && tmp[len - 1] == '/') {
         tmp[--len] = '\0';
     }
@@ -199,7 +200,8 @@ int cpb_remove_tree(const char* path) {
     int rc = 0;
     struct dirent* ent = nullptr;
     while ((ent = readdir(dir)) != nullptr) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+        RCRE_Slice entry = rcre_slice_from_cstr(ent->d_name);
+        if (rcre_slice_eq(entry, RCRE_STR(".")) || rcre_slice_eq(entry, RCRE_STR(".."))) {
             continue;
         }
         RCRE_STRBUF_STACK(child, MAX_PATH_LEN);
@@ -227,14 +229,15 @@ int cpb_count_c_files(const char* dir_path, bool skip_test_framework) {
     int count = 0;
     struct dirent* ent = nullptr;
     while ((ent = readdir(dir)) != nullptr) {
-        if (ent->d_name[0] == '.') continue;
-        if (skip_test_framework && strcmp(ent->d_name, "test-framework") == 0) continue;
+        RCRE_Slice entry = rcre_slice_from_cstr(ent->d_name);
+        if (entry.len == 0 || entry.data[0] == '.') continue;
+        if (skip_test_framework && rcre_slice_eq(entry, RCRE_STR("test-framework"))) continue;
 
         RCRE_STRBUF_STACK(full, MAX_PATH_LEN);
         if (!rcre_strbuf_fmt(&full, "%s/%s", dir_path, ent->d_name)) continue;
 
         if (cpb_is_regular_file(rcre_strbuf_cstr(&full))) {
-            RCRE_Slice ext = rcre_path_ext(rcre_slice_from_cstr(ent->d_name));
+            RCRE_Slice ext = rcre_path_ext(entry);
             if (rcre_slice_eq(ext, RCRE_STR(".c")) || rcre_slice_eq(ext, RCRE_STR(".cu"))) {
                 count++;
             }
@@ -245,32 +248,30 @@ int cpb_count_c_files(const char* dir_path, bool skip_test_framework) {
 }
 
 bool cpb_is_valid_project_name(const char* name) {
-    if (!name || name[0] == '\0') return false;
-    size_t len = strlen(name);
-    if (len >= MAX_NAME_LEN) return false;
-    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return false;
+    if (!name) return false;
+    RCRE_Slice s = rcre_slice_from_cstr(name);
+    if (s.len == 0 || s.len >= MAX_NAME_LEN) return false;
+    if (rcre_slice_eq(s, RCRE_STR(".")) || rcre_slice_eq(s, RCRE_STR(".."))) return false;
+    if (rcre_slice_contains(s, RCRE_STR(".."))) return false;
 
     /* Must start with alphanumeric or underscore, no slashes/spaces/shell metachars */
-    if (!isalnum((unsigned char)name[0]) && name[0] != '_') return false;
-    for (size_t i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)name[i];
+    if (!isalnum(s.data[0]) && s.data[0] != '_') return false;
+    for (size_t i = 0; i < s.len; i++) {
+        uint8_t c = s.data[i];
         if (!isalnum(c) && c != '_' && c != '-' && c != '.') {
             return false;
-        }
-        if (c == '.' && i + 1 < len && name[i + 1] == '.') {
-            return false; /* Disallow '..' anywhere */
         }
     }
     return true;
 }
 
 bool cpb_is_valid_c_identifier(const char* name) {
-    if (!name || name[0] == '\0') return false;
-    size_t len = strlen(name);
-    if (len >= MAX_NAME_LEN) return false;
-    if (!isalpha((unsigned char)name[0]) && name[0] != '_') return false;
-    for (size_t i = 1; i < len; i++) {
-        unsigned char c = (unsigned char)name[i];
+    if (!name) return false;
+    RCRE_Slice s = rcre_slice_from_cstr(name);
+    if (s.len == 0 || s.len >= MAX_NAME_LEN) return false;
+    if (!isalpha(s.data[0]) && s.data[0] != '_') return false;
+    for (size_t i = 1; i < s.len; i++) {
+        uint8_t c = s.data[i];
         if (!isalnum(c) && c != '_') return false;
     }
     return true;

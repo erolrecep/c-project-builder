@@ -7,8 +7,6 @@
 
 #include "cpb.h"
 
-#include <string.h>
-
 int main(int argc, char* argv[]) {
     rcre_hal_init();
     if (argc > 0 && argv[0]) {
@@ -27,26 +25,29 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    RCRE_Slice cmd = rcre_slice_from_cstr(argv[1]);
     int result = 0;
-    if (strcmp(argv[1], "create") == 0) {
+    if (rcre_slice_eq(cmd, RCRE_STR("create"))) {
         result = handle_create_command(argc, argv);
-    } else if (strcmp(argv[1], "add") == 0) {
+    } else if (rcre_slice_eq(cmd, RCRE_STR("add"))) {
         result = handle_add_command(argc, argv);
-    } else if (strcmp(argv[1], "run") == 0) {
+    } else if (rcre_slice_eq(cmd, RCRE_STR("run"))) {
         result = handle_run_command(argc, argv);
-    } else if (strcmp(argv[1], "clean") == 0) {
+    } else if (rcre_slice_eq(cmd, RCRE_STR("clean"))) {
         result = handle_clean_command(argc, argv);
-    } else if (strcmp(argv[1], "update") == 0) {
+    } else if (rcre_slice_eq(cmd, RCRE_STR("update"))) {
         result = handle_update_command(argc, argv);
-    } else if (strcmp(argv[1], "config") == 0) {
+    } else if (rcre_slice_eq(cmd, RCRE_STR("config"))) {
         result = handle_config_command(argc, argv);
-    } else if (strcmp(argv[1], "templates") == 0) {
+    } else if (rcre_slice_eq(cmd, RCRE_STR("templates"))) {
         print_templates_catalog();
         result = 0;
-    } else if (strcmp(argv[1], "version") == 0 || strcmp(argv[1], "--version") == 0) {
+    } else if (rcre_slice_eq(cmd, RCRE_STR("version")) || rcre_slice_eq(cmd, RCRE_STR("--version"))) {
         printf("C Project Builder (CPB) v%s (RCRE-powered, AGPL-3.0 / Commercial)\n", CPB_VERSION);
         result = 0;
-    } else if (strcmp(argv[1], "help") == 0 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
+    } else if (rcre_slice_eq(cmd, RCRE_STR("help")) ||
+               rcre_slice_eq(cmd, RCRE_STR("--help")) ||
+               rcre_slice_eq(cmd, RCRE_STR("-h"))) {
         print_help();
         result = 0;
     } else {
@@ -83,18 +84,7 @@ void print_help(void) {
     printf("  --profile=core|cv|ds|full      Override RCRE single-header profile size\n");
     printf("  --test=rcre|unity              Test library: RCRE test_framework.h (default) or Unity\n");
     printf("  --std=c23|c99                  C standard (default: c23; c99 for non-RCRE templates)\n\n");
-    printf("Available Templates:\n");
-    printf("  %-18s %-10s %s\n", "Template", "RCRE", "Description");
-    printf("  %-18s %-10s %s\n", "------------------", "----------", "------------------------------------------------------------");
-    for (int i = 0; i < TEMPLATE_COUNT; i++) {
-        const cpb_template_meta_t* m = cpb_get_template_meta((template_type_t)i);
-        if (!m) continue;
-        printf("  %-18s %-10s %s\n",
-               m->name,
-               m->uses_rcre ? cpb_rcre_profile_to_string(m->min_profile) : "none",
-               m->summary);
-    }
-    printf("\nExamples:\n");
+    printf("Examples:\n");
     printf("  cpb create MyRcreApp --template=rcre\n");
     printf("  cpb create MyAnalytics --template=data-science\n");
     printf("  cpb create VisionLab --template=image-processing --rcre=vendored\n");
