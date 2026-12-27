@@ -104,12 +104,14 @@ cpb config path
 cpb config log
 ```
 
-When developing inside the monorepo alongside `apps/rcre`, refresh all four RCRE amalgamation profiles (`core`, `cv`, `ds`, `full`), `test_framework.h`, `LICENSE.RCRE`, and the version stamp (`assets/rcre/RCRE_VERSION`) with:
+When developing inside the monorepo alongside `apps/rcre`, refresh all four RCRE amalgamation profiles (`core`, `cv`, `ds`, `full`), `test_framework.h`, `LICENSE.RCRE`, and the deterministic version stamp (`assets/rcre/RCRE_VERSION` — records `RCRE_VERSION` and `RCRE_COMMIT` only, with no timestamps) with:
 
 ```bash
 make sync-rcre         # Sync vendored RCRE profiles & metadata
 make sync-rcre-verify  # Sync, clean rebuild, and run unit + E2E test suites
 ```
+
+The `Makefile` tracks `assets/rcre/rcre_core.h` and `assets/test-frameworks/rcre/test_framework.h` as build prerequisites, so `make sync-rcre && make all` automatically rebuilds CPB and its unit test binary whenever vendored RCRE headers change (no manual `make clean` required).
 
 ### Automated RCRE Synchronization (GitHub Actions)
 
@@ -128,6 +130,7 @@ This repository stays automatically aligned with `erolrecep/rcre`:
 
 ```
 c-project-builder/
+├── .github/workflows/           # ci.yml (CI matrix) & sync-rcre.yml (automated RCRE sync)
 ├── LICENSE                      # GNU AGPL-3.0 / Commercial (aligned with RCRE)
 ├── Makefile                     # ISO C23 build, ASan/UBSan tests, install, sync-rcre
 ├── include/cpb.h                # Public API + RCRE_BAN_UNSAFE_CSTR enforcement
@@ -143,7 +146,7 @@ c-project-builder/
 │   ├── commands.c               # CLI option & subcommand parser
 │   └── main.c                   # Entrypoint & help
 ├── assets/
-│   ├── rcre/                    # Amalgamated profiles: rcre_core.h, rcre_cv.h, rcre_ds.h, rcre.h
+│   ├── rcre/                    # Amalgamated profiles (rcre_core/cv/ds.h, rcre.h), LICENSE.RCRE, RCRE_VERSION
 │   ├── templates/               # Compile-checked starter sources (12 templates)
 │   └── test-frameworks/         # RCRE test_framework.h (default) + Unity (--test=unity)
 └── tests/
