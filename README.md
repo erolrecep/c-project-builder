@@ -7,8 +7,6 @@
 
 **C Project Builder (CPB) v2.0** is an ISO C23 project scaffolding and build-system generator powered by **RCRE (Recep's Code Run Everywhere)**. It generates zero-external-dependency C23 projects for **Data Science**, **Image Processing**, **Computer Vision**, **NLP**, and **HPC**, alongside classic standalone C templates (`basic`, `openmp`, `mpi`, `sdl2`, `sdl3`, `cuda`).
 
-> **Branch note:** `rcre_restructured_version` is the v2.0 RCRE-restructured architecture. The legacy v1.0 C99/STB/GSL version remains preserved on `main` for existing users.
-
 ---
 
 ## Key Highlights in v2.0
@@ -106,11 +104,23 @@ cpb config path
 cpb config log
 ```
 
-When developing inside the monorepo alongside `apps/rcre`, refresh all four RCRE amalgamation profiles (`core`, `cv`, `ds`, `full`), `test_framework.h`, and `LICENSE.RCRE` with:
+When developing inside the monorepo alongside `apps/rcre`, refresh all four RCRE amalgamation profiles (`core`, `cv`, `ds`, `full`), `test_framework.h`, `LICENSE.RCRE`, and the version stamp (`assets/rcre/RCRE_VERSION`) with:
 
 ```bash
-make sync-rcre
+make sync-rcre         # Sync vendored RCRE profiles & metadata
+make sync-rcre-verify  # Sync, clean rebuild, and run unit + E2E test suites
 ```
+
+### Automated RCRE Synchronization (GitHub Actions)
+
+This repository stays automatically aligned with `erolrecep/rcre`:
+
+- **`.github/workflows/ci.yml`** runs `make clean all test` across Ubuntu (`clang`, `gcc`) and macOS (`clang`) on pushes and PRs.
+- **`.github/workflows/sync-rcre.yml`** checks out the latest `erolrecep/rcre`, runs `make sync-rcre`, skips cleanly if no functional asset changed, builds `rcre/lib/librcre.a` to verify `--rcre=system` mode, runs the full CPB unit + E2E matrix under both `clang` and `gcc`, and commits/pushes to `main` only when all checks pass. It runs on:
+  - **`schedule`** every 6 hours (`cron: '0 */6 * * *'`) — zero secrets required.
+  - **`repository_dispatch`** (`event_type: rcre-updated`) — instant trigger on pushes to `erolrecep/rcre`.
+  - **`workflow_dispatch`** — manual trigger with optional `rcre_ref` input.
+- To enable **instant** push-triggered syncs from `erolrecep/rcre` (via `.github/workflows/notify-cpb.yml`), add a fine-grained PAT named `CPB_DISPATCH_TOKEN` with `Contents: Read and write` permission on `erolrecep/c-project-builder` as a repository secret in `erolrecep/rcre`. Without that secret, the 6-hour scheduled sync still keeps CPB up to date automatically.
 
 ---
 

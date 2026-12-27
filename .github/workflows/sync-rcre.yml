@@ -1,0 +1,90 @@
+name: Sync RCRE Assets
+
+on:
+  repository_dispatch:
+    types: [rcre-updated]
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      rcre_ref:
+        description: 'RCRE branch, tag, or SHA to sync from'
+        required: false
+        default: 'main'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-rcre
+  cancel-in-progress: false
+
+jobs:
+  sync-and-verify:
+    name: Sync & Verify Against Latest RCRE
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout c-project-builder
+        uses: actions/checkout@v4
+        with:
+          path: cpb
+
+      - name: Checkout RCRE
+        uses: actions/checkout@v4
+        with:
+          repository: erolrecep/rcre
+          ref: ${{ inputs.rcre_ref || 'main' }}
+          fetch-depth: 1
+          path: rcre
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang python3
+
+      - name: Sync RCRE Amalgamated Profiles & Metadata
+        run: |
+          make -C cpb sync-rcre RCRE_REPO="$(pwd)/rcre"
+
+      - name: Detect Functional Asset Changes
+        id: changes
+        run: |
+          if git -C cpb diff --quiet -- assets/rcre/*.h assets/rcre/LICENSE.RCRE assets/test-frameworks/rcre/test_framework.h; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "CPB is already up to date with RCRE."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            git -C cpb diff --stat -- assets/rcre/ assets/test-frameworks/rcre/test_framework.h
+          fi
+
+      - name: Build RCRE Static Archive (for --rcre=system E2E gate)
+        if: steps.changes.outputs.changed == 'true'
+        run: |
+          make -C rcre -j"$(nproc)" lib/librcre.a
+
+      - name: Verify CPB with clang (ASan/UBSan + E2E)
+        if: steps.changes.outputs.changed == 'true'
+        run: |
+          make -C cpb CC=clang clean all test RCRE_REPO="$(pwd)/rcre"
+
+      - name: Verify CPB with gcc (ASan/UBSan + E2E)
+        if: steps.changes.outputs.changed == 'true'
+        run: |
+          make -C cpb CC=gcc clean all test RCRE_REPO="$(pwd)/rcre"
+
+      - name: Commit & Push Updated RCRE Assets
+        if: steps.changes.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          cd cpb
+          RCRE_VER="$(awk -F= '/^RCRE_VERSION=/ {print $2}' assets/rcre/RCRE_VERSION)"
+          RCRE_SHA="$(awk -F= '/^RCRE_COMMIT=/ {print $2}' assets/rcre/RCRE_VERSION)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add assets/rcre/ assets/test-frameworks/rcre/test_framework.h
+          git commit -m "chore(rcre): sync RCRE v${RCRE_VER} (${RCRE_SHA})"
+          git pull --rebase origin main
+          git push origin main

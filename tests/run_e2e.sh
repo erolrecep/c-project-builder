@@ -3,7 +3,10 @@ set -euo pipefail
 
 CPB_BIN="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-RCRE_REPO="$(cd "$REPO_ROOT/../rcre" && pwd)"
+RCRE_REPO="${RCRE_REPO:-}"
+if [ -z "$RCRE_REPO" ] && [ -d "$REPO_ROOT/../rcre" ]; then
+    RCRE_REPO="$(cd "$REPO_ROOT/../rcre" && pwd)"
+fi
 
 TMP_ROOT="$(mktemp -d /tmp/cpb_e2e_XXXXXX)"
 trap 'rm -rf "$TMP_ROOT"' EXIT
@@ -26,7 +29,7 @@ ERR_LOG="$TMP_ROOT/stderr.log"
 "$CPB_BIN" templates > /dev/null 2>>"$ERR_LOG"
 "$CPB_BIN" config init > /dev/null 2>>"$ERR_LOG"
 "$CPB_BIN" config set cpb_data_dir "$REPO_ROOT/assets" > /dev/null 2>>"$ERR_LOG"
-"$CPB_BIN" config set rcre_prefix "$RCRE_REPO" > /dev/null 2>>"$ERR_LOG"
+"$CPB_BIN" config set rcre_prefix "${RCRE_REPO:-/tmp/rcre}" > /dev/null 2>>"$ERR_LOG"
 "$CPB_BIN" config show > /dev/null 2>>"$ERR_LOG"
 "$CPB_BIN" config log > /dev/null 2>>"$ERR_LOG"
 if [ -s "$ERR_LOG" ]; then
@@ -133,7 +136,7 @@ echo "  ✓ nlp, hpc, and data-science,image-processing all built, ran, and pass
 
 # 9. System RCRE linking mode (--rcre=system against ../rcre/lib/librcre.a if present)
 echo "[9/9] Testing --rcre=system linking mode..."
-if [ -f "$RCRE_REPO/lib/librcre.a" ]; then
+if [ -n "$RCRE_REPO" ] && [ -f "$RCRE_REPO/lib/librcre.a" ]; then
     (
         cd "$WORKDIR"
         "$CPB_BIN" create SysRcreApp --template=rcre --rcre=system >/dev/null
@@ -146,7 +149,7 @@ if [ -f "$RCRE_REPO/lib/librcre.a" ]; then
     )
     echo "  ✓ --rcre=system linked against librcre.a with zero vendored header copy"
 else
-    echo "  ⚠ Skipped --rcre=system link test ($RCRE_REPO/lib/librcre.a not built)"
+    echo "  ⚠ Skipped --rcre=system link test (RCRE_REPO/lib/librcre.a not available)"
 fi
 
 echo "======================================================================"
