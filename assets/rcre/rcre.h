@@ -7,9 +7,13 @@
 /**
  * @file rcre.h
  * @brief RCRE: Recep's Code Run Everywhere - Unified C23 CV & ML Engine
- * @version 1.0.0
- * 
+ *
  * Strict ISO C23 compliant, zero external dependencies.
+ *
+ * The library and ABI versions are defined solely by the RCRE_VERSION_* and
+ * RCRE_ABI_VERSION macros below (single source of truth). This comment
+ * intentionally does not repeat a version number so the two can never drift
+ * apart again.
  */
 
 #ifndef RCRE_H
@@ -585,6 +589,91 @@ RCRE_NODISCARD int rcre_cv_filter_emboss(RCRE_Tensor* kernel, RCRE_Arena* arena)
  * @brief Constructs a 3x3 High-Pass filter kernel tensor.
  */
 RCRE_NODISCARD int rcre_cv_filter_highpass(RCRE_Tensor* kernel, RCRE_Arena* arena);
+
+/* --- Bounded Strip-Streaming CV DAG Pipeline (Zero-Alloc Per-Strip) --- */
+
+#define RCRE_CV_STRIP_MAX_STAGES 32
+
+typedef enum {
+    RCRE_CV_MORPH_ERODE  = 0,
+    RCRE_CV_MORPH_DILATE = 1,
+    RCRE_CV_MORPH_OPEN   = 2,
+    RCRE_CV_MORPH_CLOSE  = 3
+} RCRE_CV_MorphOp;
+
+/**
+ * @brief Custom stage callback for strip-streaming CV pipelines.
+ *        Processes contiguous [buf_height, width, channels] float32 HWC data.
+ *        `aux` is a pre-allocated scratch buffer of identical byte size.
+ */
+typedef void (*rcre_cv_strip_stage_fn)(float* dst, const float* src, float* aux,
+                                       size_t width, size_t buf_height,
+                                       size_t channels, void* user_data);
+
+typedef enum {
+    RCRE_CV_STAGE_SCALE_SHIFT = 0,
+    RCRE_CV_STAGE_CLAMP,
+    RCRE_CV_STAGE_GAMMA,
+    RCRE_CV_STAGE_CONTRAST,
+    RCRE_CV_STAGE_NEGATE,
+    RCRE_CV_STAGE_THRESHOLD,
+    RCRE_CV_STAGE_RGB_TO_GRAY,
+    RCRE_CV_STAGE_CONVOLVE_2D,
+    RCRE_CV_STAGE_GAUSSIAN_BLUR,
+    RCRE_CV_STAGE_SHARPEN,
+    RCRE_CV_STAGE_SOBEL_MAG,
+    RCRE_CV_STAGE_MORPHOLOGY,
+    RCRE_CV_STAGE_CUSTOM
+} RCRE_CV_StripStageType;
+
+typedef struct RCRE_CV_StripStage {
+    RCRE_CV_StripStageType type;
+    union {
+        struct { int channel; float scale; float shift; } scale_shift;
+        struct { float min_val; float max_val; } clamp;
+        struct { float gamma; bool preserve_alpha; } gamma;
+        struct { float amount; bool preserve_alpha; } contrast;
+        struct { bool preserve_alpha; } negate;
+        struct { float thresh; bool preserve_alpha; } threshold;
+        struct { bool preserve_alpha; } rgb_to_gray;
+        struct { float k[49]; int ksize; bool auto_norm; bool clamp_01; bool preserve_alpha; } convolve;
+        struct { float sigma; bool preserve_alpha; } blur;
+        struct { float sigma; float amount; bool clamp_01; bool preserve_alpha; } sharpen;
+        struct { bool preserve_alpha; } sobel;
+        struct { RCRE_CV_MorphOp op; int radius; bool preserve_alpha; } morph;
+        struct { rcre_cv_strip_stage_fn fn; void* user_data; int halo_radius; } custom;
+    } p;
+} RCRE_CV_StripStage;
+
+typedef struct RCRE_CV_StripPipeline {
+    RCRE_CV_StripStage stages[RCRE_CV_STRIP_MAX_STAGES];
+    size_t count;
+    size_t strip_height; /* Default: 64 rows when 0 */
+} RCRE_CV_StripPipeline;
+
+typedef struct RCRE_CV_StripStats {
+    size_t peak_scratch_bytes;   /* Per-worker strip arena bytes */
+    size_t total_scratch_bytes;  /* Aggregate scratch bytes across workers */
+    size_t eager_equiv_bytes;    /* Total intermediate bytes if materialized eagerly */
+    size_t strips_processed;
+    int    cumulative_halo;
+    double elapsed_ms;
+} RCRE_CV_StripStats;
+
+void rcre_cv_strip_pipeline_init(RCRE_CV_StripPipeline* p);
+RCRE_NODISCARD int rcre_cv_strip_pipeline_add(RCRE_CV_StripPipeline* p, RCRE_CV_StripStage stage);
+RCRE_NODISCARD int rcre_cv_strip_pipeline_halo(const RCRE_CV_StripPipeline* p);
+RCRE_NODISCARD size_t rcre_cv_strip_pipeline_scratch_bytes(const RCRE_CV_StripPipeline* p,
+                                                           size_t width, size_t channels,
+                                                           size_t num_workers);
+RCRE_NODISCARD int rcre_cv_strip_pipeline_run(const RCRE_CV_StripPipeline* p,
+                                              const RCRE_Tensor* src, RCRE_Tensor* dst,
+                                              RCRE_ThreadPool* pool, RCRE_Arena* scratch,
+                                              RCRE_CV_StripStats* stats);
+RCRE_NODISCARD int rcre_cv_strip_pipeline_run_eager(const RCRE_CV_StripPipeline* p,
+                                                    const RCRE_Tensor* src, RCRE_Tensor* dst,
+                                                    RCRE_Arena* scratch,
+                                                    RCRE_CV_StripStats* stats);
 
 /* --- Feature Detection, Descriptors & Matching --- */
 
@@ -1246,7 +1335,10 @@ typedef enum {
     RCRE_CPU_FEAT_AVX512F     = (1 << 4),
     RCRE_CPU_FEAT_WASM_SIMD   = (1 << 5),
     RCRE_CPU_FEAT_ARM_SVE2    = (1 << 6),
-    RCRE_CPU_FEAT_ARM_DOTPROD = (1 << 7)
+    RCRE_CPU_FEAT_ARM_DOTPROD = (1 << 7),
+    RCRE_CPU_FEAT_ARM_BF16    = (1 << 8),
+    RCRE_CPU_FEAT_ARM_I8MM    = (1 << 9),
+    RCRE_CPU_FEAT_AVX512_BF16 = (1 << 10)
 } RCRE_CpuFeatures;
 
 typedef void (*rcre_gemm_fn)(size_t M, size_t N, size_t K, float alpha, 
@@ -1277,12 +1369,24 @@ typedef void (*rcre_axpy_fn)(size_t n, float alpha, const float* x, float* y);
 /* ---- H0 (2.1.0): 64-bit doubles + the HPC op matrix ---------------------
  * F64 is the scientific substrate: every algorithm that needs double
  * precision calls the dispatched f64 op and transparently gets scalar /
- * NEON (4-wide) / AVX2 (4-wide) / AVX-512 (8-wide) on the host. f32 gets
+ * NEON (2-wide) / AVX2 (4-wide) / AVX-512 (8-wide) on the host. f32 gets
  * the same gemv/scale/sum cells so the op matrix is complete. */
 typedef void (*rcre_gemm_f64_fn)(size_t M, size_t N, size_t K, double alpha,
                                  const double* A, size_t lda,
                                  const double* B, size_t ldb,
                                  double beta, double* C, size_t ldc);
+typedef void (*rcre_gemm_f32_ex_fn)(bool transA, bool transB,
+                                    size_t M, size_t N, size_t K, float alpha,
+                                    const float* A, size_t lda,
+                                    const float* B, size_t ldb,
+                                    float beta, float* C, size_t ldc,
+                                    RCRE_Arena* scratch);
+typedef void (*rcre_gemm_f64_ex_fn)(bool transA, bool transB,
+                                    size_t M, size_t N, size_t K, double alpha,
+                                    const double* A, size_t lda,
+                                    const double* B, size_t ldb,
+                                    double beta, double* C, size_t ldc,
+                                    RCRE_Arena* scratch);
 typedef double (*rcre_dot_f64_fn)(const double* x, const double* y, size_t n);
 typedef void (*rcre_axpy_f64_fn)(size_t n, double alpha, const double* x, double* y);
 typedef void (*rcre_gemv_f64_fn)(size_t M, size_t N, double alpha,
@@ -1311,6 +1415,11 @@ typedef struct RCRE_CpuTopology {
     uint32_t eff_cores;             /* Asymmetric Efficiency (E) cores (Apple/hybrid)  */
     uint32_t effective_quota_cores; /* Effective cgroup v2 / scheduler allowed cores   */
     uint64_t total_ram_bytes;       /* Total physical/unified memory in bytes          */
+    /* Cache hierarchy sizes (appended for ABI compatibility; 0 if unknown/absent) */
+    uint32_t l1d_bytes;             /* Per-core L1 data cache size in bytes            */
+    uint32_t l2_bytes;              /* Per-core/cluster L2 cache size in bytes         */
+    uint32_t l3_bytes;              /* Shared L3 cache size in bytes (0 if absent)     */
+    uint32_t cache_line_bytes;      /* Coherency cache-line size in bytes (64 or 128)  */
 } RCRE_CpuTopology;
 
 typedef struct RCRE_HalDispatch {
@@ -1341,6 +1450,9 @@ typedef struct RCRE_HalDispatch {
     rcre_find_substr_fn    find_substr;
     rcre_ascii_case_fn     ascii_to_lower;
     rcre_ascii_case_fn     ascii_to_upper;
+    /* BLIS-style packed & transposed GEMM extensions (ABI-appended) */
+    rcre_gemm_f32_ex_fn    gemm_f32_ex;
+    rcre_gemm_f64_ex_fn    gemm_f64_ex;
 } RCRE_HalDispatch;
 
 extern RCRE_HalDispatch rcre_hal;
@@ -1455,6 +1567,25 @@ void rcre_linalg_gemm_f64(size_t M, size_t N, size_t K, double alpha,
 void rcre_linalg_gemm_blocked_f64(size_t M, size_t N, size_t K, double alpha,
                                   const double* A, size_t lda, const double* B, size_t ldb,
                                   double beta, double* C, size_t ldc);
+/**
+ * @brief Transposed & arena-scratch-capable BLIS-style GEMM, f32.
+ *
+ * Computes C = alpha * op(A) * op(B) + beta * C (row-major).
+ * When scratch is non-NULL, uses L2-sized panels from the caller's arena
+ * (restored via rcre_arena_temp_end before returning). When scratch is NULL
+ * or insufficient, falls back transparently to bounded stack scratch (zero malloc).
+ */
+void rcre_linalg_gemm_f32_ex(bool transA, bool transB,
+                             size_t M, size_t N, size_t K, float alpha,
+                             const float* A, size_t lda, const float* B, size_t ldb,
+                             float beta, float* C, size_t ldc, RCRE_Arena* scratch);
+/**
+ * @brief Transposed & arena-scratch-capable BLIS-style GEMM, f64.
+ */
+void rcre_linalg_gemm_f64_ex(bool transA, bool transB,
+                             size_t M, size_t N, size_t K, double alpha,
+                             const double* A, size_t lda, const double* B, size_t ldb,
+                             double beta, double* C, size_t ldc, RCRE_Arena* scratch);
 /** y = alpha*A*x + beta*y, f32 (A is MxN row-major). */
 void rcre_linalg_gemv_f32(size_t M, size_t N, float alpha,
                           const float* A, size_t lda, const float* x,
@@ -2992,6 +3123,24 @@ RCRE_NODISCARD RCRE_Slice rcre_path_join(RCRE_Arena* arena, RCRE_Slice a, RCRE_S
 extern "C" {
 #endif
 
+/* Optional opaque GPU context handle (defined in include/extras/rcre_gpu.h). */
+typedef struct RCRE_GpuCtx RCRE_GpuCtx;
+
+/* ========================================================================= */
+/* 0. Optional Thread-Local Execution Context for Autograd GEMM/Conv2D       */
+/* ========================================================================= */
+
+typedef struct RCRE_AutogradExecCtx {
+    RCRE_ThreadPool* pool;        /* Optional threadpool for MT SGEMM (NULL = 1T) */
+    RCRE_GpuCtx*     gpu_ctx;     /* Optional H6 GPU ctx ("metal"/"cuda"/"cpu")   */
+    size_t           gpu_min_ops; /* Min M*N*K FLOPs to offload to GPU (0 = 2M)   */
+} RCRE_AutogradExecCtx;
+
+/** Sets the calling thread's autograd execution context (NULL resets to default 1T CPU). */
+void rcre_autograd_set_exec_ctx(const RCRE_AutogradExecCtx* ctx);
+/** Returns the calling thread's active autograd execution context. */
+RCRE_NODISCARD RCRE_AutogradExecCtx rcre_autograd_get_exec_ctx(void);
+
 /* ========================================================================= */
 /* 1. Scalar Reverse-Mode Automatic Differentiation (DAG / Micrograd-style)   */
 /* ========================================================================= */
@@ -3165,8 +3314,13 @@ RCRE_NODISCARD RCRE_Tensor* rcre_autograd_reshape(RCRE_TensorTape* tape, RCRE_Te
 RCRE_NODISCARD RCRE_Tensor* rcre_autograd_slice_cols(RCRE_TensorTape* tape, RCRE_Tensor* x, size_t col_start, size_t col_width);
 RCRE_NODISCARD RCRE_Tensor* rcre_autograd_concat_channels(RCRE_TensorTape* tape, RCRE_Tensor* a, RCRE_Tensor* b);
 RCRE_NODISCARD RCRE_Tensor* rcre_autograd_upsample2d_nearest(RCRE_TensorTape* tape, RCRE_Tensor* x, size_t scale);
+RCRE_NODISCARD RCRE_Tensor* rcre_autograd_upsample2d_bilinear(RCRE_TensorTape* tape, RCRE_Tensor* x, size_t scale_h, size_t scale_w, bool align_corners);
 RCRE_NODISCARD RCRE_Tensor* rcre_autograd_avgpool2d(RCRE_TensorTape* tape, RCRE_Tensor* x, size_t kernel_size, size_t stride);
+RCRE_NODISCARD RCRE_Tensor* rcre_autograd_maxpool2d(RCRE_TensorTape* tape, RCRE_Tensor* x, size_t kernel_size, size_t stride);
+RCRE_NODISCARD RCRE_Tensor* rcre_autograd_center_crop_4d(RCRE_TensorTape* tape, RCRE_Tensor* x, size_t target_h, size_t target_w);
+RCRE_NODISCARD RCRE_Tensor* rcre_autograd_pad_4d(RCRE_TensorTape* tape, RCRE_Tensor* x, size_t pad_top, size_t pad_bottom, size_t pad_left, size_t pad_right, float value);
 RCRE_NODISCARD RCRE_Tensor* rcre_autograd_conv2d(RCRE_TensorTape* tape, RCRE_Tensor* x, RCRE_Tensor* weight, size_t stride, size_t padding);
+RCRE_NODISCARD RCRE_Tensor* rcre_autograd_conv_transpose2d(RCRE_TensorTape* tape, RCRE_Tensor* x, RCRE_Tensor* weight, size_t stride, size_t padding, size_t output_padding);
 RCRE_NODISCARD RCRE_Tensor* rcre_autograd_patchify(RCRE_TensorTape* tape, RCRE_Tensor* img, size_t patch_size);
 RCRE_NODISCARD RCRE_Tensor* rcre_autograd_unpatchify(RCRE_TensorTape* tape, RCRE_Tensor* tokens, size_t channels, size_t height, size_t width, size_t patch_size);
 RCRE_NODISCARD RCRE_Tensor* rcre_autograd_add_pos_emb_3d(RCRE_TensorTape* tape, RCRE_Tensor* x, RCRE_Tensor* pos_emb);
@@ -3201,6 +3355,40 @@ float rcre_loss_kl_divergence(const RCRE_Tensor* mu, const RCRE_Tensor* logvar, 
  * reconstruction loss on the same tape. Returns the unweighted mean KL value;
  * adds beta * dKL/dmu and beta * dKL/dlogvar into grad_mu->grad / grad_logvar->grad. */
 float rcre_loss_kl_divergence_add(const RCRE_Tensor* mu, const RCRE_Tensor* logvar, float beta, RCRE_Tensor* grad_mu, RCRE_Tensor* grad_logvar);
+
+/* Numerically stable binary cross-entropy with logits. pos_weight <= 0 means 1.0f. */
+float rcre_loss_bce_with_logits(const RCRE_Tensor* logits, const RCRE_Tensor* targets, float pos_weight, RCRE_Tensor* grad_out);
+
+/* Per-pixel softmax cross-entropy for 4D [N, C, H, W] logits and [N * H * W] masks.
+ * class_weights may be NULL; ignore_index = RCRE_NPOS disables ignoring. */
+float rcre_loss_spatial_ce_logits(const RCRE_Tensor* logits, const size_t* masks, const float* class_weights, size_t ignore_index, RCRE_Tensor* grad_out);
+
+/* Differentiable Soft Dice loss over 4D [N, C, H, W] logits.
+ * binary_mode=true applies sigmoid per element; false applies channel softmax against one-hot targets.
+ * Returns unweighted Dice loss; writes loss_weight * dL/dlogits into grad_out->grad (= or +=). */
+float rcre_loss_soft_dice_weighted(const RCRE_Tensor* logits, const RCRE_Tensor* targets, float smooth, bool binary_mode, float loss_weight, bool accumulate_grad, RCRE_Tensor* grad_out);
+float rcre_loss_soft_dice(const RCRE_Tensor* logits, const RCRE_Tensor* targets, float smooth, bool binary_mode, bool accumulate_grad, RCRE_Tensor* grad_out);
+
+/* Edge-preserving restoration losses (MAE L1 and smooth Charbonnier L1). */
+float rcre_loss_l1(const RCRE_Tensor* preds, const RCRE_Tensor* targets, RCRE_Tensor* grad_out);
+float rcre_loss_charbonnier(const RCRE_Tensor* preds, const RCRE_Tensor* targets, float eps, RCRE_Tensor* grad_out);
+
+/* Segmentation evaluation metrics & mask conversion. */
+typedef struct RCRE_SegMetrics {
+    float  mean_iou;
+    float  mean_dice;
+    float  pixel_acc;
+    size_t valid_pixels;
+} RCRE_SegMetrics;
+
+RCRE_NODISCARD int rcre_seg_logits_to_mask(
+    const RCRE_Tensor* logits, float binary_thresh, size_t* out_mask);
+
+RCRE_NODISCARD int rcre_metric_seg_eval(
+    const size_t* pred_masks, const size_t* target_masks,
+    size_t num_pixels, size_t num_classes, size_t ignore_index,
+    float* out_class_iou, float* out_class_dice,
+    RCRE_SegMetrics* out_summary);
 
 /*
  * Returns the index of the first target outside [0, num_classes), or -1 if
@@ -3474,14 +3662,31 @@ typedef struct {
     bool owns_heap;
 } RCRE_GPTActs;
 
+/* Storage precision for the inference Key-Value (KV) Cache */
+typedef enum {
+    RCRE_KV_F32 = 0,   /* Full 32-bit float (default, exact parity)         */
+    RCRE_KV_F16 = 1,   /* IEEE-754 half precision (2x memory reduction)     */
+    RCRE_KV_Q8  = 2    /* Per-(layer,head,pos) int8 + f32 scale (~3.6-4x)   */
+} RCRE_KVDType;
+
 /* Inference Key-Value (KV) Cache for O(1) Token Generation */
 typedef struct {
-    float *k;          /* Key cache: (L, H, max_T, d_k)                      */
-    float *v;          /* Value cache: (L, H, max_T, d_k)                    */
+    float *k;          /* F32 Key cache view (NULL for F16/Q8)               */
+    float *v;          /* F32 Value cache view (NULL for F16/Q8)             */
     int max_seq_len;
     int current_pos;
     RCRE_Arena *arena;
     bool owns_heap;
+    /* Extended precision / metadata fields (appended for compatibility) */
+    RCRE_KVDType dtype;
+    int num_layers;
+    int num_heads;
+    int head_dim;
+    void *k_data;      /* Raw K storage: [L, H, max_T, d_k]                  */
+    void *v_data;      /* Raw V storage: [L, H, max_T, d_k]                  */
+    float *k_scales;   /* Per-slot scales for RCRE_KV_Q8: [L, H, max_T]      */
+    float *v_scales;   /* Per-slot scales for RCRE_KV_Q8: [L, H, max_T]      */
+    size_t storage_bytes; /* Total K + V (+ scales) backing bytes            */
 } RCRE_KVCache;
 
 /* AdamW Optimizer Configuration for Transformers */
@@ -3617,11 +3822,16 @@ void rcre_gpt_backward(RCRE_GPTModel *model, RCRE_GPTActs *acts, const int *inpu
 
 /* KV-Cache Functions */
 RCRE_NODISCARD RCRE_KVCache* rcre_kv_cache_create(RCRE_GPTConfig config, RCRE_Arena *arena);
+RCRE_NODISCARD RCRE_KVCache* rcre_kv_cache_create_ex(RCRE_GPTConfig config, RCRE_KVDType dtype, RCRE_Arena *arena);
 void rcre_kv_cache_reset(RCRE_KVCache *cache);
 void rcre_kv_cache_free(RCRE_KVCache *cache);
 /* Returns false on invalid pos/token or allocation failure (out_logits
  * left unchanged). */
 bool rcre_gpt_forward_token(RCRE_GPTModel *model, RCRE_KVCache *cache, int token, int pos, float *out_logits);
+/* Batched prefill / chunked forward pass writing tokens[0..num_tokens-1]
+ * starting at start_pos into cache. If out_last_logits is non-NULL, runs
+ * final LayerNorm + LM head on the last token only. */
+bool rcre_gpt_forward_tokens(RCRE_GPTModel *model, RCRE_KVCache *cache, const int *tokens, int num_tokens, int start_pos, float *out_last_logits);
 
 /* ========================================================================= */
 /* Tokenization Subsystems                                                   */
@@ -4793,8 +5003,10 @@ RCRE_NODISCARD int rcre_codec_save_jpeg(const RCRE_Tensor* img, const char* file
 /* 2. Minimal Zero-Dependency ONNX Protobuf Inference Subset                 */
 /* ========================================================================= */
 
-#define RCRE_ONNX_MAX_NODES   128
-#define RCRE_ONNX_MAX_TENSORS 256
+#define RCRE_ONNX_MAX_NODES   512
+#define RCRE_ONNX_MAX_TENSORS 1024
+#define RCRE_ONNX_MAX_NAME    128
+#define RCRE_ONNX_MAX_INPUTS  6
 
 typedef enum {
     RCRE_ONNX_OP_UNKNOWN = 0,
@@ -4805,38 +5017,84 @@ typedef enum {
     RCRE_ONNX_OP_SOFTMAX,
     RCRE_ONNX_OP_CONV,
     RCRE_ONNX_OP_MAXPOOL,
-    RCRE_ONNX_OP_GLOBAL_AVG_POOL
+    RCRE_ONNX_OP_GLOBAL_AVG_POOL,
+    /* U-Net & modern vision extensions */
+    RCRE_ONNX_OP_AVGPOOL,
+    RCRE_ONNX_OP_CONV_TRANSPOSE,
+    RCRE_ONNX_OP_RESIZE,
+    RCRE_ONNX_OP_CONCAT,
+    RCRE_ONNX_OP_GROUP_NORM,
+    RCRE_ONNX_OP_BATCH_NORM,
+    RCRE_ONNX_OP_INSTANCE_NORM,
+    RCRE_ONNX_OP_SIGMOID,
+    RCRE_ONNX_OP_LEAKY_RELU,
+    RCRE_ONNX_OP_SILU,
+    RCRE_ONNX_OP_TANH,
+    RCRE_ONNX_OP_MUL,
+    RCRE_ONNX_OP_SUB,
+    RCRE_ONNX_OP_DIV,
+    RCRE_ONNX_OP_CLIP,
+    RCRE_ONNX_OP_SLICE,
+    RCRE_ONNX_OP_PAD,
+    RCRE_ONNX_OP_CONSTANT,
+    RCRE_ONNX_OP_IDENTITY,
+    RCRE_ONNX_OP_CAST
 } RCRE_ONNXOpType;
 
 typedef struct {
-    char*  name;
-    float* data;
-    size_t dims[4];
-    uint8_t ndim;
-    size_t numel;
+    char*    name;
+    float*   data;       /* Populated for FLOAT (1) and FLOAT16 (10, auto-converted) */
+    int64_t* i64_data;   /* Populated for INT64 (7)                                  */
+    int      data_type;  /* ONNX TensorProto.DataType: 1=F32, 7=I64, 10=F16          */
+    size_t   dims[4];
+    uint8_t  ndim;
+    size_t   numel;
 } RCRE_ONNXTensor;
 
 typedef struct {
     RCRE_ONNXOpType op;
-    char            inputs[4][64];
+    char            inputs[RCRE_ONNX_MAX_INPUTS][RCRE_ONNX_MAX_NAME];
     size_t          n_inputs;
-    char            output[64];
+    char            output[RCRE_ONNX_MAX_NAME];
     int             stride;
+    int             stride_h;
+    int             stride_w;
     int             pad;
+    int             pad_top;
+    int             pad_left;
+    int             pad_bottom;
+    int             pad_right;
     int             kernel;
+    int             kernel_h;
+    int             kernel_w;
+    int             out_pad_h;
+    int             out_pad_w;
     int             trans_b;
+    int             axis;
+    int             num_groups;
+    float           eps;
+    float           alpha;
+    char            mode[32];       /* "nearest", "linear", "constant"          */
+    char            coord_mode[32]; /* "half_pixel", "align_corners", "asymmetric" */
+    bool            has_const_val;
+    RCRE_ONNXTensor const_val;
 } RCRE_ONNXNode;
 
 typedef struct {
-    char            input_name[64];
-    char            output_name[64];
-    RCRE_ONNXTensor initializers[RCRE_ONNX_MAX_TENSORS];
-    size_t          n_init;
-    RCRE_ONNXNode   nodes[RCRE_ONNX_MAX_NODES];
-    size_t          n_nodes;
+    char             input_name[RCRE_ONNX_MAX_NAME];
+    char             output_name[RCRE_ONNX_MAX_NAME];
+    char             graph_inputs[8][RCRE_ONNX_MAX_NAME];
+    size_t           n_graph_inputs;
+    RCRE_ONNXTensor* initializers;
+    size_t           n_init;
+    size_t           init_cap;
+    RCRE_ONNXNode*   nodes;
+    size_t           n_nodes;
+    size_t           node_cap;
 } RCRE_ONNXModel;
 
 RCRE_NODISCARD int rcre_onnx_load_buffer(const void* buf, size_t size, RCRE_ONNXModel* out_model);
+RCRE_NODISCARD int rcre_onnx_load_file(const char* filepath, RCRE_ONNXModel* out_model);
 RCRE_NODISCARD int rcre_onnx_run(const RCRE_ONNXModel* model, const RCRE_Tensor* input,
                                  RCRE_Arena* arena, RCRE_Tensor* output);
 void rcre_onnx_free(RCRE_ONNXModel* model);
@@ -5728,7 +5986,7 @@ typedef struct {
     bool   output_sigmoid;  /* true: [0,1] sigmoid; false: [-1,1] tanh      */
 } RCRE_ConvAEConfig;
 
-typedef struct {
+typedef struct RCRE_ConvAE {
     RCRE_ConvAEConfig cfg;
     size_t feat_h;          /* height / 4                                   */
     size_t feat_w;          /* width  / 4                                   */
@@ -5857,7 +6115,7 @@ typedef enum : uint8_t {
     RCRE_DIFF_SCHED_COSINE = 1
 } RCRE_DiffSchedType;
 
-typedef struct {
+typedef struct RCRE_DiffSchedule {
     size_t num_steps;                /* T (e.g., 50, 100, 1000) */
     RCRE_DiffSchedType type;
     float* betas;
@@ -5908,7 +6166,7 @@ typedef struct {
     RCRE_Tensor* skip_b;    /* [out_ch]              or NULL if in_ch == out_ch */
 } RCRE_UNetResBlock;
 
-typedef struct {
+typedef struct RCRE_TinyUNet {
     RCRE_TinyUNetConfig cfg;
 
     /* Time embedding MLP: [time_dim -> time_dim -> time_dim] */
@@ -6206,6 +6464,18 @@ RCRE_NODISCARD int rcre_gen_load_quantized(
 );
 
 /**
+ * @brief Loads and dequantizes an "RGQ1" quantized checkpoint directly from an
+ *        in-memory byte buffer (ideal for WebAssembly fetch() without filesystem I/O).
+ */
+RCRE_NODISCARD int rcre_gen_load_quantized_mem(
+    RCRE_Tensor* const* params,
+    size_t num_params,
+    const uint8_t* data,
+    size_t nbytes,
+    RCRE_GenQuantType* out_qtype
+);
+
+/**
  * @brief Auto-detects file format ("RGC1", "RGQ1", or ".safetensors") and loads
  *        weights into params[]. Optionally writes human-readable format tag.
  */
@@ -6218,11 +6488,1398 @@ RCRE_NODISCARD int rcre_gen_load_any(
     size_t max_fmt
 );
 
+/* ========================================================================= */
+/* 7. Text-Conditioned Diffusion Transformer (RCRE_TextDiT) w/ CFG & DDIM    */
+/* ========================================================================= */
+
+typedef struct {
+    size_t in_channels;     /* 3 for RGB pixel space; 4 for latent space     */
+    size_t height;          /* Divisible by patch_size (e.g., 32 or 16)      */
+    size_t width;           /* Divisible by patch_size (e.g., 32 or 16)      */
+    size_t patch_size;      /* e.g., 4 for 32x32, 2 for 16x16                */
+    size_t embed_dim;       /* Even & divisible by num_heads (e.g., 128)     */
+    size_t num_heads;       /* e.g., 4                                       */
+    size_t num_layers;      /* DiT depth (e.g., 4)                           */
+    size_t mlp_dim;         /* DiT & text encoder MLP width (e.g., 256)      */
+    size_t vocab_size;      /* Prompt token vocabulary (0 = <pad>/<null>)    */
+    size_t max_tokens;      /* Fixed prompt token sequence length (e.g., 16) */
+} RCRE_TextDiTConfig;
+
+typedef struct {
+    RCRE_TextDiTConfig cfg;
+    size_t num_patches;
+    size_t patch_dim;
+
+    /* Image patch embedder */
+    RCRE_Tensor* patch_w;       /* [patch_dim, embed_dim]     */
+    RCRE_Tensor* patch_b;       /* [embed_dim]                */
+    RCRE_Tensor* pos_emb;       /* [num_patches, embed_dim]   */
+
+    /* Timestep MLP */
+    RCRE_Tensor* time_fc1_w;    /* [embed_dim, embed_dim]     */
+    RCRE_Tensor* time_fc1_b;    /* [embed_dim]                */
+    RCRE_Tensor* time_fc2_w;    /* [embed_dim, embed_dim]     */
+    RCRE_Tensor* time_fc2_b;    /* [embed_dim]                */
+
+    /* 1-Layer Sequence-Aware Transformer Text Encoder */
+    RCRE_Tensor* txt_tok_emb;   /* [vocab_size, embed_dim]    */
+    RCRE_Tensor* txt_pos_emb;   /* [max_tokens, embed_dim]    */
+    RCRE_Tensor* txt_ln1_g;     /* [embed_dim]                */
+    RCRE_Tensor* txt_ln1_b;     /* [embed_dim]                */
+    RCRE_Tensor* txt_wq;        /* [embed_dim, embed_dim]     */
+    RCRE_Tensor* txt_bq;        /* [embed_dim]                */
+    RCRE_Tensor* txt_wk;        /* [embed_dim, embed_dim]     */
+    RCRE_Tensor* txt_bk;        /* [embed_dim]                */
+    RCRE_Tensor* txt_wv;        /* [embed_dim, embed_dim]     */
+    RCRE_Tensor* txt_bv;        /* [embed_dim]                */
+    RCRE_Tensor* txt_wo;        /* [embed_dim, embed_dim]     */
+    RCRE_Tensor* txt_bo;        /* [embed_dim]                */
+    RCRE_Tensor* txt_ln2_g;     /* [embed_dim]                */
+    RCRE_Tensor* txt_ln2_b;     /* [embed_dim]                */
+    RCRE_Tensor* txt_fc1_w;     /* [embed_dim, mlp_dim]       */
+    RCRE_Tensor* txt_fc1_b;     /* [mlp_dim]                  */
+    RCRE_Tensor* txt_fc2_w;     /* [mlp_dim, embed_dim]       */
+    RCRE_Tensor* txt_fc2_b;     /* [embed_dim]                */
+    RCRE_Tensor* txt_ln_f_g;    /* [embed_dim]                */
+    RCRE_Tensor* txt_ln_f_b;    /* [embed_dim]                */
+    RCRE_Tensor* txt_proj1_w;   /* [embed_dim, embed_dim]     */
+    RCRE_Tensor* txt_proj1_b;   /* [embed_dim]                */
+    RCRE_Tensor* txt_proj2_w;   /* [embed_dim, embed_dim]     */
+    RCRE_Tensor* txt_proj2_b;   /* [embed_dim]                */
+
+    /* DiT AdaLN-Zero Transformer Blocks */
+    RCRE_DiTBlock* blocks;      /* [num_layers]               */
+
+    /* Final AdaLN-Zero + linear unpatchify head */
+    RCRE_Tensor* final_ada_w;   /* [embed_dim, 2 * embed_dim] */
+    RCRE_Tensor* final_ada_b;   /* [2 * embed_dim]            */
+    RCRE_Tensor* final_w;       /* [embed_dim, patch_dim]     */
+    RCRE_Tensor* final_b;       /* [patch_dim]                */
+} RCRE_TextDiT;
+
+typedef struct {
+    const RCRE_TextDiT*      model;
+    const RCRE_DiffSchedule* sched;
+    RCRE_Tensor*             x;             /* Current noisy state [1, C, H, W] */
+    RCRE_Tensor*             x0_pred;       /* Latest predicted clean x0 [1, C, H, W] */
+    RCRE_Tensor*             txt_cond;      /* Precomputed prompt emb [1, D] */
+    RCRE_Tensor*             txt_uncond;    /* Precomputed null emb [1, D] */
+    size_t                   total_steps;
+    size_t                   cur_step;
+    float                    guidance_scale;
+    float                    eta;
+    float                    clip_limit;    /* 1.0f for pixel space, 4.0f for latent */
+    uint64_t                 rng_state;
+} RCRE_TextDiTDdimState;
+
+RCRE_NODISCARD RCRE_TextDiT* rcre_textdit_create(RCRE_Arena* arena, RCRE_TextDiTConfig cfg, uint64_t* rng);
+RCRE_NODISCARD size_t rcre_textdit_param_count(const RCRE_TextDiT* m);
+RCRE_NODISCARD size_t rcre_textdit_params(const RCRE_TextDiT* m, RCRE_Tensor** out_params, size_t max_params);
+
+/** Encodes token_ids [batch_size * max_tokens] into [batch_size, embed_dim]. */
+RCRE_NODISCARD RCRE_Tensor* rcre_textdit_encode_text(
+    const RCRE_TextDiT* m, RCRE_TensorTape* tape,
+    const size_t* token_ids, size_t batch_size);
+
+/** Forward pass using a precomputed text embedding [N, embed_dim]. */
+RCRE_NODISCARD RCRE_Tensor* rcre_textdit_forward_cond(
+    const RCRE_TextDiT* m, RCRE_TensorTape* tape,
+    RCRE_Tensor* x_t, const float* timesteps, RCRE_Tensor* txt_emb);
+
+/** End-to-end forward pass from noisy x_t, timesteps, and token_ids [N * max_tokens]. */
+RCRE_NODISCARD RCRE_Tensor* rcre_textdit_forward(
+    const RCRE_TextDiT* m, RCRE_TensorTape* tape,
+    RCRE_Tensor* x_t, const float* timesteps, const size_t* token_ids);
+
+/** Initializes interactive step-by-step DDIM sampling with Classifier-Free Guidance. */
+RCRE_NODISCARD int rcre_textdit_ddim_init(
+    RCRE_TextDiTDdimState* st,
+    const RCRE_TextDiT* m,
+    const RCRE_DiffSchedule* sched,
+    RCRE_Arena* state_arena,
+    RCRE_Arena* scratch,
+    const size_t* prompt_tokens,
+    size_t ddim_steps,
+    float guidance_scale,
+    float eta,
+    float clip_limit,
+    uint64_t seed);
+
+/** Executes one DDIM denoising step. Returns 1 while more steps remain, 0 when done, <0 on error. */
+RCRE_NODISCARD int rcre_textdit_ddim_step(RCRE_TextDiTDdimState* st, RCRE_Arena* scratch);
+
+/**
+ * @brief Initializes interactive Rectified Flow (Flow Matching / SD3-Flux ODE) sampling
+ *        with Classifier-Free Guidance. Uses t in [1 -> 0] scaled by 100.0 for sinusoidal
+ *        timestep embeddings and Euler update x_{t-dt} = x_t - dt * v_cfg.
+ */
+RCRE_NODISCARD int rcre_textdit_flow_init(
+    RCRE_TextDiTDdimState* st,
+    const RCRE_TextDiT* m,
+    RCRE_Arena* state_arena,
+    RCRE_Arena* scratch,
+    const size_t* prompt_tokens,
+    size_t flow_steps,
+    float guidance_scale,
+    float clip_limit,
+    uint64_t seed);
+
+/** Executes one Rectified Flow Euler ODE step. Returns 1 while steps remain, 0 when done, <0 on error. */
+RCRE_NODISCARD int rcre_textdit_flow_step(RCRE_TextDiTDdimState* st, RCRE_Arena* scratch);
+
+/* ========================================================================= */
+/* 8. Spatial Convolutional VAE (RCRE_SpatialVAE) for Latent Diffusion       */
+/* ========================================================================= */
+
+typedef struct {
+    size_t in_channels;     /* 3 (RGB)                                       */
+    size_t height;          /* Divisible by 4 (e.g., 64)                     */
+    size_t width;           /* Divisible by 4 (e.g., 64)                     */
+    size_t base_channels;   /* Stage 1 channels (e.g., 32; stage 2 = 2*C)    */
+    size_t latent_channels; /* Spatial latent channels (e.g., 4)             */
+    float  latent_scale;    /* Latent std normalization factor (default 1.0) */
+} RCRE_SpatialVAEConfig;
+
+typedef struct {
+    RCRE_SpatialVAEConfig cfg;
+    size_t latent_h;        /* height / 4 */
+    size_t latent_w;        /* width  / 4 */
+
+    /* Encoder: 3->C (s2), C->2C (s2), res 2C->2C, mu 2C->Z, lv 2C->Z */
+    RCRE_Tensor* enc_conv1_w; RCRE_Tensor* enc_conv1_b;
+    RCRE_Tensor* enc_conv2_w; RCRE_Tensor* enc_conv2_b;
+    RCRE_Tensor* enc_res1_w;  RCRE_Tensor* enc_res1_b;
+    RCRE_Tensor* enc_mu_w;    RCRE_Tensor* enc_mu_b;
+    RCRE_Tensor* enc_lv_w;    RCRE_Tensor* enc_lv_b;
+
+    /* Decoder: Z->2C, res 2C->2C, up2x, 2C->C, res C->C, up2x, C->C, C->3 */
+    RCRE_Tensor* dec_in_w;    RCRE_Tensor* dec_in_b;
+    RCRE_Tensor* dec_res1_w;  RCRE_Tensor* dec_res1_b;
+    RCRE_Tensor* dec_up1_w;   RCRE_Tensor* dec_up1_b;
+    RCRE_Tensor* dec_res2_w;  RCRE_Tensor* dec_res2_b;
+    RCRE_Tensor* dec_up2_w;   RCRE_Tensor* dec_up2_b;
+    RCRE_Tensor* dec_out_w;   RCRE_Tensor* dec_out_b;
+} RCRE_SpatialVAE;
+
+#define RCRE_SPATIALVAE_NUM_PARAMS 22
+
+RCRE_NODISCARD RCRE_SpatialVAE* rcre_spatialvae_create(RCRE_Arena* arena, RCRE_SpatialVAEConfig cfg, uint64_t* rng);
+RCRE_NODISCARD size_t rcre_spatialvae_params(const RCRE_SpatialVAE* m, RCRE_Tensor** out_params, size_t max_params);
+RCRE_NODISCARD int rcre_spatialvae_encode(
+    const RCRE_SpatialVAE* m, RCRE_TensorTape* tape, RCRE_Tensor* x,
+    RCRE_Tensor** out_mu, RCRE_Tensor** out_logvar);
+RCRE_NODISCARD RCRE_Tensor* rcre_spatialvae_decode(
+    const RCRE_SpatialVAE* m, RCRE_TensorTape* tape, RCRE_Tensor* z);
+
 #ifdef __cplusplus
 }
 #endif
 
 #endif /* RCRE_GEN_H */
+#endif
+
+/* ========================================================================= */
+/* 2D & 3D Image Reconstruction Engine (rcre_recon)                          */
+/* ========================================================================= */
+#ifndef RCRE_NO_RECON
+/*
+ * RCRE — Recep's Code Run Everywhere
+ * Copyright (c) 2026 Recep Erol
+ * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RCRE-Commercial
+ */
+
+/**
+ * @file rcre_recon.h
+ * @brief RCRE 2D & 3D Image Reconstruction Engine (ISO C23)
+ *
+ * Zero-dependency, arena-backed, deterministic image reconstruction engine
+ * spanning classical inverse problems, non-local/patch denoising & inpainting,
+ * variational/Plug-and-Play solvers, Deep Image Prior, unrolled proximal
+ * networks, and diffusion posterior sampling.
+ *
+ * Image Layout Convention:
+ *   Contiguous planar CHW float buffers (`channels * height * width`), with
+ *   channel c, row y, col x at index `(c * H + y) * W + x`.
+ *   Pixel intensities are typically in [0, 1] (`max_val = 1.0f`).
+ *
+ * Non-Negotiables:
+ *   - Zero external dependencies.
+ *   - Zero heap allocations inside iterative reconstruction loops (`RCRE_Arena`).
+ *   - Bit-identical determinism across runs and `RCRE_ThreadPool` sizes.
+ */
+
+#ifndef RCRE_RECON_H
+#define RCRE_RECON_H
+
+
+typedef struct RCRE_ConvAE RCRE_ConvAE;
+typedef struct RCRE_TinyUNet RCRE_TinyUNet;
+typedef struct RCRE_DiffSchedule RCRE_DiffSchedule;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ========================================================================= */
+/* Phase R0: Linear Forward/Adjoint Operator ABI, Metrics & Phantoms         */
+/* ========================================================================= */
+
+typedef enum {
+    RCRE_RECON_BOUNDARY_REFLECT  = 0, /* Symmetric reflection at borders     */
+    RCRE_RECON_BOUNDARY_ZERO     = 1, /* Zero padding outside image domain   */
+    RCRE_RECON_BOUNDARY_CIRCULAR = 2  /* Periodic wrap-around (FFT-exact)    */
+} RCRE_ReconBoundary;
+
+typedef bool (*rcre_recon_apply_fn)(
+    const void* ctx,
+    RCRE_Arena* scratch,
+    const float* x,
+    float* y
+);
+
+typedef bool (*rcre_recon_adjoint_fn)(
+    const void* ctx,
+    RCRE_Arena* scratch,
+    const float* r,
+    float* x_adj
+);
+
+typedef bool (*rcre_recon_pinv_fn)(
+    const void* ctx,
+    RCRE_Arena* scratch,
+    const float* y,
+    float* x_pinv
+);
+
+/**
+ * @brief Unified linear forward/adjoint operator descriptor for y = A(x) + n.
+ *
+ * Any operator implementing `apply` (A) and `adjoint` (A^T) must satisfy
+ * <Ax, y> == <x, A^T y> to floating-point precision. Optional `pinv` provides
+ * the Moore-Penrose pseudoinverse A^+ (e.g., for DDNM range-nullspace updates).
+ */
+typedef struct {
+    size_t                channels;
+    size_t                in_h;
+    size_t                in_w;
+    size_t                out_h;
+    size_t                out_w;
+    size_t                in_size;   /* channels * in_h * in_w               */
+    size_t                out_size;  /* channels * out_h * out_w             */
+    const void*           ctx;
+    rcre_recon_apply_fn   apply;
+    rcre_recon_adjoint_fn adjoint;
+    rcre_recon_pinv_fn    pinv;      /* Nullable                             */
+} RCRE_ReconOp;
+
+/* --- Built-in Operator Contexts ------------------------------------------ */
+
+typedef struct {
+    size_t channels;
+    size_t height;
+    size_t width;
+} RCRE_ReconIdentityCtx;
+
+typedef struct {
+    size_t             channels;
+    size_t             height;
+    size_t             width;
+    const float*       psf;      /* [kh * kw], caller/arena owned            */
+    size_t             kh;       /* Odd kernel height >= 1                   */
+    size_t             kw;       /* Odd kernel width  >= 1                   */
+    RCRE_ReconBoundary boundary;
+} RCRE_ReconBlurCtx;
+
+typedef struct {
+    size_t       channels;
+    size_t       height;
+    size_t       width;
+    const float* mask;           /* [height * width], 1=observed, 0=missing  */
+} RCRE_ReconMaskCtx;
+
+typedef struct {
+    size_t             channels;
+    size_t             in_h;
+    size_t             in_w;
+    size_t             scale;    /* Integer decimation factor >= 1           */
+    const float*       psf;      /* Optional pre-blur PSF [kh * kw], or NULL */
+    size_t             kh;
+    size_t             kw;
+    RCRE_ReconBoundary boundary; /* Used when psf != NULL                    */
+} RCRE_ReconDownsampleCtx;
+
+/** Initialize Identity operator A = I (A^T = I, A^+ = I). */
+RCRE_NODISCARD bool rcre_recon_op_identity_init(
+    RCRE_ReconOp* op,
+    RCRE_ReconIdentityCtx* ctx,
+    size_t channels,
+    size_t height,
+    size_t width
+);
+
+/** Initialize 2D Blur / PSF Convolution operator with exact mathematical adjoint. */
+RCRE_NODISCARD bool rcre_recon_op_blur_init(
+    RCRE_ReconOp* op,
+    RCRE_ReconBlurCtx* ctx,
+    size_t channels,
+    size_t height,
+    size_t width,
+    const float* psf,
+    size_t kh,
+    size_t kw,
+    RCRE_ReconBoundary boundary
+);
+
+/** Initialize 2D Inpainting Mask operator (exact adjoint and binary pinv). */
+RCRE_NODISCARD bool rcre_recon_op_mask_init(
+    RCRE_ReconOp* op,
+    RCRE_ReconMaskCtx* ctx,
+    size_t channels,
+    size_t height,
+    size_t width,
+    const float* mask
+);
+
+/**
+ * @brief Initialize 2D Integer Downsampling operator.
+ *
+ * When `psf == NULL`, uses exact `scale x scale` box-average decimation with
+ * exact adjoint and exact Moore-Penrose pseudoinverse (`A A^+ = I`).
+ * When `psf != NULL`, applies `psf` convolution followed by stride-`scale`
+ * subsampling (with exact adjoint).
+ */
+RCRE_NODISCARD bool rcre_recon_op_downsample_init(
+    RCRE_ReconOp* op,
+    RCRE_ReconDownsampleCtx* ctx,
+    size_t channels,
+    size_t in_h,
+    size_t in_w,
+    size_t scale,
+    const float* psf,
+    size_t kh,
+    size_t kw,
+    RCRE_ReconBoundary boundary
+);
+
+/** Convenience wrappers calling op->apply / op->adjoint / op->pinv. */
+RCRE_NODISCARD bool rcre_recon_op_apply(
+    const RCRE_ReconOp* op,
+    RCRE_Arena* scratch,
+    const float* x,
+    float* y
+);
+
+RCRE_NODISCARD bool rcre_recon_op_adjoint(
+    const RCRE_ReconOp* op,
+    RCRE_Arena* scratch,
+    const float* r,
+    float* x_adj
+);
+
+RCRE_NODISCARD bool rcre_recon_op_pinv(
+    const RCRE_ReconOp* op,
+    RCRE_Arena* scratch,
+    const float* y,
+    float* x_pinv
+);
+
+/**
+ * @brief Randomized inner-product adjointness check:
+ *        |<Ax, y> - <x, A^T y>| / max(|<Ax, y>|, 1.0).
+ * Returns negative value on error.
+ */
+RCRE_NODISCARD double rcre_recon_check_adjoint(
+    const RCRE_ReconOp* op,
+    RCRE_Arena* scratch,
+    uint64_t seed
+);
+
+/* --- Point Spread Function (PSF) Builders -------------------------------- */
+
+/** Normalized 2D isotropic Gaussian PSF (kh x kw, both odd, sum == 1). */
+RCRE_NODISCARD bool rcre_recon_psf_gaussian(
+    float* out_psf,
+    size_t kh,
+    size_t kw,
+    float sigma
+);
+
+/** Normalized 2D linear motion-blur PSF of given length & angle (degrees). */
+RCRE_NODISCARD bool rcre_recon_psf_motion(
+    float* out_psf,
+    size_t ksize,
+    float angle_deg
+);
+
+/** Normalized 2D out-of-focus circular disk (pillbox) PSF. */
+RCRE_NODISCARD bool rcre_recon_psf_disk(
+    float* out_psf,
+    size_t ksize,
+    float radius
+);
+
+/* --- Reconstruction Quality Metrics & Diagnostics ------------------------ */
+
+typedef struct {
+    double mse;
+    double rmse;
+    double nrmse;
+    double psnr;
+    double ssim;
+} RCRE_ReconMetrics;
+
+RCRE_NODISCARD double rcre_recon_mse_f64(const float* ref, const float* est, size_t n);
+RCRE_NODISCARD double rcre_recon_psnr_f64(const float* ref, const float* est, size_t n, float max_val);
+
+/**
+ * @brief Mean Structural Similarity Index (Wang et al., 2004).
+ * Uses an 11x11 Gaussian window (sigma=1.5) when min(H,W) >= 11, or a
+ * matched smaller odd window for tiny images, averaged across channels.
+ */
+RCRE_NODISCARD double rcre_recon_ssim_f64(
+    RCRE_Arena* scratch,
+    const float* ref,
+    const float* est,
+    size_t channels,
+    size_t height,
+    size_t width,
+    float max_val
+);
+
+RCRE_NODISCARD bool rcre_recon_evaluate(
+    RCRE_Arena* scratch,
+    const float* ref,
+    const float* est,
+    size_t channels,
+    size_t height,
+    size_t width,
+    float max_val,
+    RCRE_ReconMetrics* out_metrics
+);
+
+/** Computes ||A(x) - y||_2 / max(||y||_2, 1e-12) in F64 accumulation. */
+RCRE_NODISCARD double rcre_recon_relative_residual_f64(
+    const RCRE_ReconOp* op,
+    RCRE_Arena* scratch,
+    const float* x,
+    const float* y
+);
+
+/* --- Deterministic Synthetic Phantoms & Noise Models --------------------- */
+
+/** Classic modified Shepp-Logan 2D phantom in [0, 1] (single-channel H x W). */
+RCRE_NODISCARD bool rcre_recon_phantom_shepp_logan(float* out, size_t height, size_t width);
+
+/**
+ * @brief Multi-scale geometric test image (smooth ramp, sharp circles/bars,
+ *        and fine sinusoidal stripes) in [0, 1] for C=1 or C=3.
+ */
+RCRE_NODISCARD bool rcre_recon_phantom_geometric(
+    float* out,
+    size_t channels,
+    size_t height,
+    size_t width
+);
+
+/** Adds deterministic PCG64 Gaussian noise N(0, sigma^2), optionally clamping to [0, max_val]. */
+RCRE_NODISCARD bool rcre_recon_add_gaussian_noise(
+    const float* in,
+    float* out,
+    size_t n,
+    float sigma,
+    uint64_t seed,
+    bool clamp_unit
+);
+
+/**
+ * @brief Applies deterministic PCG64 Poisson shot noise at `peak_photons`
+ *        (`out[i] = Poisson(max(in[i], 0) * peak_photons) / peak_photons`).
+ */
+RCRE_NODISCARD bool rcre_recon_add_poisson_noise(
+    const float* in,
+    float* out,
+    size_t n,
+    float peak_photons,
+    uint64_t seed,
+    bool clamp_unit
+);
+
+/* ========================================================================= */
+/* Phase R1: Classical Deconvolution & Non-Local Denoising (Part 1C.1)       */
+/* ========================================================================= */
+
+typedef struct {
+    size_t max_iters;       /* Default 30                                   */
+    float  tv_lambda;       /* Optional Dey-2006 TV damping (0 = pure RL)   */
+    float  eps;             /* Denominator floor (default 1e-6f)            */
+    float  clip_max;        /* > 0 clamps output to [0, clip_max]           */
+    double tol_rel_change;  /* Early stop on ||x_k - x_{k-1}||/||x_k||      */
+} RCRE_ReconRLConfig;
+
+typedef struct {
+    size_t iters_run;
+    double final_rel_change;
+    double final_rel_residual;
+} RCRE_ReconSolverStats;
+
+/**
+ * @brief Richardson-Lucy (and optional TV-damped RL) deconvolution over any
+ *        non-negative linear operator `op` (blur, downsample, etc.).
+ * `x_init` may be NULL (initializes to uniform positive mean or `y` when sizes match).
+ */
+RCRE_NODISCARD bool rcre_recon_richardson_lucy(
+    const RCRE_ReconOp* op,
+    RCRE_Arena* scratch,
+    const float* y,
+    const float* x_init,
+    float* out_x,
+    const RCRE_ReconRLConfig* cfg,
+    RCRE_ReconSolverStats* out_stats
+);
+
+typedef struct {
+    size_t             outer_iters;     /* Alternating x/k rounds (default 12) */
+    size_t             img_iters;       /* RL steps per x update (default 5)   */
+    size_t             psf_iters;       /* RL steps per k update (default 5)   */
+    float              tv_lambda;       /* Mild TV damping on x (default 0.002)*/
+    RCRE_ReconBoundary boundary;        /* Default REFLECT                     */
+    bool               center_psf;      /* Recenter PSF center-of-mass         */
+} RCRE_ReconBlindDeconvConfig;
+
+/**
+ * @brief Alternating MAP Blind Deconvolution jointly estimating image `out_x`
+ *        and unknown PSF `out_psf` [kh * kw] (non-negative, sum == 1).
+ * `psf_init` may be NULL (starts from a mild Gaussian PSF).
+ */
+RCRE_NODISCARD bool rcre_recon_deconv_blind(
+    RCRE_Arena* scratch,
+    const float* y,
+    size_t channels,
+    size_t height,
+    size_t width,
+    const float* psf_init,
+    size_t kh,
+    size_t kw,
+    float* out_x,
+    float* out_psf,
+    const RCRE_ReconBlindDeconvConfig* cfg,
+    RCRE_ReconSolverStats* out_stats
+);
+
+typedef struct {
+    size_t           patch_rad;   /* Patch half-size (default 2 -> 5x5)        */
+    size_t           search_rad;  /* Search window half-size (default 7)       */
+    float            h;           /* Filter decay strength (e.g. 1.0*sigma)    */
+    float            sigma;       /* Expected noise std (bias correction)      */
+    RCRE_ThreadPool* pool;        /* Optional threadpool (bit-identical)       */
+} RCRE_ReconNLMConfig;
+
+/**
+ * @brief Integral-Image (SAT) Accelerated Non-Local Means Denoiser.
+ * Deterministic and bit-identical across serial (`pool == NULL`) and pooled runs.
+ */
+RCRE_NODISCARD bool rcre_recon_denoise_nlm(
+    RCRE_Arena* scratch,
+    const float* in,
+    float* out,
+    size_t channels,
+    size_t height,
+    size_t width,
+    const RCRE_ReconNLMConfig* cfg
+);
+
+typedef struct {
+    float  sigma;          /* Noise standard deviation in same units as image  */
+    size_t patch_size;     /* 8 (default) or 4 for tiny images                 */
+    size_t search_rad;     /* Search half-window (default 10)                  */
+    size_t step;           /* Reference block stride (default 3)               */
+    size_t max_group;      /* Power of 2 in {4, 8, 16} (default 16)            */
+    float  hard_thresh;    /* 3D hard threshold multiplier (default 2.7f)      */
+} RCRE_ReconBM3DConfig;
+
+/**
+ * @brief 2-Stage BM3D / CBM3D Collaborative Filtering Denoiser (Dabov et al., 2007).
+ * Stage 1: Block matching + 2D DCT / 1D WHT collaborative hard-thresholding.
+ * Stage 2: Block matching on basic estimate + collaborative Wiener filtering.
+ * For RGB (C=3), performs luminance-chrominance (YCbCr) grouping (CBM3D).
+ */
+RCRE_NODISCARD bool rcre_recon_denoise_bm3d(
+    RCRE_Arena* scratch,
+    const float* in,
+    float* out,
+    size_t channels,
+    size_t height,
+    size_t width,
+    const RCRE_ReconBM3DConfig* cfg
+);
+
+/* ========================================================================= */
+/* Phase R2: Image Inpainting & Multi-Frame Super-Resolution (Part 1C.2)     */
+/* ========================================================================= */
+
+/**
+ * @brief Telea Fast Marching Method (FMM, 2004) inpainting.
+ * `mask[H * W]`: > 0.5f = known pixel, <= 0.5f = missing hole to inpaint.
+ * `radius`: neighborhood radius for gradient-weighted transport (default 3).
+ */
+RCRE_NODISCARD bool rcre_recon_inpaint_telea(
+    RCRE_Arena* scratch,
+    const float* in,
+    const float* mask,
+    float* out,
+    size_t channels,
+    size_t height,
+    size_t width,
+    size_t radius
+);
+
+/**
+ * @brief Harmonic (order=1, Delta u = 0) or Biharmonic (order=2, Delta^2 u = 0)
+ *        PDE inpainting with Dirichlet boundary conditions from known pixels.
+ */
+RCRE_NODISCARD bool rcre_recon_inpaint_harmonic(
+    RCRE_Arena* scratch,
+    const float* in,
+    const float* mask,
+    float* out,
+    size_t channels,
+    size_t height,
+    size_t width,
+    int order,
+    size_t max_iters,
+    double tol
+);
+
+typedef struct {
+    size_t patch_rad;     /* Patch half-size (default 3 -> 7x7)               */
+    size_t search_rad;    /* 0 = full-image search; >0 = local search radius  */
+} RCRE_ReconCriminisiConfig;
+
+/**
+ * @brief Criminisi Exemplar-Based Inpainting (2004): prioritizes boundary
+ *        patches by confidence * isophote strength and copies best source patch.
+ */
+RCRE_NODISCARD bool rcre_recon_inpaint_criminisi(
+    RCRE_Arena* scratch,
+    const float* in,
+    const float* mask,
+    float* out,
+    size_t channels,
+    size_t height,
+    size_t width,
+    const RCRE_ReconCriminisiConfig* cfg
+);
+
+typedef struct {
+    int32_t* off_y;       /* [H * W] matched source Y coordinate              */
+    int32_t* off_x;       /* [H * W] matched source X coordinate              */
+    float*   dist;        /* [H * W] patch SSD distance                       */
+    size_t   height;
+    size_t   width;
+} RCRE_ReconPatchMatchNNF;
+
+/**
+ * @brief Barnes et al. (2009) Randomized PatchMatch Nearest-Neighbor Field.
+ * Finds approximate nearest patches from `src` for every patch in `dst`.
+ * Optional `src_valid_mask[H * W]`: if non-NULL, only patches whose full footprint
+ * has `mask > 0.5f` are permitted as source candidates.
+ */
+RCRE_NODISCARD bool rcre_recon_patchmatch_nnf(
+    RCRE_Arena* scratch,
+    const float* dst,
+    const float* src,
+    const float* src_valid_mask,
+    size_t channels,
+    size_t height,
+    size_t width,
+    size_t patch_rad,
+    size_t iters,
+    uint64_t seed,
+    RCRE_ReconPatchMatchNNF* out_nnf
+);
+
+/**
+ * @brief Iterative PatchMatch + Patch-Voting Inpainting for textured holes.
+ */
+RCRE_NODISCARD bool rcre_recon_inpaint_patchmatch(
+    RCRE_Arena* scratch,
+    const float* in,
+    const float* mask,
+    float* out,
+    size_t channels,
+    size_t height,
+    size_t width,
+    size_t patch_rad,
+    size_t outer_iters,
+    size_t pm_iters,
+    uint64_t seed
+);
+
+/**
+ * @brief Estimates subpixel 2D translation (dy, dx) of `mov` relative to `ref`
+ *        such that `ref(y + dy, x + dx) ~= mov(y, x)` (matching MFSR forward warp)
+ *        via coarse-to-fine Gauss-Newton Lucas-Kanade alignment.
+ */
+RCRE_NODISCARD bool rcre_recon_estimate_shift_subpixel(
+    RCRE_Arena* scratch,
+    const float* ref,
+    const float* mov,
+    size_t channels,
+    size_t height,
+    size_t width,
+    float* out_dy,
+    float* out_dx
+);
+
+typedef struct {
+    size_t       scale;         /* Upscaling factor (e.g., 2 or 3)           */
+    size_t       max_iters;     /* IBP / MAP iterations (default 35)         */
+    float        step_size;     /* Gradient step (default 0.6f)              */
+    float        huber_lambda;  /* Huber-TV regularization weight (0 = IBP)  */
+    float        huber_delta;   /* Huber transition threshold (default 0.02) */
+    const float* psf;           /* Optional HR PSF [kh * kw]; NULL = box avg */
+    size_t       kh;
+    size_t       kw;
+    bool         estimate_shifts; /* true if shifts_y/x are NULL             */
+} RCRE_ReconMFSRConfig;
+
+/**
+ * @brief Multi-Frame Super-Resolution (MFSR) via Iterative Back-Projection
+ *        with optional Huber-TV MAP regularization.
+ * `frames`: array of `num_frames` LR images [C * lr_h * lr_w].
+ * `shifts_y`, `shifts_x`: optional LR subpixel shifts of each frame relative to
+ * frame 0 (if NULL and `cfg->estimate_shifts`, estimated automatically).
+ * `out_hr`: reconstructed HR image [C * (lr_h * scale) * (lr_w * scale)].
+ */
+RCRE_NODISCARD bool rcre_recon_mfsr(
+    RCRE_Arena* scratch,
+    const float* const* frames,
+    size_t num_frames,
+    const float* shifts_y,
+    const float* shifts_x,
+    size_t channels,
+    size_t lr_h,
+    size_t lr_w,
+    float* out_hr,
+    const RCRE_ReconMFSRConfig* cfg,
+    RCRE_ReconSolverStats* out_stats
+);
+
+/* ========================================================================= */
+/* Phase R3: Variational Solvers (ADMM, PDHG) & Plug-and-Play (PnP / RED)    */
+/* ========================================================================= */
+
+/**
+ * @brief Chambolle (2004) isotropic Total Variation proximal operator:
+ *        argmin_u  0.5 * ||u - v||_2^2 + lambda * TV(u)
+ */
+RCRE_NODISCARD bool rcre_recon_prox_tv(
+    RCRE_Arena* scratch,
+    const float* v,
+    float* out_u,
+    size_t channels,
+    size_t height,
+    size_t width,
+    float lambda,
+    size_t dual_iters
+);
+
+/** Pluggable denoiser callback ABI for Plug-and-Play (PnP) and RED solvers. */
+typedef bool (*rcre_recon_denoiser_fn)(
+    const void* ctx,
+    RCRE_Arena* scratch,
+    const float* in,
+    float* out,
+    size_t channels,
+    size_t height,
+    size_t width,
+    float sigma
+);
+
+typedef struct {
+    rcre_recon_denoiser_fn apply;
+    const void*            ctx;
+} RCRE_ReconDenoiser;
+
+/* Built-in PnP denoiser adapters */
+typedef struct {
+    size_t dual_iters;    /* Chambolle TV dual iters (default 20)             */
+} RCRE_ReconTVDenoiserCtx;
+
+typedef struct {
+    RCRE_ReconNLMConfig base;
+} RCRE_ReconNLMDenoiserCtx;
+
+typedef struct {
+    RCRE_ReconBM3DConfig base;
+} RCRE_ReconBM3DDenoiserCtx;
+
+typedef struct {
+    const RCRE_ConvAE* model;
+    RCRE_TensorTape*   tape;   /* Tape rewound cleanly on each denoiser call  */
+} RCRE_ReconConvAEDenoiserCtx;
+
+RCRE_NODISCARD RCRE_ReconDenoiser rcre_recon_denoiser_tv(const RCRE_ReconTVDenoiserCtx* ctx);
+RCRE_NODISCARD RCRE_ReconDenoiser rcre_recon_denoiser_nlm(const RCRE_ReconNLMDenoiserCtx* ctx);
+RCRE_NODISCARD RCRE_ReconDenoiser rcre_recon_denoiser_bm3d(const RCRE_ReconBM3DDenoiserCtx* ctx);
+RCRE_NODISCARD RCRE_ReconDenoiser rcre_recon_denoiser_convae(const RCRE_ReconConvAEDenoiserCtx* ctx);
+
+typedef struct {
+    size_t max_iters;       /* Outer ADMM iterations (default 25)             */
+    size_t cg_iters;        /* Inner matrix-free CG iterations (default 15)   */
+    float  rho;             /* Penalty parameter (default 0.1f)               */
+    float  sigma;           /* Denoiser strength (or TV lambda = rho*sigma)   */
+    float  clip_max;        /* > 0 clamps iterate to [0, clip_max]            */
+    double tol_rel_change;  /* Stopping tolerance on relative iterate change  */
+} RCRE_ReconPnPADMMConfig;
+
+/**
+ * @brief Plug-and-Play ADMM (Venkatakrishnan et al., 2013) over any RCRE_ReconOp.
+ * Matrix-free CG solves (A^T A + rho I)x = A^T y + rho(z - u); `denoiser` acts
+ * as the proximal prior on z = D_sigma(x + u).
+ */
+RCRE_NODISCARD bool rcre_recon_pnp_admm(
+    const RCRE_ReconOp* op,
+    RCRE_ReconDenoiser denoiser,
+    RCRE_Arena* scratch,
+    const float* y,
+    const float* x_init,
+    float* out_x,
+    const RCRE_ReconPnPADMMConfig* cfg,
+    RCRE_ReconSolverStats* out_stats
+);
+
+/** Convenience TV-ADMM wrapper solving min 0.5||Ax-y||^2 + lambda*TV(x). */
+RCRE_NODISCARD bool rcre_recon_tv_admm(
+    const RCRE_ReconOp* op,
+    RCRE_Arena* scratch,
+    const float* y,
+    const float* x_init,
+    float* out_x,
+    float tv_lambda,
+    float rho,
+    size_t max_iters,
+    RCRE_ReconSolverStats* out_stats
+);
+
+typedef struct {
+    size_t max_iters;       /* Default 80                                     */
+    float  tv_lambda;       /* Isotropic TV weight (default 0.01f)            */
+    float  tau;             /* Primal step size (default 0.25f)               */
+    float  sigma;           /* Dual step size (default 0.25f)                 */
+    float  theta;           /* Over-relaxation parameter (default 1.0f)       */
+    float  clip_max;        /* > 0 projects x onto [0, clip_max]              */
+} RCRE_ReconPDHGConfig;
+
+/**
+ * @brief Chambolle-Pock Primal-Dual Hybrid Gradient (PDHG) TV solver over
+ *        any linear operator `op` (requires no inner matrix-free CG solve).
+ */
+RCRE_NODISCARD bool rcre_recon_tv_pdhg(
+    const RCRE_ReconOp* op,
+    RCRE_Arena* scratch,
+    const float* y,
+    const float* x_init,
+    float* out_x,
+    const RCRE_ReconPDHGConfig* cfg,
+    RCRE_ReconSolverStats* out_stats
+);
+
+typedef struct {
+    size_t max_iters;       /* Default 30                                     */
+    float  step_size;       /* Gradient step tau <= 1/L (default 0.5f)        */
+    float  sigma;           /* Denoiser strength                              */
+    float  clip_max;        /* > 0 clamps output to [0, clip_max]             */
+} RCRE_ReconPnPFISTAConfig;
+
+/**
+ * @brief Plug-and-Play FISTA (Kamilov et al., 2017): Nesterov-accelerated
+ *        gradient step followed by pluggable denoiser prior.
+ */
+RCRE_NODISCARD bool rcre_recon_pnp_fista(
+    const RCRE_ReconOp* op,
+    RCRE_ReconDenoiser denoiser,
+    RCRE_Arena* scratch,
+    const float* y,
+    const float* x_init,
+    float* out_x,
+    const RCRE_ReconPnPFISTAConfig* cfg,
+    RCRE_ReconSolverStats* out_stats
+);
+
+typedef struct {
+    size_t max_iters;       /* Default 30                                     */
+    float  lambda;          /* RED prior weight (default 0.05f)               */
+    float  step_size;       /* Gradient descent step (default 0.4f)           */
+    float  sigma;           /* Denoiser strength                              */
+    float  clip_max;        /* > 0 clamps output to [0, clip_max]             */
+} RCRE_ReconREDConfig;
+
+/**
+ * @brief Regularization by Denoising (RED, Romano et al., 2017):
+ *        minimizes 0.5||Ax - y||^2 + 0.5*lambda * x^T(x - D_sigma(x)).
+ */
+RCRE_NODISCARD bool rcre_recon_red(
+    const RCRE_ReconOp* op,
+    RCRE_ReconDenoiser denoiser,
+    RCRE_Arena* scratch,
+    const float* y,
+    const float* x_init,
+    float* out_x,
+    const RCRE_ReconREDConfig* cfg,
+    RCRE_ReconSolverStats* out_stats
+);
+
+/* ========================================================================= */
+/* Phase R4: Deep Image Prior (DIP) & Unrolled Proximal Networks (ISTA-Net)  */
+/* ========================================================================= */
+
+typedef struct {
+    size_t   iters;          /* Optimization steps (default 150)             */
+    size_t   base_channels;  /* TinyUNet base channels (div by 4, def 8)     */
+    float    lr;             /* AdamW learning rate (default 0.01f)          */
+    float    reg_noise_std;  /* Input perturbation jitter (default 0.03f)    */
+    float    tv_weight;      /* Optional light TV penalty (default 0.0f)     */
+    float    ema_decay;      /* Output EMA smoothing in [0, 1) (def 0.90f)   */
+    float    max_grad_norm;  /* Gradient clipping threshold (default 2.0f)   */
+    uint64_t seed;           /* Deterministic PCG64 seed                     */
+} RCRE_ReconDIPConfig;
+
+/**
+ * @brief Deep Image Prior (Ulyanov et al., 2018): zero-dataset single-image
+ *        reconstruction by optimizing an untrained RCRE_TinyUNet against
+ *        any linear forward/adjoint operator `op` on RCRE_TensorTape.
+ * Requires `op->in_h` and `op->in_w` to be divisible by 4.
+ */
+RCRE_NODISCARD bool rcre_recon_dip(
+    const RCRE_ReconOp* op,
+    RCRE_Arena* scratch,
+    const float* y,
+    float* out_x,
+    const RCRE_ReconDIPConfig* cfg,
+    RCRE_ReconSolverStats* out_stats
+);
+
+#define RCRE_RECON_ISTANET_MAX_STAGES 16
+#define RCRE_RECON_ISTANET_PARAMS_PER_STAGE 5
+
+typedef struct {
+    size_t channels;         /* Image channels (1 or 3)                      */
+    size_t num_stages;       /* Unrolled proximal stages K (1..16, def 4)    */
+    size_t hidden_channels;  /* Residual conv proximal width (default 8)     */
+    float  step_init;        /* Initial learnable step size rho_k (def 0.5f) */
+    bool   clamp_output;     /* Clamp final stage output to [0, 1] at infer  */
+} RCRE_ReconISTANetConfig;
+
+typedef struct {
+    RCRE_Tensor* rho;        /* [1] learnable gradient descent step size     */
+    RCRE_Tensor* conv1_w;    /* [hidden, C, 3, 3]                            */
+    RCRE_Tensor* conv1_b;    /* [hidden]                                     */
+    RCRE_Tensor* conv2_w;    /* [C, hidden, 3, 3]                            */
+    RCRE_Tensor* conv2_b;    /* [C]                                          */
+} RCRE_ReconISTAStage;
+
+typedef struct {
+    RCRE_ReconISTANetConfig cfg;
+    RCRE_ReconISTAStage*    stages; /* [num_stages] arena-allocated          */
+} RCRE_ReconISTANet;
+
+RCRE_NODISCARD RCRE_ReconISTANet* rcre_recon_istanet_create(
+    RCRE_Arena* arena,
+    RCRE_ReconISTANetConfig cfg,
+    uint64_t* rng
+);
+
+RCRE_NODISCARD size_t rcre_recon_istanet_params(
+    const RCRE_ReconISTANet* net,
+    RCRE_Tensor** out_params,
+    size_t max_params
+);
+
+/**
+ * @brief Differentiable forward pass of unrolled K-stage ISTA-Net over `op`.
+ * Records exact linear-operator gradient steps and residual conv proximal
+ * blocks onto `tape`. Returns [1, C, H, W] reconstructed tensor.
+ */
+RCRE_NODISCARD RCRE_Tensor* rcre_recon_istanet_forward(
+    const RCRE_ReconISTANet* net,
+    const RCRE_ReconOp* op,
+    RCRE_TensorTape* tape,
+    RCRE_Arena* scratch,
+    const float* y,
+    const float* x_init
+);
+
+/** One supervised MSE training step for ISTA-Net; returns scalar MSE loss. */
+RCRE_NODISCARD float rcre_recon_istanet_train_step(
+    RCRE_ReconISTANet* net,
+    const RCRE_ReconOp* op,
+    RCRE_TensorTape* tape,
+    RCRE_Arena* scratch,
+    RCRE_TensorOptim* opt,
+    const float* y,
+    const float* x_gt,
+    const float* x_init,
+    float max_grad_norm
+);
+
+RCRE_NODISCARD bool rcre_recon_istanet_save(
+    const RCRE_ReconISTANet* net,
+    const char* filepath,
+    RCRE_Arena* scratch
+);
+
+RCRE_NODISCARD bool rcre_recon_istanet_load(
+    RCRE_ReconISTANet* net,
+    const char* filepath
+);
+
+/* ========================================================================= */
+/* Phase R5: Diffusion Posterior Sampling (DDNM & DPS, Part 1D.3)            */
+/* ========================================================================= */
+
+typedef struct {
+    size_t   ddim_steps;     /* Reverse sampling steps (default 20)          */
+    float    eta;            /* DDIM stochasticity (0.0f = deterministic)    */
+    float    sigma_y;        /* Measurement noise std (0 = exact DDNM; >0 = DDNM+) */
+    bool     model_in_neg1_1;/* true if model trained on [-1,1], false [0,1] */
+    uint64_t seed;           /* Deterministic PCG64 seed                     */
+} RCRE_ReconDDNMConfig;
+
+/**
+ * @brief Denoising Diffusion Null-Space Model (DDNM / DDNM+, Wang et al., 2023).
+ * Uses a pretrained RCRE_TinyUNet diffusion prior and enforces range-nullspace
+ * consistency x_{0|t} <- x_{0|t} + gamma_t * A^+(y - A x_{0|t}) at every
+ * reverse DDIM step. Requires `op->pinv != NULL` (e.g., mask or box downsample).
+ */
+RCRE_NODISCARD bool rcre_recon_ddnm(
+    const RCRE_ReconOp* op,
+    const RCRE_TinyUNet* model,
+    const RCRE_DiffSchedule* sched,
+    RCRE_Arena* scratch,
+    const float* y,
+    float* out_x,
+    const RCRE_ReconDDNMConfig* cfg,
+    RCRE_ReconSolverStats* out_stats
+);
+
+typedef struct {
+    size_t   ddim_steps;     /* Reverse sampling steps (default 20)          */
+    float    eta;            /* DDIM stochasticity (0.0f = deterministic)    */
+    float    zeta;           /* Likelihood guidance step scale (def 0.5f)    */
+    float    grad_clip;      /* Max L2 norm of guidance gradient (def 2.0f)  */
+    bool     model_in_neg1_1;/* true if model trained on [-1,1], false [0,1] */
+    uint64_t seed;           /* Deterministic PCG64 seed                     */
+} RCRE_ReconDPSConfig;
+
+/**
+ * @brief Diffusion Posterior Sampling (DPS, Chung et al., 2023).
+ * Works with ANY linear operator `op` (including general 2D PSF blur without
+ * closed-form pseudoinverse) by backpropagating the measurement likelihood
+ * gradient d/dx_t ||y - A x_{0|t}(x_t)||_2 through RCRE_TinyUNet on RCRE_TensorTape.
+ */
+RCRE_NODISCARD bool rcre_recon_dps(
+    const RCRE_ReconOp* op,
+    const RCRE_TinyUNet* model,
+    const RCRE_DiffSchedule* sched,
+    RCRE_Arena* scratch,
+    const float* y,
+    float* out_x,
+    const RCRE_ReconDPSConfig* cfg,
+    RCRE_ReconSolverStats* out_stats
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* RCRE_RECON_H */
+#endif
+
+/* ========================================================================= */
+/* General-Purpose Production U-Net Engine (rcre_unet)                       */
+/* ========================================================================= */
+#ifndef RCRE_NO_UNET
+/**
+ * @file rcre_unet.h
+ * @brief RCRE General-Purpose Production U-Net Engine (ISO C23)
+ *
+ * Supports:
+ *   - Semantic & medical segmentation (binary & multi-class)
+ *   - Image restoration / denoising (with optional global residual skip)
+ *   - Full-tape & stage-checkpointed training (for >= 512x512 workloads)
+ *   - Zero-grad low-memory ping-pong & overlap-tiled inference
+ *   - Multi-threaded BLIS SIMD & optional H6 GPU (Metal/CUDA) offload
+ *   - Multi-schema Hugging Face / PyTorch .safetensors I/O (F32/F16/BF16)
+ *   - Standard ONNX Protobuf export (onnxruntime-compatible)
+ *
+ * Strict ISO C23 compliant, zero external dependencies, zero hot-loop mallocs.
+ */
+
+#ifndef RCRE_UNET_H
+#define RCRE_UNET_H
+
+#ifndef RCRE_H
+#define RCRE_BUILDING_FROM_SUBHEADER 1
+#undef RCRE_BUILDING_FROM_SUBHEADER
+#endif
+
+#ifndef RCRE_AUTOGRAD_H
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct RCRE_GpuCtx RCRE_GpuCtx;
+
+#define RCRE_UNET_MAX_DEPTH  5U
+#define RCRE_UNET_MAX_PARAMS 256U
+
+/* ========================================================================= */
+/* 1. Configuration Enums & Structs                                          */
+/* ========================================================================= */
+
+typedef enum : uint8_t {
+    RCRE_UNET_DOWN_MAXPOOL = 0,
+    RCRE_UNET_DOWN_AVGPOOL = 1,
+    RCRE_UNET_DOWN_STRIDED = 2  /* Learned 3x3 stride-2 conv */
+} RCRE_UNetDownMode;
+
+typedef enum : uint8_t {
+    RCRE_UNET_UP_BILINEAR  = 0, /* Default: checkerboard-free bilinear resize + conv */
+    RCRE_UNET_UP_NEAREST   = 1,
+    RCRE_UNET_UP_TRANSPOSE = 2  /* Canonical 2x2 stride-2 ConvTranspose2d */
+} RCRE_UNetUpMode;
+
+typedef enum : uint8_t {
+    RCRE_UNET_NORM_GROUP       = 0, /* Default: batch-size invariant GroupNorm */
+    RCRE_UNET_NORM_NONE        = 1, /* Pure Ronneberger (2015) baseline        */
+    RCRE_UNET_NORM_BATCH_INFER = 2  /* Inference-only BatchNorm running stats  */
+} RCRE_UNetNormMode;
+
+typedef enum : uint8_t {
+    RCRE_UNET_ACT_RELU       = 0,
+    RCRE_UNET_ACT_SILU       = 1,
+    RCRE_UNET_ACT_LEAKY_RELU = 2
+} RCRE_UNetActMode;
+
+typedef enum : uint8_t {
+    RCRE_UNET_LOSS_BCE_LOGITS      = 0,
+    RCRE_UNET_LOSS_BCE_DICE        = 1,
+    RCRE_UNET_LOSS_SPATIAL_CE      = 2,
+    RCRE_UNET_LOSS_SPATIAL_CE_DICE = 3,
+    RCRE_UNET_LOSS_MSE             = 4,
+    RCRE_UNET_LOSS_L1              = 5,
+    RCRE_UNET_LOSS_CHARBONNIER     = 6
+} RCRE_UNetLossType;
+
+typedef enum : uint8_t {
+    RCRE_UNET_WS_PARAMS           = 0,
+    RCRE_UNET_WS_INFER            = 1,
+    RCRE_UNET_WS_TRAIN_FULL       = 2,
+    RCRE_UNET_WS_TRAIN_CHECKPOINT = 3
+} RCRE_UNetWorkspaceKind;
+
+typedef enum : uint8_t {
+    RCRE_UNET_SCHEMA_AUTO            = 0,
+    RCRE_UNET_SCHEMA_NATIVE          = 1, /* unet.enc0.conv1.weight ...              */
+    RCRE_UNET_SCHEMA_PYTORCH_CLASSIC = 2, /* inc.double_conv.0.weight, down1.*, up1.* */
+    RCRE_UNET_SCHEMA_HF_DIFFUSERS    = 3, /* conv_in, down_blocks.*, mid_block.*, up_blocks.* */
+    RCRE_UNET_SCHEMA_CUSTOM          = 4  /* Caller-supplied key mapping callback    */
+} RCRE_UNetWeightSchema;
+
+typedef const char* (*rcre_unet_key_map_fn)(
+    const char* native_key, char* out_buf, size_t buf_cap, void* user_data);
+
+typedef struct RCRE_UNetConfig {
+    size_t            in_channels;
+    size_t            out_channels;
+    size_t            depth;           /* 2..RCRE_UNET_MAX_DEPTH (default 4) */
+    size_t            base_channels;   /* Stage 0 channels (e.g. 16, 32, 64) */
+    size_t            max_channels;    /* 0 = uncapped; else cap e.g. 512    */
+    size_t            num_groups;      /* GroupNorm groups (0 = auto <= 8)   */
+    RCRE_UNetDownMode down_mode;
+    RCRE_UNetUpMode   up_mode;
+    RCRE_UNetNormMode norm_mode;
+    RCRE_UNetActMode  act_mode;
+    float             leaky_slope;     /* Default 0.01f when ACT_LEAKY_RELU  */
+    bool              residual_blocks; /* 1x1 shortcut per DoubleConv block  */
+    bool              global_residual; /* out = x + head(dec0) for denoising */
+    bool              same_padding;    /* true: pad=1; false: valid pad=0    */
+} RCRE_UNetConfig;
+
+typedef struct RCRE_UNetExecOpts {
+    RCRE_ThreadPool* pool;              /* Optional threadpool for MT BLIS SGEMM */
+    RCRE_GpuCtx*     gpu_ctx;           /* Optional H6 GPU ctx ("metal"/"cuda")  */
+    size_t           gpu_min_ops;       /* Min M*N*K FLOPs for GPU (0 = 2M)      */
+    bool             checkpoint_stages; /* Stage-level activation checkpointing  */
+} RCRE_UNetExecOpts;
+
+typedef struct RCRE_UNetLossOpts {
+    RCRE_UNetLossType type;
+    float             dice_weight;   /* Weight for Dice term in hybrid losses (default 0.5f) */
+    float             dice_smooth;   /* Smoothing constant for Dice (default 1.0f)           */
+    float             pos_weight;    /* Positive class weight for BCE (<=0 -> 1.0f)          */
+    float             charb_eps;     /* Epsilon for Charbonnier loss (default 1e-3f)         */
+    size_t            ignore_index;  /* Mask ignore label (RCRE_NPOS = none)                 */
+    const float*      class_weights; /* Optional [out_channels] CE class weights             */
+} RCRE_UNetLossOpts;
+
+/* ========================================================================= */
+/* 2. Block & Model Structures                                               */
+/* ========================================================================= */
+
+typedef struct RCRE_UNetDoubleConv {
+    size_t       in_ch;
+    size_t       out_ch;
+    size_t       num_groups;
+
+    RCRE_Tensor* conv1_w;   /* [out_ch, in_ch, 3, 3]  */
+    RCRE_Tensor* conv1_b;   /* [out_ch]               */
+    RCRE_Tensor* norm1_w;   /* [out_ch] or NULL       */
+    RCRE_Tensor* norm1_b;   /* [out_ch] or NULL       */
+    RCRE_Tensor* bn1_mean;  /* [out_ch] (BATCH_INFER) */
+    RCRE_Tensor* bn1_var;   /* [out_ch] (BATCH_INFER) */
+
+    RCRE_Tensor* conv2_w;   /* [out_ch, out_ch, 3, 3] */
+    RCRE_Tensor* conv2_b;   /* [out_ch]               */
+    RCRE_Tensor* norm2_w;   /* [out_ch] or NULL       */
+    RCRE_Tensor* norm2_b;   /* [out_ch] or NULL       */
+    RCRE_Tensor* bn2_mean;  /* [out_ch] (BATCH_INFER) */
+    RCRE_Tensor* bn2_var;   /* [out_ch] (BATCH_INFER) */
+
+    RCRE_Tensor* skip_w;    /* [out_ch, in_ch, 1, 1] if residual_blocks */
+    RCRE_Tensor* skip_b;    /* [out_ch]              if residual_blocks */
+} RCRE_UNetDoubleConv;
+
+typedef struct RCRE_UNet {
+    RCRE_UNetConfig     cfg;
+    size_t              stage_ch[RCRE_UNET_MAX_DEPTH];
+    size_t              mid_ch;
+
+    RCRE_UNetDoubleConv enc[RCRE_UNET_MAX_DEPTH];
+    RCRE_Tensor*        down_w[RCRE_UNET_MAX_DEPTH]; /* Strided 3x3 [C_i, C_i, 3, 3] */
+    RCRE_Tensor*        down_b[RCRE_UNET_MAX_DEPTH]; /* [C_i]                        */
+
+    RCRE_UNetDoubleConv mid;
+
+    RCRE_Tensor*        up_w[RCRE_UNET_MAX_DEPTH];   /* ConvTranspose [C_prev, C_i, 2, 2] */
+    RCRE_Tensor*        up_b[RCRE_UNET_MAX_DEPTH];   /* [C_i]                             */
+    RCRE_UNetDoubleConv dec[RCRE_UNET_MAX_DEPTH];
+
+    RCRE_Tensor*        out_conv_w; /* [out_channels, C_0, 1, 1] */
+    RCRE_Tensor*        out_conv_b; /* [out_channels]            */
+} RCRE_UNet;
+
+/* ========================================================================= */
+/* 3. Lifecycle & Sizing                                                     */
+/* ========================================================================= */
+
+RCRE_NODISCARD RCRE_UNetConfig rcre_unet_default_config(size_t in_channels, size_t out_channels);
+
+RCRE_NODISCARD size_t rcre_unet_param_count(const RCRE_UNetConfig* cfg);
+
+RCRE_NODISCARD size_t rcre_unet_workspace_bytes(
+    const RCRE_UNetConfig* cfg, size_t batch, size_t height, size_t width,
+    RCRE_UNetWorkspaceKind kind);
+
+RCRE_NODISCARD RCRE_UNet* rcre_unet_create(
+    RCRE_Arena* persistent_arena, RCRE_UNetConfig cfg, uint64_t* rng);
+
+RCRE_NODISCARD size_t rcre_unet_params(
+    const RCRE_UNet* m, RCRE_Tensor** out_params, size_t max_params);
+
+/* ========================================================================= */
+/* 4. Forward (Training Tape), Zero-Grad Inference & Tiled Inference         */
+/* ========================================================================= */
+
+RCRE_NODISCARD RCRE_Tensor* rcre_unet_forward_ex(
+    const RCRE_UNet* m, RCRE_TensorTape* tape, RCRE_Tensor* x,
+    const RCRE_UNetExecOpts* opts);
+
+RCRE_NODISCARD RCRE_Tensor* rcre_unet_forward(
+    const RCRE_UNet* m, RCRE_TensorTape* tape, RCRE_Tensor* x);
+
+RCRE_NODISCARD int rcre_unet_infer_ex(
+    const RCRE_UNet* m, RCRE_Arena* scratch,
+    const RCRE_Tensor* x, RCRE_Tensor* out,
+    const RCRE_UNetExecOpts* opts);
+
+RCRE_NODISCARD int rcre_unet_infer(
+    const RCRE_UNet* m, RCRE_Arena* scratch,
+    const RCRE_Tensor* x, RCRE_Tensor* out);
+
+/**
+ * @brief Overlap-tile inference with smooth raised-cosine border feathering
+ *        for arbitrarily large images (>= 512x512 up to 4K+).
+ */
+RCRE_NODISCARD int rcre_unet_infer_tiled(
+    const RCRE_UNet* m, RCRE_Arena* scratch,
+    const RCRE_Tensor* x, RCRE_Tensor* out,
+    size_t tile_size, size_t overlap,
+    const RCRE_UNetExecOpts* opts);
+
+/* ========================================================================= */
+/* 5. Training Steps (Full-Tape & Stage-Level Activation Checkpointing)      */
+/* ========================================================================= */
+
+/**
+ * @brief Unified training step for both segmentation and restoration.
+ *   - For SPATIAL_CE / SPATIAL_CE_DICE: pass `target_masks` ([N*H*W]), `target_tensor` may be NULL.
+ *   - For BCE / BCE_DICE / MSE / L1 / CHARBONNIER: pass `target_tensor` ([N, C, H, W]), `target_masks` may be NULL.
+ * Returns scalar loss value, or negative on error.
+ */
+RCRE_NODISCARD float rcre_unet_train_step_ex(
+    RCRE_UNet* m,
+    RCRE_TensorTape* tape,
+    RCRE_TensorOptim* opt,
+    const RCRE_Tensor* x,
+    const RCRE_Tensor* target_tensor,
+    const size_t* target_masks,
+    const RCRE_UNetLossOpts* loss_opts,
+    float max_grad_norm,
+    const RCRE_UNetExecOpts* exec_opts);
+
+RCRE_NODISCARD float rcre_unet_train_step_seg(
+    RCRE_UNet* m, RCRE_TensorTape* tape, RCRE_TensorOptim* opt,
+    const RCRE_Tensor* x, const RCRE_Tensor* target_binary, const size_t* target_masks,
+    RCRE_UNetLossType loss_type, float dice_weight, float max_grad_norm,
+    const RCRE_UNetExecOpts* exec_opts);
+
+RCRE_NODISCARD float rcre_unet_train_step_restore(
+    RCRE_UNet* m, RCRE_TensorTape* tape, RCRE_TensorOptim* opt,
+    const RCRE_Tensor* x_noisy, const RCRE_Tensor* x_clean,
+    RCRE_UNetLossType loss_type, float max_grad_norm,
+    const RCRE_UNetExecOpts* exec_opts);
+
+/* ========================================================================= */
+/* 6. Hugging Face / PyTorch .safetensors & ONNX Interoperability            */
+/* ========================================================================= */
+
+RCRE_NODISCARD int rcre_unet_save_safetensors(
+    const RCRE_UNet* m, const char* filepath, RCRE_Arena* scratch);
+
+RCRE_NODISCARD int rcre_unet_load_safetensors_ex(
+    RCRE_UNet* m, const char* filepath,
+    RCRE_UNetWeightSchema schema,
+    rcre_unet_key_map_fn custom_map, void* user_data,
+    RCRE_Arena* scratch);
+
+RCRE_NODISCARD int rcre_unet_load_safetensors_mem(
+    RCRE_UNet* m, const uint8_t* data, size_t size,
+    RCRE_UNetWeightSchema schema,
+    rcre_unet_key_map_fn custom_map, void* user_data,
+    RCRE_Arena* scratch);
+
+RCRE_NODISCARD int rcre_unet_export_onnx(
+    const RCRE_UNet* m, const char* filepath, RCRE_Arena* scratch);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* RCRE_UNET_H */
 #endif
 
 /* ========================================================================= */
@@ -6566,6 +8223,92 @@ RCRE_NODISCARD int rcre_gpu_gemm_f32(
     float* C, size_t ldc
 );
 
+/**
+ * @brief Hardware-accelerated quantized linear projection:
+ *        Y[M, N] = X[M, K] * W[N, K]^T + bias[N] (bias optional, may be NULL).
+ *        ggml_wtype: 0=F32, 1=F16, 2=Q4_0, 8=Q8_0, 30=BF16.
+ *        Uses Metal GPU dequant + MPSMatrixMultiplication on Apple Silicon;
+ *        automatically falls back to multi-threaded CPU HAL elsewhere.
+ */
+RCRE_NODISCARD int rcre_gpu_linear_quant(
+    size_t M, size_t N, size_t K,
+    const float* X,
+    const void* W_raw,
+    uint32_t ggml_wtype,
+    const float* bias,
+    float* Y
+);
+
+/**
+ * @brief Hardware-accelerated FP32 matrix multiply C[M, N] = A[M, K] * B[N, K]^T + bias[N].
+ *        Ideal for Conv2d (im2col + GEMM) and full-precision layers on Metal GPU.
+ */
+RCRE_NODISCARD int rcre_gpu_gemm_nt_f32(
+    size_t M, size_t N, size_t K,
+    const float* A,
+    const float* B,
+    const float* bias,
+    float* C
+);
+
+/**
+ * @brief Hardware-accelerated Flash-Style Multi-Head Attention on Metal GPU:
+ *        Q, K, V, out: [L, n_heads * head_dim].
+ *        Returns RCRE_OK if executed on GPU, or non-zero if caller should fall back to CPU.
+ */
+RCRE_NODISCARD int rcre_gpu_flash_attention(
+    float* out,
+    const float* Q, const float* K, const float* V,
+    size_t L, size_t n_heads, size_t head_dim,
+    float scale, bool causal
+);
+
+/**
+ * @brief Registers a page-aligned read-only mmap'd region (e.g. a GGUF file)
+ *        with Apple Metal unified memory via newBufferWithBytesNoCopy, eliminating
+ *        CPU->GPU weight copies during inference and QLoRA training.
+ *        Safe no-op on non-Metal platforms.
+ */
+void rcre_gpu_register_mmap_region(const void* base, size_t length);
+void rcre_gpu_unregister_mmap_region(const void* base);
+
+/**
+ * @brief Quantized linear backward w.r.t. input X:
+ *        dX[M, K] = dY[M, N] * W[N, K]  (where forward was Y = X * W^T).
+ *        Dequantizes frozen W on GPU and runs MPSMatrixMultiplication (transposeRight=NO).
+ */
+RCRE_NODISCARD int rcre_gpu_linear_quant_backward_x(
+    size_t M, size_t N, size_t K,
+    const float* dY,
+    const void* W_raw,
+    uint32_t ggml_wtype,
+    float* dX
+);
+
+/**
+ * @brief FP32 GEMM C[M, N] = alpha * A[K, M]^T * B[K, N] + beta * C[M, N] (for LoRA dA/dB).
+ */
+RCRE_NODISCARD int rcre_gpu_gemm_tn_f32(
+    size_t M, size_t N, size_t K,
+    float alpha,
+    const float* A,
+    const float* B,
+    float beta,
+    float* C
+);
+
+/**
+ * @brief FP32 GEMM C[M, N] = alpha * A[M, K] * B[K, N] + beta * C[M, N].
+ */
+RCRE_NODISCARD int rcre_gpu_gemm_nn_f32(
+    size_t M, size_t N, size_t K,
+    float alpha,
+    const float* A,
+    const float* B,
+    float beta,
+    float* C
+);
+
 /* ========================================================================= */
 /* H6 context API (2.3.0)                                                    */
 /* ========================================================================= */
@@ -6574,6 +8317,8 @@ RCRE_NODISCARD int rcre_gpu_gemm_f32(
 typedef struct RCRE_GpuCtx RCRE_GpuCtx;
 /** Opaque device buffer. */
 typedef struct RCRE_GpuBuf RCRE_GpuBuf;
+/** Opaque reusable asynchronous command batch. */
+typedef struct RCRE_GpuBatch RCRE_GpuBatch;
 
 
 /* ========================================================================= */
@@ -6608,6 +8353,26 @@ typedef struct RCRE_GpuBackend {
     int (*dot_f64)(RCRE_GpuCtx*, size_t n, RCRE_GpuBuf*, RCRE_GpuBuf*, RCRE_GpuBuf*);
     int (*philox_fill)(RCRE_GpuCtx*, size_t n, uint64_t c0, uint64_t key,
                        RCRE_GpuBuf*);
+    /* Optional lifecycle, async transfer, device-resident CG, and event hooks
+     * (appended for ABI compatibility; NULL entries fall back cleanly). */
+    int (*open_ctx)(RCRE_GpuCtx* ctx);
+    void (*close_ctx)(RCRE_GpuCtx* ctx);
+    int (*h2d_async)(RCRE_GpuCtx* ctx, RCRE_GpuBuf* dst, const void* src, size_t bytes);
+    int (*d2h_async)(RCRE_GpuCtx* ctx, void* dst, RCRE_GpuBuf* src, size_t bytes);
+    int (*d2d)(RCRE_GpuCtx* ctx, RCRE_GpuBuf* dst, RCRE_GpuBuf* src, size_t bytes);
+    int (*xpby_f64)(RCRE_GpuCtx* ctx, size_t n, double b, RCRE_GpuBuf* x, RCRE_GpuBuf* y);
+    int (*mul_f64)(RCRE_GpuCtx* ctx, size_t n, RCRE_GpuBuf* a, RCRE_GpuBuf* x, RCRE_GpuBuf* y);
+    int (*cg_update_xr_f64)(RCRE_GpuCtx* ctx, size_t n,
+                            RCRE_GpuBuf* d_gam, RCRE_GpuBuf* d_den,
+                            RCRE_GpuBuf* p, RCRE_GpuBuf* w,
+                            RCRE_GpuBuf* x, RCRE_GpuBuf* r);
+    int (*cg_update_p_f64)(RCRE_GpuCtx* ctx, size_t n,
+                           RCRE_GpuBuf* d_gam, RCRE_GpuBuf* d_gam_new,
+                           RCRE_GpuBuf* z, RCRE_GpuBuf* p);
+    void* (*event_create)(RCRE_GpuCtx* ctx);
+    void (*event_destroy)(RCRE_GpuCtx* ctx, void* ev);
+    int (*event_record)(RCRE_GpuCtx* ctx, void* ev);
+    int (*event_wait)(RCRE_GpuCtx* ctx, void* ev);
 } RCRE_GpuBackend;
 
 /**
@@ -6629,7 +8394,8 @@ RCRE_NODISCARD RCRE_GpuCtx* rcre_gpu_open_named(const char* backend);
  * user code treats both as opaque). */
 struct RCRE_GpuCtx {
     struct RCRE_GpuBackend* be;
-    void* priv;   /* backend-private state (device handle, ...) */
+    void* priv;   /* backend-private state (device handle, stream, ...) */
+    RCRE_GpuBuf* host_scratch[3]; /* reusable grow-only staging buffers */
 };
 struct RCRE_GpuBuf {
     RCRE_GpuCtx* ctx;
@@ -6659,6 +8425,15 @@ RCRE_NODISCARD int rcre_gpu_h2d(RCRE_GpuCtx* ctx, RCRE_GpuBuf* dst,
                                 const void* src, size_t bytes);
 /** Device -> host copy (up to buf->bytes). */
 RCRE_NODISCARD int rcre_gpu_d2h(RCRE_GpuCtx* ctx, void* dst,
+                                RCRE_GpuBuf* src, size_t bytes);
+/** Asynchronous host -> device copy (stream-ordered; falls back to sync). */
+RCRE_NODISCARD int rcre_gpu_h2d_async(RCRE_GpuCtx* ctx, RCRE_GpuBuf* dst,
+                                      const void* src, size_t bytes);
+/** Asynchronous device -> host copy (stream-ordered; falls back to sync). */
+RCRE_NODISCARD int rcre_gpu_d2h_async(RCRE_GpuCtx* ctx, void* dst,
+                                      RCRE_GpuBuf* src, size_t bytes);
+/** Device -> device copy (stream-ordered, zero host bounce). */
+RCRE_NODISCARD int rcre_gpu_d2d(RCRE_GpuCtx* ctx, RCRE_GpuBuf* dst,
                                 RCRE_GpuBuf* src, size_t bytes);
 /** @brief Flush pending work. No-op on the CPU backend. */
 RCRE_NODISCARD int rcre_gpu_synchronize(RCRE_GpuCtx* ctx);
@@ -6717,6 +8492,103 @@ RCRE_NODISCARD int rcre_gpu_dot_f32_ctx(RCRE_GpuCtx* ctx, size_t n,
 RCRE_NODISCARD int rcre_gpu_dot_f64_ctx(RCRE_GpuCtx* ctx, size_t n,
                                         RCRE_GpuBuf* x, RCRE_GpuBuf* y,
                                         RCRE_GpuBuf* out);
+
+/** y = x + b * y (f64, device-resident). */
+RCRE_NODISCARD int rcre_gpu_xpby_f64_ctx(RCRE_GpuCtx* ctx, size_t n,
+                                         double b, RCRE_GpuBuf* x,
+                                         RCRE_GpuBuf* y);
+/** y = a * x (elementwise f64, device-resident; Jacobi preconditioner apply). */
+RCRE_NODISCARD int rcre_gpu_mul_f64_ctx(RCRE_GpuCtx* ctx, size_t n,
+                                        RCRE_GpuBuf* a, RCRE_GpuBuf* x,
+                                        RCRE_GpuBuf* y);
+/** Device-resident CG update: alpha = (*d_gam)/(*d_den); x += alpha*p; r -= alpha*w. */
+RCRE_NODISCARD int rcre_gpu_cg_update_xr_f64_ctx(RCRE_GpuCtx* ctx, size_t n,
+                                                 RCRE_GpuBuf* d_gam,
+                                                 RCRE_GpuBuf* d_den,
+                                                 RCRE_GpuBuf* p,
+                                                 RCRE_GpuBuf* w,
+                                                 RCRE_GpuBuf* x,
+                                                 RCRE_GpuBuf* r);
+/** Device-resident CG update: beta = (*d_gam_new)/(*d_gam); p = z + beta*p.
+ *  Does NOT mutate *d_gam (caller issues d2d(d_gam, d_gam_new, 8) afterward). */
+RCRE_NODISCARD int rcre_gpu_cg_update_p_f64_ctx(RCRE_GpuCtx* ctx, size_t n,
+                                                RCRE_GpuBuf* d_gam,
+                                                RCRE_GpuBuf* d_gam_new,
+                                                RCRE_GpuBuf* z,
+                                                RCRE_GpuBuf* p);
+
+/* ---- explicit async command batch API ------------------------------------ */
+
+RCRE_NODISCARD RCRE_GpuBatch* rcre_gpu_batch_begin(RCRE_GpuCtx* ctx);
+void rcre_gpu_batch_reset(RCRE_GpuBatch* batch);
+RCRE_NODISCARD size_t rcre_gpu_batch_len(const RCRE_GpuBatch* batch);
+RCRE_NODISCARD int rcre_gpu_batch_submit(RCRE_GpuBatch* batch);
+RCRE_NODISCARD int rcre_gpu_batch_wait(RCRE_GpuBatch* batch);
+void rcre_gpu_batch_end(RCRE_GpuBatch* batch);
+
+RCRE_NODISCARD int rcre_gpu_batch_h2d(RCRE_GpuBatch* batch, RCRE_GpuBuf* dst,
+                                      const void* src, size_t bytes);
+RCRE_NODISCARD int rcre_gpu_batch_d2h(RCRE_GpuBatch* batch, void* dst,
+                                      RCRE_GpuBuf* src, size_t bytes);
+RCRE_NODISCARD int rcre_gpu_batch_d2d(RCRE_GpuBatch* batch, RCRE_GpuBuf* dst,
+                                      RCRE_GpuBuf* src, size_t bytes);
+RCRE_NODISCARD int rcre_gpu_batch_gemm_f32(RCRE_GpuBatch* batch,
+                                           size_t m, size_t n, size_t k,
+                                           float alpha,
+                                           RCRE_GpuBuf* A, size_t lda,
+                                           RCRE_GpuBuf* B, size_t ldb,
+                                           float beta,
+                                           RCRE_GpuBuf* C, size_t ldc);
+RCRE_NODISCARD int rcre_gpu_batch_gemm_f64(RCRE_GpuBatch* batch,
+                                           size_t m, size_t n, size_t k,
+                                           double alpha,
+                                           RCRE_GpuBuf* A, size_t lda,
+                                           RCRE_GpuBuf* B, size_t ldb,
+                                           double beta,
+                                           RCRE_GpuBuf* C, size_t ldc);
+RCRE_NODISCARD int rcre_gpu_batch_spmv_f32(RCRE_GpuBatch* batch, size_t rows,
+                                           RCRE_GpuBuf* row_ptr,
+                                           RCRE_GpuBuf* col_idx,
+                                           RCRE_GpuBuf* values,
+                                           RCRE_GpuBuf* x, RCRE_GpuBuf* y);
+RCRE_NODISCARD int rcre_gpu_batch_spmv_f64(RCRE_GpuBatch* batch, size_t rows,
+                                           RCRE_GpuBuf* row_ptr,
+                                           RCRE_GpuBuf* col_idx,
+                                           RCRE_GpuBuf* values,
+                                           RCRE_GpuBuf* x, RCRE_GpuBuf* y);
+RCRE_NODISCARD int rcre_gpu_batch_axpy_f32(RCRE_GpuBatch* batch, size_t n,
+                                           float a, RCRE_GpuBuf* x,
+                                           RCRE_GpuBuf* y);
+RCRE_NODISCARD int rcre_gpu_batch_axpy_f64(RCRE_GpuBatch* batch, size_t n,
+                                           double a, RCRE_GpuBuf* x,
+                                           RCRE_GpuBuf* y);
+RCRE_NODISCARD int rcre_gpu_batch_dot_f32(RCRE_GpuBatch* batch, size_t n,
+                                          RCRE_GpuBuf* x, RCRE_GpuBuf* y,
+                                          RCRE_GpuBuf* out);
+RCRE_NODISCARD int rcre_gpu_batch_dot_f64(RCRE_GpuBatch* batch, size_t n,
+                                          RCRE_GpuBuf* x, RCRE_GpuBuf* y,
+                                          RCRE_GpuBuf* out);
+RCRE_NODISCARD int rcre_gpu_batch_xpby_f64(RCRE_GpuBatch* batch, size_t n,
+                                           double b, RCRE_GpuBuf* x,
+                                           RCRE_GpuBuf* y);
+RCRE_NODISCARD int rcre_gpu_batch_mul_f64(RCRE_GpuBatch* batch, size_t n,
+                                          RCRE_GpuBuf* a, RCRE_GpuBuf* x,
+                                          RCRE_GpuBuf* y);
+RCRE_NODISCARD int rcre_gpu_batch_cg_update_xr_f64(RCRE_GpuBatch* batch, size_t n,
+                                                   RCRE_GpuBuf* d_gam,
+                                                   RCRE_GpuBuf* d_den,
+                                                   RCRE_GpuBuf* p,
+                                                   RCRE_GpuBuf* w,
+                                                   RCRE_GpuBuf* x,
+                                                   RCRE_GpuBuf* r);
+RCRE_NODISCARD int rcre_gpu_batch_cg_update_p_f64(RCRE_GpuBatch* batch, size_t n,
+                                                  RCRE_GpuBuf* d_gam,
+                                                  RCRE_GpuBuf* d_gam_new,
+                                                  RCRE_GpuBuf* z,
+                                                  RCRE_GpuBuf* p);
+RCRE_NODISCARD int rcre_gpu_batch_philox4x32_fill(RCRE_GpuBatch* batch, size_t n,
+                                                  uint64_t counter0, uint64_t key,
+                                                  RCRE_GpuBuf* out);
 
 /** out[j] = philox4x32(counter0 + j/4, key)[j%4] (n uint32 words).
  *  Bit-identical to rcre_rng_philox4x32_fill on every backend
@@ -7862,6 +9734,18 @@ void rcre_scalar_ascii_to_upper(const uint8_t* src, uint8_t* dst, size_t len);
 void rcre_scalar_gemm_f64(size_t M, size_t N, size_t K, double alpha,
                           const double* A, size_t lda, const double* B, size_t ldb,
                           double beta, double* C, size_t ldc);
+void rcre_scalar_gemm_f32_ex(bool transA, bool transB,
+                             size_t M, size_t N, size_t K, float alpha,
+                             const float* A, size_t lda,
+                             const float* B, size_t ldb,
+                             float beta, float* C, size_t ldc,
+                             RCRE_Arena* scratch);
+void rcre_scalar_gemm_f64_ex(bool transA, bool transB,
+                             size_t M, size_t N, size_t K, double alpha,
+                             const double* A, size_t lda,
+                             const double* B, size_t ldb,
+                             double beta, double* C, size_t ldc,
+                             RCRE_Arena* scratch);
 double rcre_scalar_dot_f64(const double* x, const double* y, size_t n);
 void rcre_scalar_axpy_f64(size_t n, double alpha, const double* x, double* y);
 void rcre_scalar_gemv_f32(size_t M, size_t N, float alpha, const float* A, size_t lda,
@@ -7907,10 +9791,44 @@ size_t rcre_neon_find_substr(const uint8_t* hay, size_t hay_len,
 void rcre_neon_ascii_to_lower(const uint8_t* src, uint8_t* dst, size_t len);
 void rcre_neon_ascii_to_upper(const uint8_t* src, uint8_t* dst, size_t len);
 
-/* H0 (2.1.0): F64 cells — NEON doubles are 128-bit / 4-wide */
+/* H0 (2.1.0): F64 cells — NEON doubles are 128-bit / 2-wide */
 void rcre_neon_gemm_f64(size_t M, size_t N, size_t K, double alpha,
                         const double* A, size_t lda, const double* B, size_t ldb,
                         double beta, double* C, size_t ldc);
+void rcre_neon_gemm_f32_ex(bool transA, bool transB,
+                           size_t M, size_t N, size_t K, float alpha,
+                           const float* A, size_t lda,
+                           const float* B, size_t ldb,
+                           float beta, float* C, size_t ldc,
+                           RCRE_Arena* scratch);
+void rcre_neon_gemm_f64_ex(bool transA, bool transB,
+                           size_t M, size_t N, size_t K, double alpha,
+                           const double* A, size_t lda,
+                           const double* B, size_t ldb,
+                           double beta, double* C, size_t ldc,
+                           RCRE_Arena* scratch);
+void rcre_neon_gemm_bf16(size_t M, size_t N, size_t K, float alpha,
+                         const uint16_t* A, size_t lda,
+                         const uint16_t* B, size_t ldb,
+                         float beta, float* C, size_t ldc);
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_BF16) || defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 10))
+void rcre_neon_gemm_bf16_bfmmla(size_t M, size_t N, size_t K, float alpha,
+                                const uint16_t* A, size_t lda,
+                                const uint16_t* B, size_t ldb,
+                                float beta, float* C, size_t ldc);
+#endif
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 9))
+void rcre_neon_gemm_i8_sdot(size_t M, size_t N, size_t K,
+                            const int8_t* A, size_t lda,
+                            const int8_t* B, size_t ldb,
+                            int32_t* C, size_t ldc);
+#endif
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_MATMUL_INT8) || defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 10))
+void rcre_neon_gemm_i8_i8mm(size_t M, size_t N, size_t K,
+                            const int8_t* A, size_t lda,
+                            const int8_t* B, size_t ldb,
+                            int32_t* C, size_t ldc);
+#endif
 double rcre_neon_dot_f64(const double* x, const double* y, size_t n);
 void rcre_neon_axpy_f64(size_t n, double alpha, const double* x, double* y);
 void rcre_neon_gemv_f64(size_t M, size_t N, double alpha, const double* A, size_t lda,
@@ -7926,6 +9844,22 @@ double rcre_neon_sum_f64(const double* x, size_t n);
 void rcre_avx2_gemm_f64(size_t M, size_t N, size_t K, double alpha,
                         const double* A, size_t lda, const double* B, size_t ldb,
                         double beta, double* C, size_t ldc);
+void rcre_avx2_gemm_f32_ex(bool transA, bool transB,
+                           size_t M, size_t N, size_t K, float alpha,
+                           const float* A, size_t lda,
+                           const float* B, size_t ldb,
+                           float beta, float* C, size_t ldc,
+                           RCRE_Arena* scratch);
+void rcre_avx2_gemm_f64_ex(bool transA, bool transB,
+                           size_t M, size_t N, size_t K, double alpha,
+                           const double* A, size_t lda,
+                           const double* B, size_t ldb,
+                           double beta, double* C, size_t ldc,
+                           RCRE_Arena* scratch);
+void rcre_avx2_gemm_bf16(size_t M, size_t N, size_t K, float alpha,
+                         const uint16_t* A, size_t lda,
+                         const uint16_t* B, size_t ldb,
+                         float beta, float* C, size_t ldc);
 double rcre_avx2_dot_f64(const double* x, const double* y, size_t n);
 void rcre_avx2_axpy_f64(size_t n, double alpha, const double* x, double* y);
 void rcre_avx2_gemv_f64(size_t M, size_t N, double alpha, const double* A, size_t lda,
@@ -7938,6 +9872,26 @@ double rcre_avx2_sum_f64(const double* x, size_t n);
 void rcre_avx512_gemm_f64(size_t M, size_t N, size_t K, double alpha,
                           const double* A, size_t lda, const double* B, size_t ldb,
                           double beta, double* C, size_t ldc);
+void rcre_avx512_gemm_f32_ex(bool transA, bool transB,
+                             size_t M, size_t N, size_t K, float alpha,
+                             const float* A, size_t lda,
+                             const float* B, size_t ldb,
+                             float beta, float* C, size_t ldc,
+                             RCRE_Arena* scratch);
+void rcre_avx512_gemm_f64_ex(bool transA, bool transB,
+                             size_t M, size_t N, size_t K, double alpha,
+                             const double* A, size_t lda,
+                             const double* B, size_t ldb,
+                             double beta, double* C, size_t ldc,
+                             RCRE_Arena* scratch);
+void rcre_avx512_gemm_bf16(size_t M, size_t N, size_t K, float alpha,
+                           const uint16_t* A, size_t lda,
+                           const uint16_t* B, size_t ldb,
+                           float beta, float* C, size_t ldc);
+void rcre_avx512_gemm_bf16_hw(size_t M, size_t N, size_t K, float alpha,
+                              const uint16_t* A, size_t lda,
+                              const uint16_t* B, size_t ldb,
+                              float beta, float* C, size_t ldc);
 double rcre_avx512_dot_f64(const double* x, const double* y, size_t n);
 void rcre_avx512_axpy_f64(size_t n, double alpha, const double* x, double* y);
 void rcre_avx512_gemv_f64(size_t M, size_t N, double alpha, const double* A, size_t lda,
@@ -7976,17 +9930,6 @@ size_t rcre_avx2_find_substr(const uint8_t* hay, size_t hay_len,
                              const uint8_t* needle, size_t needle_len);
 void rcre_avx2_ascii_to_lower(const uint8_t* src, uint8_t* dst, size_t len);
 void rcre_avx2_ascii_to_upper(const uint8_t* src, uint8_t* dst, size_t len);
-
-/* H0 (2.1.0): F64 cells — AVX2 doubles are 256-bit / 4-wide */
-void rcre_avx2_gemm_f64(size_t M, size_t N, size_t K, double alpha,
-                        const double* A, size_t lda, const double* B, size_t ldb,
-                        double beta, double* C, size_t ldc);
-double rcre_avx2_dot_f64(const double* x, const double* y, size_t n);
-void rcre_avx2_axpy_f64(size_t n, double alpha, const double* x, double* y);
-void rcre_avx2_gemv_f64(size_t M, size_t N, double alpha, const double* A, size_t lda,
-                        const double* x, double beta, double* y);
-void rcre_avx2_scale_f64(size_t n, double alpha, double* x);
-double rcre_avx2_sum_f64(const double* x, size_t n);
 #endif
 
 /* x86 AVX-512 512-bit Micro-Kernels */
@@ -8011,6 +9954,12 @@ void rcre_wasm_gemm_f32(size_t M, size_t N, size_t K, float alpha,
                         const float* A, size_t lda, 
                         const float* B, size_t ldb, 
                         float beta, float* C, size_t ldc);
+void rcre_wasm_gemm_f32_ex(bool transA, bool transB,
+                           size_t M, size_t N, size_t K, float alpha,
+                           const float* A, size_t lda,
+                           const float* B, size_t ldb,
+                           float beta, float* C, size_t ldc,
+                           RCRE_Arena* scratch);
 
 void rcre_wasm_gemv_f32(size_t M, size_t K, float alpha,
                         const float* A, size_t lda,
@@ -8034,6 +9983,750 @@ void rcre_wasm_ascii_to_upper(const uint8_t* src, uint8_t* dst, size_t len);
 #endif
 
 #endif /* RCRE_HAL_INTERNAL_H */
+
+/* --- Internal Static Per-Arch GEMM Tile Presets --- */
+/**
+ * @file gemm_presets.h
+ * @brief Static per-architecture BLIS GEMM tile presets (generated offline).
+ *
+ * Generated and validated by `tools/autotune_gemm.py` (never autotuned at
+ * runtime inside librcre or dist/rcre.h). Architectures without an explicit
+ * preset — or builds defining `-DRCRE_BLIS_FORCE_CACHE_MODEL` — fall back to
+ * the analytical L1D/L2/L3 cache-size model in `gemm_blis.h` driven by
+ * `rcre_cpu_get_topology()`.
+ */
+
+#ifndef RCRE_GEMM_PRESETS_H
+#define RCRE_GEMM_PRESETS_H
+
+#if !defined(RCRE_BLIS_FORCE_CACHE_MODEL)
+
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+  /* Apple M5 Max (arm64_neon, clang 21.0.0) — L1D=128K L2=16M L3=0 line=128
+   * Measured (512/1024 avg): F32 115.91 GF/s, F64 61.20 GF/s */
+  #ifndef RCRE_BLIS_PRESET_F32_MC
+  #define RCRE_BLIS_PRESET_F32_MC 192U
+  #endif
+  #ifndef RCRE_BLIS_PRESET_F32_NC
+  #define RCRE_BLIS_PRESET_F32_NC 288U
+  #endif
+  #ifndef RCRE_BLIS_PRESET_F32_KC
+  #define RCRE_BLIS_PRESET_F32_KC 512U
+  #endif
+
+  #ifndef RCRE_BLIS_PRESET_F64_MC
+  #define RCRE_BLIS_PRESET_F64_MC 96U
+  #endif
+  #ifndef RCRE_BLIS_PRESET_F64_NC
+  #define RCRE_BLIS_PRESET_F64_NC 192U
+  #endif
+  #ifndef RCRE_BLIS_PRESET_F64_KC
+  #define RCRE_BLIS_PRESET_F64_KC 256U
+  #endif
+#elif (defined(__x86_64__) || defined(_M_X64)) && !defined(__AVX512F__)
+  /* AMD Ryzen Threadripper 2950X (x86_64_avx2, gcc 15.2.0) — L1D=32K L2=512K L3=8M line=64
+   * Measured (512/1024 avg): F32 62.47 GF/s, F64 29.95 GF/s */
+  #ifndef RCRE_BLIS_PRESET_F32_MC
+  #define RCRE_BLIS_PRESET_F32_MC 240U
+  #endif
+  #ifndef RCRE_BLIS_PRESET_F32_NC
+  #define RCRE_BLIS_PRESET_F32_NC 288U
+  #endif
+  #ifndef RCRE_BLIS_PRESET_F32_KC
+  #define RCRE_BLIS_PRESET_F32_KC 512U
+  #endif
+
+  #ifndef RCRE_BLIS_PRESET_F64_MC
+  #define RCRE_BLIS_PRESET_F64_MC 96U
+  #endif
+  #ifndef RCRE_BLIS_PRESET_F64_NC
+  #define RCRE_BLIS_PRESET_F64_NC 192U
+  #endif
+  #ifndef RCRE_BLIS_PRESET_F64_KC
+  #define RCRE_BLIS_PRESET_F64_KC 256U
+  #endif
+#endif
+
+#endif /* !RCRE_BLIS_FORCE_CACHE_MODEL */
+
+#endif /* RCRE_GEMM_PRESETS_H */
+
+/* --- Internal BLIS GEMM Packing & Macro-Kernel Driver --- */
+/**
+ * @file gemm_blis.h
+ * @brief Shared BLIS-style Packing & 5-Loop Macro-Kernel Driver (Internal)
+ *
+ * Header-only internal module included by HAL kernel backends (NEON, AVX2,
+ * AVX-512). All helpers are uniquely prefixed `rcre_blis_*` so single-header
+ * amalgamation (`scripts/amalgamate.py`) stays collision-free.
+ *
+ * Design invariants:
+ *  - Zero malloc: uses caller-supplied RCRE_Arena* scratch (restored via
+ *    rcre_arena_temp_end) for L2-sized panels, falling back transparently to
+ *    a bounded 64-byte-aligned stack buffer (<= 60 KB hosted, <= 24 KB
+ *    freestanding).
+ *  - Zero NaN leakage when beta == 0: C is never read on beta == 0 paths.
+ *  - Deterministic: tiny/packed dispatch thresholds depend solely on (M,N,K).
+ */
+
+#ifndef RCRE_GEMM_BLIS_H
+#define RCRE_GEMM_BLIS_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+
+typedef void (*rcre_blis_ukernel_f32_fn)(
+    size_t kc, float alpha,
+    const float* restrict packA, const float* restrict packB,
+    float beta, float* restrict C, size_t ldc);
+
+typedef void (*rcre_blis_ukernel_f64_fn)(
+    size_t kc, double alpha,
+    const double* restrict packA, const double* restrict packB,
+    double beta, double* restrict C, size_t ldc);
+
+/* Deterministic threshold for skipping panel packing overhead */
+#define RCRE_BLIS_TINY_OPS 4096ULL
+
+/* Maximum MR*NR supported by edge-tile stack staging buffer */
+#define RCRE_BLIS_MAX_TMP_F32 384U  /* >= 12 * 32 (AVX-512) */
+#define RCRE_BLIS_MAX_TMP_F64 128U  /* >=  8 * 16 (AVX-512) */
+
+#ifdef RCRE_FREESTANDING
+  #define RCRE_BLIS_STACK_F32_CAP 5120U  /* 20 KB */
+  #define RCRE_BLIS_STACK_F32_MC  24U
+  #define RCRE_BLIS_STACK_F32_NC  36U
+  #define RCRE_BLIS_STACK_F32_KC  64U
+  #define RCRE_BLIS_STACK_F64_CAP 3072U  /* 24 KB */
+  #define RCRE_BLIS_STACK_F64_MC  24U
+  #define RCRE_BLIS_STACK_F64_NC  24U
+  #define RCRE_BLIS_STACK_F64_KC  64U
+#else
+  #define RCRE_BLIS_STACK_F32_CAP 15360U /* 60 KB */
+  #define RCRE_BLIS_STACK_F32_MC  48U
+  #define RCRE_BLIS_STACK_F32_NC  72U
+  #define RCRE_BLIS_STACK_F32_KC  128U
+  #define RCRE_BLIS_STACK_F64_CAP 7680U  /* 60 KB */
+  #define RCRE_BLIS_STACK_F64_MC  32U
+  #define RCRE_BLIS_STACK_F64_NC  48U
+  #define RCRE_BLIS_STACK_F64_KC  96U
+#endif
+
+static inline size_t rcre_blis_min_sz(size_t a, size_t b) {
+    return (a < b) ? a : b;
+}
+
+static inline size_t rcre_blis_round_down(size_t v, size_t mult) {
+    if (mult == 0) return v;
+    return (v / mult) * mult;
+}
+
+static inline size_t rcre_blis_clamp_sz(size_t v, size_t lo, size_t hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static inline void rcre_blis_select_tiles(size_t elem_size, size_t MR, size_t NR,
+                                          size_t* out_mc, size_t* out_nc, size_t* out_kc) {
+    RCRE_CpuTopology topo = rcre_cpu_get_topology();
+    size_t l1d = topo.l1d_bytes ? (size_t)topo.l1d_bytes : 32768U;
+    size_t l2  = topo.l2_bytes  ? (size_t)topo.l2_bytes  : 262144U;
+    size_t l3  = topo.l3_bytes  ? (size_t)topo.l3_bytes  : l2;
+
+    size_t kc_raw = (l1d / 2U) / ((MR + NR) * elem_size);
+    size_t kc_lo  = (elem_size == 4U) ? 128U : 96U;
+    size_t kc_hi  = (elem_size == 4U) ? 512U : 384U;
+    size_t kc = rcre_blis_clamp_sz(rcre_blis_round_down(kc_raw, 16U), kc_lo, kc_hi);
+
+    size_t l2_budget = rcre_blis_min_sz(l2 / 4U, 512U * 1024U);
+    size_t mc_raw = l2_budget / (kc * elem_size);
+    size_t mc = rcre_blis_clamp_sz(rcre_blis_round_down(mc_raw, MR), MR * 8U, MR * 48U);
+
+    size_t l3_budget = rcre_blis_min_sz(l3 / 4U, 2048U * 1024U);
+    size_t nc_raw = l3_budget / (kc * elem_size);
+    size_t nc = rcre_blis_clamp_sz(rcre_blis_round_down(nc_raw, NR), NR * 8U, NR * 64U);
+
+#if !defined(RCRE_BLIS_FORCE_CACHE_MODEL)
+    if (elem_size == 4U) {
+#if defined(RCRE_BLIS_PRESET_F32_MC) && defined(RCRE_BLIS_PRESET_F32_NC) && defined(RCRE_BLIS_PRESET_F32_KC)
+        mc = rcre_blis_round_down((size_t)(RCRE_BLIS_PRESET_F32_MC), MR);
+        nc = rcre_blis_round_down((size_t)(RCRE_BLIS_PRESET_F32_NC), NR);
+        kc = (size_t)(RCRE_BLIS_PRESET_F32_KC);
+#endif
+    } else if (elem_size == 8U) {
+#if defined(RCRE_BLIS_PRESET_F64_MC) && defined(RCRE_BLIS_PRESET_F64_NC) && defined(RCRE_BLIS_PRESET_F64_KC)
+        mc = rcre_blis_round_down((size_t)(RCRE_BLIS_PRESET_F64_MC), MR);
+        nc = rcre_blis_round_down((size_t)(RCRE_BLIS_PRESET_F64_NC), NR);
+        kc = (size_t)(RCRE_BLIS_PRESET_F64_KC);
+#endif
+    }
+#endif
+
+    if (mc == 0) mc = MR;
+    if (nc == 0) nc = NR;
+    if (kc == 0) kc = 64U;
+    *out_mc = mc;
+    *out_nc = nc;
+    *out_kc = kc;
+}
+
+/* Overflow-safe tiny-problem check: M * N * K <= RCRE_BLIS_TINY_OPS */
+static inline bool rcre_blis_is_tiny(size_t M, size_t N, size_t K) {
+    if (M > RCRE_BLIS_TINY_OPS || N > RCRE_BLIS_TINY_OPS || K > RCRE_BLIS_TINY_OPS) {
+        return false;
+    }
+    uint64_t mn = (uint64_t)M * (uint64_t)N;
+    if (mn > RCRE_BLIS_TINY_OPS) return false;
+    return (mn * (uint64_t)K) <= RCRE_BLIS_TINY_OPS;
+}
+
+/* ---- C scaling helpers (NaN-safe for beta == 0) ------------------------- */
+
+static inline void rcre_blis_scale_c_f32(size_t M, size_t N, float beta,
+                                         float* restrict C, size_t ldc) {
+    if (beta == 1.0f) return;
+    if (beta == 0.0f) {
+        for (size_t i = 0; i < M; ++i) {
+            float* row = C + i * ldc;
+            for (size_t j = 0; j < N; ++j) row[j] = 0.0f;
+        }
+    } else {
+        for (size_t i = 0; i < M; ++i) {
+            float* row = C + i * ldc;
+            for (size_t j = 0; j < N; ++j) row[j] *= beta;
+        }
+    }
+}
+
+static inline void rcre_blis_scale_c_f64(size_t M, size_t N, double beta,
+                                         double* restrict C, size_t ldc) {
+    if (beta == 1.0) return;
+    if (beta == 0.0) {
+        for (size_t i = 0; i < M; ++i) {
+            double* row = C + i * ldc;
+            for (size_t j = 0; j < N; ++j) row[j] = 0.0;
+        }
+    } else {
+        for (size_t i = 0; i < M; ++i) {
+            double* row = C + i * ldc;
+            for (size_t j = 0; j < N; ++j) row[j] *= beta;
+        }
+    }
+}
+
+/* ---- Direct tiny GEMM (handles all 4 transpose modes, no packing) ------- */
+
+static inline void rcre_blis_tiny_gemm_f32(bool transA, bool transB,
+                                           size_t M, size_t N, size_t K, float alpha,
+                                           const float* A, size_t lda,
+                                           const float* B, size_t ldb,
+                                           float beta, float* C, size_t ldc) {
+    if (!transA && !transB) {
+        for (size_t i = 0; i < M; ++i) {
+            for (size_t j = 0; j < N; ++j) {
+                float acc = 0.0f;
+                for (size_t k = 0; k < K; ++k) {
+                    acc += A[i * lda + k] * B[k * ldb + j];
+                }
+                C[i * ldc + j] = (beta == 0.0f) ? (alpha * acc)
+                                                : (beta * C[i * ldc + j] + alpha * acc);
+            }
+        }
+    } else if (!transA && transB) {
+        for (size_t i = 0; i < M; ++i) {
+            for (size_t j = 0; j < N; ++j) {
+                float acc = 0.0f;
+                for (size_t k = 0; k < K; ++k) {
+                    acc += A[i * lda + k] * B[j * ldb + k];
+                }
+                C[i * ldc + j] = (beta == 0.0f) ? (alpha * acc)
+                                                : (beta * C[i * ldc + j] + alpha * acc);
+            }
+        }
+    } else if (transA && !transB) {
+        for (size_t i = 0; i < M; ++i) {
+            for (size_t j = 0; j < N; ++j) {
+                float acc = 0.0f;
+                for (size_t k = 0; k < K; ++k) {
+                    acc += A[k * lda + i] * B[k * ldb + j];
+                }
+                C[i * ldc + j] = (beta == 0.0f) ? (alpha * acc)
+                                                : (beta * C[i * ldc + j] + alpha * acc);
+            }
+        }
+    } else {
+        for (size_t i = 0; i < M; ++i) {
+            for (size_t j = 0; j < N; ++j) {
+                float acc = 0.0f;
+                for (size_t k = 0; k < K; ++k) {
+                    acc += A[k * lda + i] * B[j * ldb + k];
+                }
+                C[i * ldc + j] = (beta == 0.0f) ? (alpha * acc)
+                                                : (beta * C[i * ldc + j] + alpha * acc);
+            }
+        }
+    }
+}
+
+static inline void rcre_blis_tiny_gemm_f64(bool transA, bool transB,
+                                           size_t M, size_t N, size_t K, double alpha,
+                                           const double* A, size_t lda,
+                                           const double* B, size_t ldb,
+                                           double beta, double* C, size_t ldc) {
+    if (!transA && !transB) {
+        for (size_t i = 0; i < M; ++i) {
+            for (size_t j = 0; j < N; ++j) {
+                double acc = 0.0;
+                for (size_t k = 0; k < K; ++k) {
+                    acc += A[i * lda + k] * B[k * ldb + j];
+                }
+                C[i * ldc + j] = (beta == 0.0) ? (alpha * acc)
+                                               : (beta * C[i * ldc + j] + alpha * acc);
+            }
+        }
+    } else if (!transA && transB) {
+        for (size_t i = 0; i < M; ++i) {
+            for (size_t j = 0; j < N; ++j) {
+                double acc = 0.0;
+                for (size_t k = 0; k < K; ++k) {
+                    acc += A[i * lda + k] * B[j * ldb + k];
+                }
+                C[i * ldc + j] = (beta == 0.0) ? (alpha * acc)
+                                               : (beta * C[i * ldc + j] + alpha * acc);
+            }
+        }
+    } else if (transA && !transB) {
+        for (size_t i = 0; i < M; ++i) {
+            for (size_t j = 0; j < N; ++j) {
+                double acc = 0.0;
+                for (size_t k = 0; k < K; ++k) {
+                    acc += A[k * lda + i] * B[k * ldb + j];
+                }
+                C[i * ldc + j] = (beta == 0.0) ? (alpha * acc)
+                                               : (beta * C[i * ldc + j] + alpha * acc);
+            }
+        }
+    } else {
+        for (size_t i = 0; i < M; ++i) {
+            for (size_t j = 0; j < N; ++j) {
+                double acc = 0.0;
+                for (size_t k = 0; k < K; ++k) {
+                    acc += A[k * lda + i] * B[j * ldb + k];
+                }
+                C[i * ldc + j] = (beta == 0.0) ? (alpha * acc)
+                                               : (beta * C[i * ldc + j] + alpha * acc);
+            }
+        }
+    }
+}
+
+/* ---- Micro-panel packing helpers (zero-padded tails) -------------------- */
+
+static inline void rcre_blis_pack_a_f32(bool transA, size_t mc, size_t kc,
+                                        const float* restrict A, size_t lda,
+                                        float* restrict packA, size_t MR) {
+    for (size_t ir = 0; ir < mc; ir += MR) {
+        size_t mr = rcre_blis_min_sz(MR, mc - ir);
+        float* dst = packA + ir * kc;
+        if (mr == MR) {
+            if (!transA) {
+                for (size_t k = 0; k < kc; ++k) {
+                    float* d = dst + k * MR;
+                    for (size_t r = 0; r < MR; ++r) {
+                        d[r] = A[(ir + r) * lda + k];
+                    }
+                }
+            } else {
+                for (size_t k = 0; k < kc; ++k) {
+                    float* d = dst + k * MR;
+                    const float* s = A + k * lda + ir;
+                    for (size_t r = 0; r < MR; ++r) {
+                        d[r] = s[r];
+                    }
+                }
+            }
+        } else {
+            for (size_t k = 0; k < kc; ++k) {
+                float* d = dst + k * MR;
+                size_t r = 0;
+                if (!transA) {
+                    for (; r < mr; ++r) d[r] = A[(ir + r) * lda + k];
+                } else {
+                    const float* s = A + k * lda + ir;
+                    for (; r < mr; ++r) d[r] = s[r];
+                }
+                for (; r < MR; ++r) d[r] = 0.0f;
+            }
+        }
+    }
+}
+
+static inline void rcre_blis_pack_b_f32(bool transB, size_t kc, size_t nc,
+                                        const float* restrict B, size_t ldb,
+                                        float* restrict packB, size_t NR) {
+    for (size_t jr = 0; jr < nc; jr += NR) {
+        size_t nr = rcre_blis_min_sz(NR, nc - jr);
+        float* dst = packB + jr * kc;
+        if (nr == NR) {
+            if (!transB) {
+                for (size_t k = 0; k < kc; ++k) {
+                    float* d = dst + k * NR;
+                    const float* s = B + k * ldb + jr;
+                    for (size_t c = 0; c < NR; ++c) {
+                        d[c] = s[c];
+                    }
+                }
+            } else {
+                for (size_t k = 0; k < kc; ++k) {
+                    float* d = dst + k * NR;
+                    for (size_t c = 0; c < NR; ++c) {
+                        d[c] = B[(jr + c) * ldb + k];
+                    }
+                }
+            }
+        } else {
+            for (size_t k = 0; k < kc; ++k) {
+                float* d = dst + k * NR;
+                size_t c = 0;
+                if (!transB) {
+                    const float* s = B + k * ldb + jr;
+                    for (; c < nr; ++c) d[c] = s[c];
+                } else {
+                    for (; c < nr; ++c) d[c] = B[(jr + c) * ldb + k];
+                }
+                for (; c < NR; ++c) d[c] = 0.0f;
+            }
+        }
+    }
+}
+
+static inline void rcre_blis_pack_a_f64(bool transA, size_t mc, size_t kc,
+                                        const double* restrict A, size_t lda,
+                                        double* restrict packA, size_t MR) {
+    for (size_t ir = 0; ir < mc; ir += MR) {
+        size_t mr = rcre_blis_min_sz(MR, mc - ir);
+        double* dst = packA + ir * kc;
+        if (mr == MR) {
+            if (!transA) {
+                for (size_t k = 0; k < kc; ++k) {
+                    double* d = dst + k * MR;
+                    for (size_t r = 0; r < MR; ++r) {
+                        d[r] = A[(ir + r) * lda + k];
+                    }
+                }
+            } else {
+                for (size_t k = 0; k < kc; ++k) {
+                    double* d = dst + k * MR;
+                    const double* s = A + k * lda + ir;
+                    for (size_t r = 0; r < MR; ++r) {
+                        d[r] = s[r];
+                    }
+                }
+            }
+        } else {
+            for (size_t k = 0; k < kc; ++k) {
+                double* d = dst + k * MR;
+                size_t r = 0;
+                if (!transA) {
+                    for (; r < mr; ++r) d[r] = A[(ir + r) * lda + k];
+                } else {
+                    const double* s = A + k * lda + ir;
+                    for (; r < mr; ++r) d[r] = s[r];
+                }
+                for (; r < MR; ++r) d[r] = 0.0;
+            }
+        }
+    }
+}
+
+static inline void rcre_blis_pack_b_f64(bool transB, size_t kc, size_t nc,
+                                        const double* restrict B, size_t ldb,
+                                        double* restrict packB, size_t NR) {
+    for (size_t jr = 0; jr < nc; jr += NR) {
+        size_t nr = rcre_blis_min_sz(NR, nc - jr);
+        double* dst = packB + jr * kc;
+        if (nr == NR) {
+            if (!transB) {
+                for (size_t k = 0; k < kc; ++k) {
+                    double* d = dst + k * NR;
+                    const double* s = B + k * ldb + jr;
+                    for (size_t c = 0; c < NR; ++c) {
+                        d[c] = s[c];
+                    }
+                }
+            } else {
+                for (size_t k = 0; k < kc; ++k) {
+                    double* d = dst + k * NR;
+                    for (size_t c = 0; c < NR; ++c) {
+                        d[c] = B[(jr + c) * ldb + k];
+                    }
+                }
+            }
+        } else {
+            for (size_t k = 0; k < kc; ++k) {
+                double* d = dst + k * NR;
+                size_t c = 0;
+                if (!transB) {
+                    const double* s = B + k * ldb + jr;
+                    for (; c < nr; ++c) d[c] = s[c];
+                } else {
+                    for (; c < nr; ++c) d[c] = B[(jr + c) * ldb + k];
+                }
+                for (; c < NR; ++c) d[c] = 0.0;
+            }
+        }
+    }
+}
+
+/* ---- 5-loop BLIS macro-kernel drivers ----------------------------------- */
+
+static inline void rcre_blis_gemm_f32_driver(
+    bool transA, bool transB,
+    size_t M, size_t N, size_t K, float alpha,
+    const float* A, size_t lda,
+    const float* B, size_t ldb,
+    float beta, float* C, size_t ldc,
+    RCRE_Arena* scratch,
+    rcre_blis_ukernel_f32_fn ukernel,
+    size_t MR, size_t NR)
+{
+    if (M == 0 || N == 0) return;
+    if (K == 0 || alpha == 0.0f) {
+        rcre_blis_scale_c_f32(M, N, beta, C, ldc);
+        return;
+    }
+    if (rcre_blis_is_tiny(M, N, K)) {
+        rcre_blis_tiny_gemm_f32(transA, transB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+        return;
+    }
+
+    _Alignas(64) float stack_buf[RCRE_BLIS_STACK_F32_CAP];
+    _Alignas(64) float c_tmp[RCRE_BLIS_MAX_TMP_F32];
+
+    size_t MC = (RCRE_BLIS_STACK_F32_MC / MR) * MR;
+    size_t NC = (RCRE_BLIS_STACK_F32_NC / NR) * NR;
+    size_t KC = RCRE_BLIS_STACK_F32_KC;
+    if (MC == 0) MC = MR;
+    if (NC == 0) NC = NR;
+
+    float* packA = stack_buf;
+    float* packB = stack_buf + MC * KC;
+
+    bool used_arena = false;
+    RCRE_ArenaTemp tmp = { nullptr, 0 };
+    if (scratch != nullptr && scratch->buffer != nullptr && scratch->capacity >= scratch->offset) {
+        size_t mc_a = 0, nc_a = 0, kc_a = 0;
+        rcre_blis_select_tiles(sizeof(float), MR, NR, &mc_a, &nc_a, &kc_a);
+        size_t rem = scratch->capacity - scratch->offset;
+        size_t pad = 128U; /* up to two 64B alignments */
+        while (rem < (mc_a * kc_a + kc_a * nc_a) * sizeof(float) + pad && nc_a > NR) {
+            nc_a = (nc_a > 2U * NR) ? rcre_blis_round_down(nc_a / 2U, NR) : NR;
+        }
+        while (rem < (mc_a * kc_a + kc_a * nc_a) * sizeof(float) + pad && mc_a > MR) {
+            mc_a = (mc_a > 2U * MR) ? rcre_blis_round_down(mc_a / 2U, MR) : MR;
+        }
+        if (rem >= (mc_a * kc_a + kc_a * nc_a) * sizeof(float) + pad) {
+            tmp = rcre_arena_temp_begin(scratch);
+            float* a_ptr = (float*)rcre_arena_alloc(scratch, mc_a * kc_a * sizeof(float), 64);
+            float* b_ptr = (a_ptr != nullptr)
+                ? (float*)rcre_arena_alloc(scratch, kc_a * nc_a * sizeof(float), 64)
+                : nullptr;
+            if (a_ptr != nullptr && b_ptr != nullptr) {
+                packA = a_ptr;
+                packB = b_ptr;
+                MC = mc_a;
+                NC = nc_a;
+                KC = kc_a;
+                used_arena = true;
+            } else {
+                rcre_arena_temp_end(tmp);
+            }
+        }
+    }
+
+    for (size_t jc = 0; jc < N; jc += NC) {
+        size_t nc = rcre_blis_min_sz(NC, N - jc);
+        for (size_t pc = 0; pc < K; pc += KC) {
+            size_t kc = rcre_blis_min_sz(KC, K - pc);
+            float beta_cur = (pc == 0) ? beta : 1.0f;
+
+            const float* B_panel = transB ? (B + jc * ldb + pc) : (B + pc * ldb + jc);
+            rcre_blis_pack_b_f32(transB, kc, nc, B_panel, ldb, packB, NR);
+
+            for (size_t ic = 0; ic < M; ic += MC) {
+                size_t mc = rcre_blis_min_sz(MC, M - ic);
+                const float* A_panel = transA ? (A + pc * lda + ic) : (A + ic * lda + pc);
+                rcre_blis_pack_a_f32(transA, mc, kc, A_panel, lda, packA, MR);
+
+                for (size_t jr = 0; jr < nc; jr += NR) {
+                    size_t nr = rcre_blis_min_sz(NR, nc - jr);
+                    const float* b_strip = packB + jr * kc;
+
+                    for (size_t ir = 0; ir < mc; ir += MR) {
+                        size_t mr = rcre_blis_min_sz(MR, mc - ir);
+                        const float* a_strip = packA + ir * kc;
+                        float* c_tile = C + (ic + ir) * ldc + (jc + jr);
+
+                        if (mr == MR && nr == NR) {
+                            ukernel(kc, alpha, a_strip, b_strip, beta_cur, c_tile, ldc);
+                        } else {
+                            ukernel(kc, alpha, a_strip, b_strip, 0.0f, c_tmp, NR);
+                            if (beta_cur == 0.0f) {
+                                for (size_t r = 0; r < mr; ++r) {
+                                    for (size_t c = 0; c < nr; ++c) {
+                                        c_tile[r * ldc + c] = c_tmp[r * NR + c];
+                                    }
+                                }
+                            } else if (beta_cur == 1.0f) {
+                                for (size_t r = 0; r < mr; ++r) {
+                                    for (size_t c = 0; c < nr; ++c) {
+                                        c_tile[r * ldc + c] += c_tmp[r * NR + c];
+                                    }
+                                }
+                            } else {
+                                for (size_t r = 0; r < mr; ++r) {
+                                    for (size_t c = 0; c < nr; ++c) {
+                                        c_tile[r * ldc + c] = beta_cur * c_tile[r * ldc + c] + c_tmp[r * NR + c];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (used_arena) {
+        rcre_arena_temp_end(tmp);
+    }
+}
+
+static inline void rcre_blis_gemm_f64_driver(
+    bool transA, bool transB,
+    size_t M, size_t N, size_t K, double alpha,
+    const double* A, size_t lda,
+    const double* B, size_t ldb,
+    double beta, double* C, size_t ldc,
+    RCRE_Arena* scratch,
+    rcre_blis_ukernel_f64_fn ukernel,
+    size_t MR, size_t NR)
+{
+    if (M == 0 || N == 0) return;
+    if (K == 0 || alpha == 0.0) {
+        rcre_blis_scale_c_f64(M, N, beta, C, ldc);
+        return;
+    }
+    if (rcre_blis_is_tiny(M, N, K)) {
+        rcre_blis_tiny_gemm_f64(transA, transB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+        return;
+    }
+
+    _Alignas(64) double stack_buf[RCRE_BLIS_STACK_F64_CAP];
+    _Alignas(64) double c_tmp[RCRE_BLIS_MAX_TMP_F64];
+
+    size_t MC = (RCRE_BLIS_STACK_F64_MC / MR) * MR;
+    size_t NC = (RCRE_BLIS_STACK_F64_NC / NR) * NR;
+    size_t KC = RCRE_BLIS_STACK_F64_KC;
+    if (MC == 0) MC = MR;
+    if (NC == 0) NC = NR;
+
+    double* packA = stack_buf;
+    double* packB = stack_buf + MC * KC;
+
+    bool used_arena = false;
+    RCRE_ArenaTemp tmp = { nullptr, 0 };
+    if (scratch != nullptr && scratch->buffer != nullptr && scratch->capacity >= scratch->offset) {
+        size_t mc_a = 0, nc_a = 0, kc_a = 0;
+        rcre_blis_select_tiles(sizeof(double), MR, NR, &mc_a, &nc_a, &kc_a);
+        size_t rem = scratch->capacity - scratch->offset;
+        size_t pad = 128U;
+        while (rem < (mc_a * kc_a + kc_a * nc_a) * sizeof(double) + pad && nc_a > NR) {
+            nc_a = (nc_a > 2U * NR) ? rcre_blis_round_down(nc_a / 2U, NR) : NR;
+        }
+        while (rem < (mc_a * kc_a + kc_a * nc_a) * sizeof(double) + pad && mc_a > MR) {
+            mc_a = (mc_a > 2U * MR) ? rcre_blis_round_down(mc_a / 2U, MR) : MR;
+        }
+        if (rem >= (mc_a * kc_a + kc_a * nc_a) * sizeof(double) + pad) {
+            tmp = rcre_arena_temp_begin(scratch);
+            double* a_ptr = (double*)rcre_arena_alloc(scratch, mc_a * kc_a * sizeof(double), 64);
+            double* b_ptr = (a_ptr != nullptr)
+                ? (double*)rcre_arena_alloc(scratch, kc_a * nc_a * sizeof(double), 64)
+                : nullptr;
+            if (a_ptr != nullptr && b_ptr != nullptr) {
+                packA = a_ptr;
+                packB = b_ptr;
+                MC = mc_a;
+                NC = nc_a;
+                KC = kc_a;
+                used_arena = true;
+            } else {
+                rcre_arena_temp_end(tmp);
+            }
+        }
+    }
+
+    for (size_t jc = 0; jc < N; jc += NC) {
+        size_t nc = rcre_blis_min_sz(NC, N - jc);
+        for (size_t pc = 0; pc < K; pc += KC) {
+            size_t kc = rcre_blis_min_sz(KC, K - pc);
+            double beta_cur = (pc == 0) ? beta : 1.0;
+
+            const double* B_panel = transB ? (B + jc * ldb + pc) : (B + pc * ldb + jc);
+            rcre_blis_pack_b_f64(transB, kc, nc, B_panel, ldb, packB, NR);
+
+            for (size_t ic = 0; ic < M; ic += MC) {
+                size_t mc = rcre_blis_min_sz(MC, M - ic);
+                const double* A_panel = transA ? (A + pc * lda + ic) : (A + ic * lda + pc);
+                rcre_blis_pack_a_f64(transA, mc, kc, A_panel, lda, packA, MR);
+
+                for (size_t jr = 0; jr < nc; jr += NR) {
+                    size_t nr = rcre_blis_min_sz(NR, nc - jr);
+                    const double* b_strip = packB + jr * kc;
+
+                    for (size_t ir = 0; ir < mc; ir += MR) {
+                        size_t mr = rcre_blis_min_sz(MR, mc - ir);
+                        const double* a_strip = packA + ir * kc;
+                        double* c_tile = C + (ic + ir) * ldc + (jc + jr);
+
+                        if (mr == MR && nr == NR) {
+                            ukernel(kc, alpha, a_strip, b_strip, beta_cur, c_tile, ldc);
+                        } else {
+                            ukernel(kc, alpha, a_strip, b_strip, 0.0, c_tmp, NR);
+                            if (beta_cur == 0.0) {
+                                for (size_t r = 0; r < mr; ++r) {
+                                    for (size_t c = 0; c < nr; ++c) {
+                                        c_tile[r * ldc + c] = c_tmp[r * NR + c];
+                                    }
+                                }
+                            } else if (beta_cur == 1.0) {
+                                for (size_t r = 0; r < mr; ++r) {
+                                    for (size_t c = 0; c < nr; ++c) {
+                                        c_tile[r * ldc + c] += c_tmp[r * NR + c];
+                                    }
+                                }
+                            } else {
+                                for (size_t r = 0; r < mr; ++r) {
+                                    for (size_t c = 0; c < nr; ++c) {
+                                        c_tile[r * ldc + c] = beta_cur * c_tile[r * ldc + c] + c_tmp[r * NR + c];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (used_arena) {
+        rcre_arena_temp_end(tmp);
+    }
+}
+
+#endif /* RCRE_GEMM_BLIS_H */
 
 /* --- Internal Machine Learning Mathematical Primitives --- */
 /**
@@ -8137,7 +10830,7 @@ static inline float rcre_rand_f32(uint64_t* state) {
 #define EM_MIN_SLAB_ROWS     64               /* don't split chunks below this     */
 #define EM_MAX_EPOCHS        16               /* fixed recipe array                 */
 #define EM_MAX_T             16.0f            /* nepochs cap (16 whole passes)      */
-#define EM_MAX_N             ((size_t)1 << 32)/* uint32 permutation cap             */
+#define EM_MAX_N             ((uint64_t)1ULL << 32)/* uint32 permutation cap          */
 
 /* ========================================================================= */
 /* State                                                                     */
@@ -8483,13 +11176,13 @@ void rcre_transformer_gemm(
 /* ========================================================================= */
 /*
  * Arena-resident models checkpoint their arena (one bump per step, zero
- * steady-state heap); heap models use checked malloc/free. 15 blocks is the
- * design maximum for any single call.
+ * steady-state heap); heap models use checked malloc/free. 24 blocks covers
+ * batched prefill and quantized KV scratch panels with headroom.
  */
 typedef struct {
     RCRE_Arena *arena;
     RCRE_ArenaTemp tmp;
-    void *heap[15];
+    void *heap[24];
     size_t n_heap;
 } GPTScratch;
 
@@ -8500,6 +11193,7 @@ static inline void gpt_scratch_begin(GPTScratch *s, RCRE_Arena *arena) {
 }
 
 static inline float *gpt_scratch_alloc(GPTScratch *s, size_t bytes) {
+    if (!s->arena && s->n_heap >= 24) return nullptr;
     float *p = (float*)rcre_transformer_alloc_mem(s->arena, bytes, 64);
     if (p && !s->arena) s->heap[s->n_heap++] = p;
     return p;
@@ -9001,6 +11695,96 @@ void rcre_scalar_gemm_f64(size_t M, size_t N, size_t K, double alpha,
     }
 }
 
+void rcre_scalar_gemm_f32_ex(bool transA, bool transB,
+                             size_t M, size_t N, size_t K, float alpha,
+                             const float* A, size_t lda,
+                             const float* B, size_t ldb,
+                             float beta, float* C, size_t ldc,
+                             RCRE_Arena* scratch) {
+    (void)scratch;
+    if (M == 0 || N == 0) return;
+    if (!transA && !transB) {
+        rcre_scalar_gemm_f32(M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+        return;
+    }
+
+    if (beta == 0.0f) {
+        for (size_t i = 0; i < M; ++i)
+            for (size_t j = 0; j < N; ++j)
+                C[i * ldc + j] = 0.0f;
+    } else if (beta != 1.0f) {
+        for (size_t i = 0; i < M; ++i)
+            for (size_t j = 0; j < N; ++j)
+                C[i * ldc + j] *= beta;
+    }
+    if (alpha == 0.0f || K == 0) return;
+
+    const size_t MB = 64, NB = 64, KB = 64;
+    for (size_t ii = 0; ii < M; ii += MB) {
+        size_t i_end = (ii + MB < M) ? ii + MB : M;
+        for (size_t kk = 0; kk < K; kk += KB) {
+            size_t k_end = (kk + KB < K) ? kk + KB : K;
+            for (size_t jj = 0; jj < N; jj += NB) {
+                size_t j_end = (jj + NB < N) ? jj + NB : N;
+                for (size_t i = ii; i < i_end; ++i) {
+                    for (size_t k = kk; k < k_end; ++k) {
+                        float a_val = alpha * (transA ? A[k * lda + i] : A[i * lda + k]);
+                        for (size_t j = jj; j < j_end; ++j) {
+                            float b_val = transB ? B[j * ldb + k] : B[k * ldb + j];
+                            C[i * ldc + j] += a_val * b_val;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+void rcre_scalar_gemm_f64_ex(bool transA, bool transB,
+                             size_t M, size_t N, size_t K, double alpha,
+                             const double* A, size_t lda,
+                             const double* B, size_t ldb,
+                             double beta, double* C, size_t ldc,
+                             RCRE_Arena* scratch) {
+    (void)scratch;
+    if (M == 0 || N == 0) return;
+    if (!transA && !transB) {
+        rcre_scalar_gemm_f64(M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+        return;
+    }
+
+    if (beta == 0.0) {
+        for (size_t i = 0; i < M; ++i)
+            for (size_t j = 0; j < N; ++j)
+                C[i * ldc + j] = 0.0;
+    } else if (beta != 1.0) {
+        for (size_t i = 0; i < M; ++i)
+            for (size_t j = 0; j < N; ++j)
+                C[i * ldc + j] *= beta;
+    }
+    if (alpha == 0.0 || K == 0) return;
+
+    const size_t MB = 128, NB = 128, KB = 128;
+    for (size_t ii = 0; ii < M; ii += MB) {
+        size_t i_end = (ii + MB < M) ? ii + MB : M;
+        for (size_t kk = 0; kk < K; kk += KB) {
+            size_t k_end = (kk + KB < K) ? kk + KB : K;
+            for (size_t jj = 0; jj < N; jj += NB) {
+                size_t j_end = (jj + NB < N) ? jj + NB : N;
+                for (size_t i = ii; i < i_end; ++i) {
+                    for (size_t k = kk; k < k_end; ++k) {
+                        double a_val = alpha * (transA ? A[k * lda + i] : A[i * lda + k]);
+                        for (size_t j = jj; j < j_end; ++j) {
+                            double b_val = transB ? B[j * ldb + k] : B[k * ldb + j];
+                            C[i * ldc + j] += a_val * b_val;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /* ========================================================================= */
 /* STR-REQ-05: Scalar Reference String & UTF-8 Micro-Kernels                 */
 /* ========================================================================= */
@@ -9165,126 +11949,184 @@ void rcre_neon_axpy_f32(size_t n, float alpha, const float* x, float* y) {
     }
 }
 
-/* 4x8 register-blocked GEMM micro-kernel on NEON */
-static void neon_gemm_microkernel_4x8(size_t K, float alpha,
-                                      const float* A, size_t lda,
-                                      const float* B, size_t ldb,
-                                      float beta, float* C, size_t ldc) {
-    float32x4_t c00 = vdupq_n_f32(0.0f);
-    float32x4_t c01 = vdupq_n_f32(0.0f);
-    float32x4_t c10 = vdupq_n_f32(0.0f);
-    float32x4_t c11 = vdupq_n_f32(0.0f);
-    float32x4_t c20 = vdupq_n_f32(0.0f);
-    float32x4_t c21 = vdupq_n_f32(0.0f);
-    float32x4_t c30 = vdupq_n_f32(0.0f);
-    float32x4_t c31 = vdupq_n_f32(0.0f);
+/* ========================================================================= */
+/* BLIS-Style Packed F32 GEMM Micro-Kernel                                   */
+/*   aarch64: 8x12 (24 accumulators + 2 A + 3 B = 29 NEON regs, zero spills) */
+/*   armv7:   4x8  (8 accumulators)                                          */
+/* ========================================================================= */
+#if defined(__aarch64__)
+static void neon_gemm_f32_ukernel_8x12(size_t kc, float alpha,
+                                       const float* restrict packA,
+                                       const float* restrict packB,
+                                       float beta, float* restrict C, size_t ldc) {
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f);
+    float32x4_t c40 = vdupq_n_f32(0.0f), c41 = vdupq_n_f32(0.0f), c42 = vdupq_n_f32(0.0f);
+    float32x4_t c50 = vdupq_n_f32(0.0f), c51 = vdupq_n_f32(0.0f), c52 = vdupq_n_f32(0.0f);
+    float32x4_t c60 = vdupq_n_f32(0.0f), c61 = vdupq_n_f32(0.0f), c62 = vdupq_n_f32(0.0f);
+    float32x4_t c70 = vdupq_n_f32(0.0f), c71 = vdupq_n_f32(0.0f), c72 = vdupq_n_f32(0.0f);
 
-    for (size_t k = 0; k < K; ++k) {
-        float32x4_t b0 = vld1q_f32(&B[k * ldb + 0]);
-        float32x4_t b1 = vld1q_f32(&B[k * ldb + 4]);
+    const float* pa = packA;
+    const float* pb = packB;
 
-        float32x4_t a0 = vdupq_n_f32(A[0 * lda + k]);
-        c00 = vfmaq_f32(c00, b0, a0);
-        c01 = vfmaq_f32(c01, b1, a0);
+    #define RCRE_NEON_F32_STEP() do { \
+        float32x4_t b0 = vld1q_f32(pb + 0); \
+        float32x4_t b1 = vld1q_f32(pb + 4); \
+        float32x4_t b2 = vld1q_f32(pb + 8); \
+        float32x4_t a0 = vld1q_f32(pa + 0); \
+        float32x4_t a1 = vld1q_f32(pa + 4); \
+        c00 = vfmaq_laneq_f32(c00, b0, a0, 0); c01 = vfmaq_laneq_f32(c01, b1, a0, 0); c02 = vfmaq_laneq_f32(c02, b2, a0, 0); \
+        c10 = vfmaq_laneq_f32(c10, b0, a0, 1); c11 = vfmaq_laneq_f32(c11, b1, a0, 1); c12 = vfmaq_laneq_f32(c12, b2, a0, 1); \
+        c20 = vfmaq_laneq_f32(c20, b0, a0, 2); c21 = vfmaq_laneq_f32(c21, b1, a0, 2); c22 = vfmaq_laneq_f32(c22, b2, a0, 2); \
+        c30 = vfmaq_laneq_f32(c30, b0, a0, 3); c31 = vfmaq_laneq_f32(c31, b1, a0, 3); c32 = vfmaq_laneq_f32(c32, b2, a0, 3); \
+        c40 = vfmaq_laneq_f32(c40, b0, a1, 0); c41 = vfmaq_laneq_f32(c41, b1, a1, 0); c42 = vfmaq_laneq_f32(c42, b2, a1, 0); \
+        c50 = vfmaq_laneq_f32(c50, b0, a1, 1); c51 = vfmaq_laneq_f32(c51, b1, a1, 1); c52 = vfmaq_laneq_f32(c52, b2, a1, 1); \
+        c60 = vfmaq_laneq_f32(c60, b0, a1, 2); c61 = vfmaq_laneq_f32(c61, b1, a1, 2); c62 = vfmaq_laneq_f32(c62, b2, a1, 2); \
+        c70 = vfmaq_laneq_f32(c70, b0, a1, 3); c71 = vfmaq_laneq_f32(c71, b1, a1, 3); c72 = vfmaq_laneq_f32(c72, b2, a1, 3); \
+        pa += 8; \
+        pb += 12; \
+    } while (0)
 
-        float32x4_t a1 = vdupq_n_f32(A[1 * lda + k]);
-        c10 = vfmaq_f32(c10, b0, a1);
-        c11 = vfmaq_f32(c11, b1, a1);
-
-        float32x4_t a2 = vdupq_n_f32(A[2 * lda + k]);
-        c20 = vfmaq_f32(c20, b0, a2);
-        c21 = vfmaq_f32(c21, b1, a2);
-
-        float32x4_t a3 = vdupq_n_f32(A[3 * lda + k]);
-        c30 = vfmaq_f32(c30, b0, a3);
-        c31 = vfmaq_f32(c31, b1, a3);
+    size_t k = 0;
+    for (; k + 4 <= kc; k += 4) {
+        __builtin_prefetch(pa + 64, 0, 0);
+        __builtin_prefetch(pb + 96, 0, 0);
+        RCRE_NEON_F32_STEP();
+        RCRE_NEON_F32_STEP();
+        RCRE_NEON_F32_STEP();
+        RCRE_NEON_F32_STEP();
     }
+    for (; k < kc; ++k) {
+        RCRE_NEON_F32_STEP();
+    }
+    #undef RCRE_NEON_F32_STEP
 
-    float32x4_t a_vec = vdupq_n_f32(alpha);
-    float32x4_t b_vec = vdupq_n_f32(beta);
-
-    #define STORE_ROW(row, acc0, acc1) do { \
-        float32x4_t old0 = (beta == 0.0f) ? vdupq_n_f32(0.0f) : vld1q_f32(&C[(row) * ldc + 0]); \
-        float32x4_t old1 = (beta == 0.0f) ? vdupq_n_f32(0.0f) : vld1q_f32(&C[(row) * ldc + 4]); \
-        float32x4_t out0 = vfmaq_f32(vmulq_f32(old0, b_vec), acc0, a_vec); \
-        float32x4_t out1 = vfmaq_f32(vmulq_f32(old1, b_vec), acc1, a_vec); \
-        vst1q_f32(&C[(row) * ldc + 0], out0); \
-        vst1q_f32(&C[(row) * ldc + 4], out1); \
-    } while(0)
-
-    STORE_ROW(0, c00, c01);
-    STORE_ROW(1, c10, c11);
-    STORE_ROW(2, c20, c21);
-    STORE_ROW(3, c30, c31);
-    #undef STORE_ROW
+    float32x4_t valpha = vdupq_n_f32(alpha);
+    if (beta == 0.0f) {
+        #define RCRE_NEON_F32_ST0(r, v0, v1, v2) do { \
+            vst1q_f32(C + (r) * ldc + 0, vmulq_f32((v0), valpha)); \
+            vst1q_f32(C + (r) * ldc + 4, vmulq_f32((v1), valpha)); \
+            vst1q_f32(C + (r) * ldc + 8, vmulq_f32((v2), valpha)); \
+        } while (0)
+        RCRE_NEON_F32_ST0(0, c00, c01, c02);
+        RCRE_NEON_F32_ST0(1, c10, c11, c12);
+        RCRE_NEON_F32_ST0(2, c20, c21, c22);
+        RCRE_NEON_F32_ST0(3, c30, c31, c32);
+        RCRE_NEON_F32_ST0(4, c40, c41, c42);
+        RCRE_NEON_F32_ST0(5, c50, c51, c52);
+        RCRE_NEON_F32_ST0(6, c60, c61, c62);
+        RCRE_NEON_F32_ST0(7, c70, c71, c72);
+        #undef RCRE_NEON_F32_ST0
+    } else if (beta == 1.0f) {
+        #define RCRE_NEON_F32_ST1(r, v0, v1, v2) do { \
+            float* row = C + (r) * ldc; \
+            vst1q_f32(row + 0, vfmaq_f32(vld1q_f32(row + 0), (v0), valpha)); \
+            vst1q_f32(row + 4, vfmaq_f32(vld1q_f32(row + 4), (v1), valpha)); \
+            vst1q_f32(row + 8, vfmaq_f32(vld1q_f32(row + 8), (v2), valpha)); \
+        } while (0)
+        RCRE_NEON_F32_ST1(0, c00, c01, c02);
+        RCRE_NEON_F32_ST1(1, c10, c11, c12);
+        RCRE_NEON_F32_ST1(2, c20, c21, c22);
+        RCRE_NEON_F32_ST1(3, c30, c31, c32);
+        RCRE_NEON_F32_ST1(4, c40, c41, c42);
+        RCRE_NEON_F32_ST1(5, c50, c51, c52);
+        RCRE_NEON_F32_ST1(6, c60, c61, c62);
+        RCRE_NEON_F32_ST1(7, c70, c71, c72);
+        #undef RCRE_NEON_F32_ST1
+    } else {
+        float32x4_t vbeta = vdupq_n_f32(beta);
+        #define RCRE_NEON_F32_STB(r, v0, v1, v2) do { \
+            float* row = C + (r) * ldc; \
+            vst1q_f32(row + 0, vfmaq_f32(vmulq_f32(vld1q_f32(row + 0), vbeta), (v0), valpha)); \
+            vst1q_f32(row + 4, vfmaq_f32(vmulq_f32(vld1q_f32(row + 4), vbeta), (v1), valpha)); \
+            vst1q_f32(row + 8, vfmaq_f32(vmulq_f32(vld1q_f32(row + 8), vbeta), (v2), valpha)); \
+        } while (0)
+        RCRE_NEON_F32_STB(0, c00, c01, c02);
+        RCRE_NEON_F32_STB(1, c10, c11, c12);
+        RCRE_NEON_F32_STB(2, c20, c21, c22);
+        RCRE_NEON_F32_STB(3, c30, c31, c32);
+        RCRE_NEON_F32_STB(4, c40, c41, c42);
+        RCRE_NEON_F32_STB(5, c50, c51, c52);
+        RCRE_NEON_F32_STB(6, c60, c61, c62);
+        RCRE_NEON_F32_STB(7, c70, c71, c72);
+        #undef RCRE_NEON_F32_STB
+    }
 }
 
-void rcre_neon_gemm_f32(size_t M, size_t N, size_t K, float alpha, 
-                        const float* A, size_t lda, 
-                        const float* B, size_t ldb, 
+void rcre_neon_gemm_f32_ex(bool transA, bool transB,
+                           size_t M, size_t N, size_t K, float alpha,
+                           const float* A, size_t lda,
+                           const float* B, size_t ldb,
+                           float beta, float* C, size_t ldc,
+                           RCRE_Arena* scratch) {
+    rcre_blis_gemm_f32_driver(transA, transB, M, N, K, alpha, A, lda, B, ldb,
+                              beta, C, ldc, scratch,
+                              neon_gemm_f32_ukernel_8x12, 8, 12);
+}
+#else
+static void neon_gemm_f32_ukernel_4x8(size_t kc, float alpha,
+                                      const float* restrict packA,
+                                      const float* restrict packB,
+                                      float beta, float* restrict C, size_t ldc) {
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f);
+
+    for (size_t k = 0; k < kc; ++k) {
+        float32x4_t b0 = vld1q_f32(packB + k * 8 + 0);
+        float32x4_t b1 = vld1q_f32(packB + k * 8 + 4);
+        float32x4_t a0 = vdupq_n_f32(packA[k * 4 + 0]);
+        float32x4_t a1 = vdupq_n_f32(packA[k * 4 + 1]);
+        float32x4_t a2 = vdupq_n_f32(packA[k * 4 + 2]);
+        float32x4_t a3 = vdupq_n_f32(packA[k * 4 + 3]);
+        c00 = vfmaq_f32(c00, b0, a0); c01 = vfmaq_f32(c01, b1, a0);
+        c10 = vfmaq_f32(c10, b0, a1); c11 = vfmaq_f32(c11, b1, a1);
+        c20 = vfmaq_f32(c20, b0, a2); c21 = vfmaq_f32(c21, b1, a2);
+        c30 = vfmaq_f32(c30, b0, a3); c31 = vfmaq_f32(c31, b1, a3);
+    }
+
+    float32x4_t valpha = vdupq_n_f32(alpha);
+    #define RCRE_NEON32_ST(r, v0, v1) do { \
+        float* row = C + (r) * ldc; \
+        if (beta == 0.0f) { \
+            vst1q_f32(row + 0, vmulq_f32((v0), valpha)); \
+            vst1q_f32(row + 4, vmulq_f32((v1), valpha)); \
+        } else if (beta == 1.0f) { \
+            vst1q_f32(row + 0, vfmaq_f32(vld1q_f32(row + 0), (v0), valpha)); \
+            vst1q_f32(row + 4, vfmaq_f32(vld1q_f32(row + 4), (v1), valpha)); \
+        } else { \
+            float32x4_t vbeta = vdupq_n_f32(beta); \
+            vst1q_f32(row + 0, vfmaq_f32(vmulq_f32(vld1q_f32(row + 0), vbeta), (v0), valpha)); \
+            vst1q_f32(row + 4, vfmaq_f32(vmulq_f32(vld1q_f32(row + 4), vbeta), (v1), valpha)); \
+        } \
+    } while (0)
+    RCRE_NEON32_ST(0, c00, c01);
+    RCRE_NEON32_ST(1, c10, c11);
+    RCRE_NEON32_ST(2, c20, c21);
+    RCRE_NEON32_ST(3, c30, c31);
+    #undef RCRE_NEON32_ST
+}
+
+void rcre_neon_gemm_f32_ex(bool transA, bool transB,
+                           size_t M, size_t N, size_t K, float alpha,
+                           const float* A, size_t lda,
+                           const float* B, size_t ldb,
+                           float beta, float* C, size_t ldc,
+                           RCRE_Arena* scratch) {
+    rcre_blis_gemm_f32_driver(transA, transB, M, N, K, alpha, A, lda, B, ldb,
+                              beta, C, ldc, scratch,
+                              neon_gemm_f32_ukernel_4x8, 4, 8);
+}
+#endif
+
+void rcre_neon_gemm_f32(size_t M, size_t N, size_t K, float alpha,
+                        const float* A, size_t lda,
+                        const float* B, size_t ldb,
                         float beta, float* C, size_t ldc) {
-    /* Cache-blocked driver for 4x8 micro-kernel */
-    const size_t MB = 64;
-    const size_t NB = 64;
-    const size_t KB = 64;
-
-    /* Initialize C with beta scaling if needed */
-    if (beta != 1.0f) {
-        for (size_t i = 0; i < M; ++i) {
-            for (size_t j = 0; j < N; ++j) {
-                C[i * ldc + j] = (beta == 0.0f) ? 0.0f : C[i * ldc + j] * beta;
-            }
-        }
-    }
-
-    if (alpha == 0.0f) return;
-
-    for (size_t ii = 0; ii < M; ii += MB) {
-        size_t i_end = (ii + MB < M) ? ii + MB : M;
-
-        for (size_t jj = 0; jj < N; jj += NB) {
-            size_t j_end = (jj + NB < N) ? jj + NB : N;
-
-            for (size_t kk = 0; kk < K; kk += KB) {
-                size_t k_end = (kk + KB < K) ? kk + KB : K;
-                size_t sub_K = k_end - kk;
-
-                /* 4x8 tiled blocks */
-                size_t i = ii;
-                for (; i + 3 < i_end; i += 4) {
-                    size_t j = jj;
-                    for (; j + 7 < j_end; j += 8) {
-                        neon_gemm_microkernel_4x8(sub_K, alpha,
-                                                  &A[i * lda + kk], lda,
-                                                  &B[kk * ldb + j], ldb,
-                                                  1.0f, /* C already pre-scaled by beta */
-                                                  &C[i * ldc + j], ldc);
-                    }
-                    /* Remainder columns in 4-row block */
-                    for (; j < j_end; ++j) {
-                        for (size_t r = 0; r < 4; ++r) {
-                            float acc = 0.0f;
-                            for (size_t k = kk; k < k_end; ++k) {
-                                acc += A[(i + r) * lda + k] * B[k * ldb + j];
-                            }
-                            C[(i + r) * ldc + j] += alpha * acc;
-                        }
-                    }
-                }
-
-                /* Remainder rows */
-                for (; i < i_end; ++i) {
-                    for (size_t j = jj; j < j_end; ++j) {
-                        float acc = 0.0f;
-                        for (size_t k = kk; k < k_end; ++k) {
-                            acc += A[i * lda + k] * B[k * ldb + j];
-                        }
-                        C[i * ldc + j] += alpha * acc;
-                    }
-                }
-            }
-        }
-    }
+    rcre_neon_gemm_f32_ex(false, false, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, nullptr);
 }
 
 void rcre_neon_rgb_to_gray_u8(const uint8_t* rgb, uint8_t* gray, size_t num_pixels) {
@@ -9506,105 +12348,839 @@ int32_t rcre_neon_dot_i8(const int8_t* x, const int8_t* y, size_t n) {
     return sum;
 }
 
+/* ========================================================================= */
+/* Blocked Register-Tiled INT8 GEMM (Base NEON + SDOT + I8MM)                */
+/* ========================================================================= */
+
+static void neon_gemm_i8_ukernel_4x8(size_t kc,
+                                     const int8_t* restrict packA,
+                                     const int8_t* restrict packB,
+                                     bool overwrite, int32_t* restrict C, size_t ldc) {
+    int32x4_t c00 = vdupq_n_s32(0), c01 = vdupq_n_s32(0);
+    int32x4_t c10 = vdupq_n_s32(0), c11 = vdupq_n_s32(0);
+    int32x4_t c20 = vdupq_n_s32(0), c21 = vdupq_n_s32(0);
+    int32x4_t c30 = vdupq_n_s32(0), c31 = vdupq_n_s32(0);
+
+    for (size_t k = 0; k < kc; ++k) {
+        int16x8_t b = vmovl_s8(vld1_s8(packB + k * 8));
+        int16x4_t b0 = vget_low_s16(b);
+        int16x4_t b1 = vget_high_s16(b);
+        int16_t a0 = (int16_t)packA[k * 4 + 0];
+        int16_t a1 = (int16_t)packA[k * 4 + 1];
+        int16_t a2 = (int16_t)packA[k * 4 + 2];
+        int16_t a3 = (int16_t)packA[k * 4 + 3];
+        c00 = vmlal_n_s16(c00, b0, a0); c01 = vmlal_n_s16(c01, b1, a0);
+        c10 = vmlal_n_s16(c10, b0, a1); c11 = vmlal_n_s16(c11, b1, a1);
+        c20 = vmlal_n_s16(c20, b0, a2); c21 = vmlal_n_s16(c21, b1, a2);
+        c30 = vmlal_n_s16(c30, b0, a3); c31 = vmlal_n_s16(c31, b1, a3);
+    }
+
+    #define RCRE_NEON_I8_ST(r, v0, v1) do { \
+        int32_t* row = C + (r) * ldc; \
+        if (overwrite) { \
+            vst1q_s32(row + 0, (v0)); \
+            vst1q_s32(row + 4, (v1)); \
+        } else { \
+            vst1q_s32(row + 0, vaddq_s32(vld1q_s32(row + 0), (v0))); \
+            vst1q_s32(row + 4, vaddq_s32(vld1q_s32(row + 4), (v1))); \
+        } \
+    } while (0)
+    RCRE_NEON_I8_ST(0, c00, c01);
+    RCRE_NEON_I8_ST(1, c10, c11);
+    RCRE_NEON_I8_ST(2, c20, c21);
+    RCRE_NEON_I8_ST(3, c30, c31);
+    #undef RCRE_NEON_I8_ST
+}
+
 void rcre_neon_gemm_i8(size_t M, size_t N, size_t K,
                        const int8_t* A, size_t lda,
                        const int8_t* B, size_t ldb,
                        int32_t* C, size_t ldc) {
-    for (size_t i = 0; i < M; ++i) {
-        for (size_t j = 0; j < N; ++j) {
-            C[i * ldc + j] = 0;
-        }
+    if (M == 0 || N == 0) return;
+    if (K == 0) {
+        for (size_t i = 0; i < M; ++i)
+            for (size_t j = 0; j < N; ++j)
+                C[i * ldc + j] = 0;
+        return;
     }
-    for (size_t i = 0; i < M; ++i) {
-        for (size_t k = 0; k < K; ++k) {
-            int16_t a_val = (int16_t)A[i * lda + k];
-            int16x8_t va = vdupq_n_s16(a_val);
-            size_t j = 0;
-            for (; j + 7 < N; j += 8) {
-                int16x8_t vb = vmovl_s8(vld1_s8(&B[k * ldb + j]));
-                int32x4_t c_lo = vld1q_s32(&C[i * ldc + j]);
-                int32x4_t c_hi = vld1q_s32(&C[i * ldc + j + 4]);
-                c_lo = vmlal_s16(c_lo, vget_low_s16(va), vget_low_s16(vb));
-                c_hi = vmlal_s16(c_hi, vget_high_s16(va), vget_high_s16(vb));
-                vst1q_s32(&C[i * ldc + j], c_lo);
-                vst1q_s32(&C[i * ldc + j + 4], c_hi);
+
+#ifdef RCRE_FREESTANDING
+    enum { MC = 32, NC = 32, KC = 128 };
+#else
+    enum { MC = 64, NC = 64, KC = 256 };
+#endif
+    _Alignas(64) int8_t packA[MC * KC];
+    _Alignas(64) int8_t packB[KC * NC];
+    _Alignas(64) int32_t c_tmp[4 * 8];
+
+    for (size_t jc = 0; jc < N; jc += NC) {
+        size_t nc = (jc + NC < N) ? NC : N - jc;
+        for (size_t pc = 0; pc < K; pc += KC) {
+            size_t kc = (pc + KC < K) ? KC : K - pc;
+            bool overwrite = (pc == 0);
+
+            for (size_t jr = 0; jr < nc; jr += 8) {
+                size_t nr = (jr + 8 < nc) ? 8 : nc - jr;
+                int8_t* dst = packB + jr * kc;
+                for (size_t k = 0; k < kc; ++k) {
+                    const int8_t* src = B + (pc + k) * ldb + (jc + jr);
+                    size_t c = 0;
+                    for (; c < nr; ++c) dst[k * 8 + c] = src[c];
+                    for (; c < 8; ++c) dst[k * 8 + c] = 0;
+                }
             }
-            for (; j < N; ++j) {
-                C[i * ldc + j] += (int32_t)a_val * (int32_t)B[k * ldb + j];
+
+            for (size_t ic = 0; ic < M; ic += MC) {
+                size_t mc = (ic + MC < M) ? MC : M - ic;
+                for (size_t ir = 0; ir < mc; ir += 4) {
+                    size_t mr = (ir + 4 < mc) ? 4 : mc - ir;
+                    int8_t* dst = packA + ir * kc;
+                    for (size_t k = 0; k < kc; ++k) {
+                        size_t r = 0;
+                        for (; r < mr; ++r) dst[k * 4 + r] = A[(ic + ir + r) * lda + (pc + k)];
+                        for (; r < 4; ++r) dst[k * 4 + r] = 0;
+                    }
+                }
+
+                for (size_t jr = 0; jr < nc; jr += 8) {
+                    size_t nr = (jr + 8 < nc) ? 8 : nc - jr;
+                    for (size_t ir = 0; ir < mc; ir += 4) {
+                        size_t mr = (ir + 4 < mc) ? 4 : mc - ir;
+                        int32_t* ct = C + (ic + ir) * ldc + (jc + jr);
+                        if (mr == 4 && nr == 8) {
+                            neon_gemm_i8_ukernel_4x8(kc, packA + ir * kc, packB + jr * kc, overwrite, ct, ldc);
+                        } else {
+                            neon_gemm_i8_ukernel_4x8(kc, packA + ir * kc, packB + jr * kc, true, c_tmp, 8);
+                            if (overwrite) {
+                                for (size_t r = 0; r < mr; ++r)
+                                    for (size_t c = 0; c < nr; ++c)
+                                        ct[r * ldc + c] = c_tmp[r * 8 + c];
+                            } else {
+                                for (size_t r = 0; r < mr; ++r)
+                                    for (size_t c = 0; c < nr; ++c)
+                                        ct[r * ldc + c] += c_tmp[r * 8 + c];
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 }
 
-/* H0 (2.1.0): F64 cells — NEON 128-bit double-precision (2-wide)           */
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 9))
+#if !defined(__ARM_FEATURE_DOTPROD)
+#define RCRE_TARGET_DOTPROD __attribute__((target("+dotprod")))
+#else
+#define RCRE_TARGET_DOTPROD
+#endif
+
+RCRE_TARGET_DOTPROD
+static void neon_gemm_i8_sdot_ukernel_8x8(size_t kc4,
+                                          const int8_t* restrict packA,
+                                          const int8_t* restrict packB,
+                                          bool overwrite, int32_t* restrict C, size_t ldc) {
+    int32x4_t c00 = vdupq_n_s32(0), c01 = vdupq_n_s32(0);
+    int32x4_t c10 = vdupq_n_s32(0), c11 = vdupq_n_s32(0);
+    int32x4_t c20 = vdupq_n_s32(0), c21 = vdupq_n_s32(0);
+    int32x4_t c30 = vdupq_n_s32(0), c31 = vdupq_n_s32(0);
+    int32x4_t c40 = vdupq_n_s32(0), c41 = vdupq_n_s32(0);
+    int32x4_t c50 = vdupq_n_s32(0), c51 = vdupq_n_s32(0);
+    int32x4_t c60 = vdupq_n_s32(0), c61 = vdupq_n_s32(0);
+    int32x4_t c70 = vdupq_n_s32(0), c71 = vdupq_n_s32(0);
+
+    const int8_t* pa = packA;
+    const int8_t* pb = packB;
+    for (size_t k = 0; k < kc4; k += 4) {
+        int8x16_t a0 = vld1q_s8(pa + 0);
+        int8x16_t a1 = vld1q_s8(pa + 16);
+        int8x16_t b0 = vld1q_s8(pb + 0);
+        int8x16_t b1 = vld1q_s8(pb + 16);
+        c00 = vdotq_laneq_s32(c00, b0, a0, 0); c01 = vdotq_laneq_s32(c01, b1, a0, 0);
+        c10 = vdotq_laneq_s32(c10, b0, a0, 1); c11 = vdotq_laneq_s32(c11, b1, a0, 1);
+        c20 = vdotq_laneq_s32(c20, b0, a0, 2); c21 = vdotq_laneq_s32(c21, b1, a0, 2);
+        c30 = vdotq_laneq_s32(c30, b0, a0, 3); c31 = vdotq_laneq_s32(c31, b1, a0, 3);
+        c40 = vdotq_laneq_s32(c40, b0, a1, 0); c41 = vdotq_laneq_s32(c41, b1, a1, 0);
+        c50 = vdotq_laneq_s32(c50, b0, a1, 1); c51 = vdotq_laneq_s32(c51, b1, a1, 1);
+        c60 = vdotq_laneq_s32(c60, b0, a1, 2); c61 = vdotq_laneq_s32(c61, b1, a1, 2);
+        c70 = vdotq_laneq_s32(c70, b0, a1, 3); c71 = vdotq_laneq_s32(c71, b1, a1, 3);
+        pa += 32;
+        pb += 32;
+    }
+
+    #define RCRE_NEON_SDOT_ST(r, v0, v1) do { \
+        int32_t* row = C + (r) * ldc; \
+        if (overwrite) { \
+            vst1q_s32(row + 0, (v0)); vst1q_s32(row + 4, (v1)); \
+        } else { \
+            vst1q_s32(row + 0, vaddq_s32(vld1q_s32(row + 0), (v0))); \
+            vst1q_s32(row + 4, vaddq_s32(vld1q_s32(row + 4), (v1))); \
+        } \
+    } while (0)
+    RCRE_NEON_SDOT_ST(0, c00, c01);
+    RCRE_NEON_SDOT_ST(1, c10, c11);
+    RCRE_NEON_SDOT_ST(2, c20, c21);
+    RCRE_NEON_SDOT_ST(3, c30, c31);
+    RCRE_NEON_SDOT_ST(4, c40, c41);
+    RCRE_NEON_SDOT_ST(5, c50, c51);
+    RCRE_NEON_SDOT_ST(6, c60, c61);
+    RCRE_NEON_SDOT_ST(7, c70, c71);
+    #undef RCRE_NEON_SDOT_ST
+}
+
+RCRE_TARGET_DOTPROD
+void rcre_neon_gemm_i8_sdot(size_t M, size_t N, size_t K,
+                            const int8_t* A, size_t lda,
+                            const int8_t* B, size_t ldb,
+                            int32_t* C, size_t ldc) {
+    if (M == 0 || N == 0) return;
+    if (K == 0) {
+        for (size_t i = 0; i < M; ++i)
+            for (size_t j = 0; j < N; ++j)
+                C[i * ldc + j] = 0;
+        return;
+    }
+
+#ifdef RCRE_FREESTANDING
+    enum { MC = 32, NC = 32, KC = 128 };
+#else
+    enum { MC = 64, NC = 64, KC = 256 };
+#endif
+    _Alignas(64) int8_t packA[MC * KC];
+    _Alignas(64) int8_t packB[KC * NC];
+    _Alignas(64) int32_t c_tmp[8 * 8];
+
+    for (size_t jc = 0; jc < N; jc += NC) {
+        size_t nc = (jc + NC < N) ? NC : N - jc;
+        for (size_t pc = 0; pc < K; pc += KC) {
+            size_t kc = (pc + KC < K) ? KC : K - pc;
+            size_t kc4 = (kc + 3U) & ~(size_t)3U;
+            bool overwrite = (pc == 0);
+
+            /* Pack B: 8-col strips, each k4 group = two 4-col x 4-k blocks (col-major per 4-k) */
+            for (size_t jr = 0; jr < nc; jr += 8) {
+                size_t nr = (jr + 8 < nc) ? 8 : nc - jr;
+                int8_t* dst = packB + jr * kc4;
+                for (size_t k = 0; k < kc4; k += 4) {
+                    int8_t* blk = dst + k * 8;
+                    for (size_t c = 0; c < 8; ++c) {
+                        size_t j_idx = jc + jr + c;
+                        for (size_t kk = 0; kk < 4; ++kk) {
+                            blk[c * 4 + kk] = (c < nr && (k + kk) < kc)
+                                ? B[(pc + k + kk) * ldb + j_idx] : 0;
+                        }
+                    }
+                }
+            }
+
+            /* Pack A: 8-row strips, each k4 group = two 4-row x 4-k blocks (row-major per 4-k) */
+            for (size_t ic = 0; ic < M; ic += MC) {
+                size_t mc = (ic + MC < M) ? MC : M - ic;
+                for (size_t ir = 0; ir < mc; ir += 8) {
+                    size_t mr = (ir + 8 < mc) ? 8 : mc - ir;
+                    int8_t* dst = packA + ir * kc4;
+                    for (size_t k = 0; k < kc4; k += 4) {
+                        int8_t* blk = dst + k * 8;
+                        for (size_t r = 0; r < 8; ++r) {
+                            size_t i_idx = ic + ir + r;
+                            for (size_t kk = 0; kk < 4; ++kk) {
+                                blk[r * 4 + kk] = (r < mr && (k + kk) < kc)
+                                    ? A[i_idx * lda + (pc + k + kk)] : 0;
+                            }
+                        }
+                    }
+                }
+
+                for (size_t jr = 0; jr < nc; jr += 8) {
+                    size_t nr = (jr + 8 < nc) ? 8 : nc - jr;
+                    for (size_t ir = 0; ir < mc; ir += 8) {
+                        size_t mr = (ir + 8 < mc) ? 8 : mc - ir;
+                        int32_t* ct = C + (ic + ir) * ldc + (jc + jr);
+                        if (mr == 8 && nr == 8) {
+                            neon_gemm_i8_sdot_ukernel_8x8(kc4, packA + ir * kc4, packB + jr * kc4, overwrite, ct, ldc);
+                        } else {
+                            neon_gemm_i8_sdot_ukernel_8x8(kc4, packA + ir * kc4, packB + jr * kc4, true, c_tmp, 8);
+                            if (overwrite) {
+                                for (size_t r = 0; r < mr; ++r)
+                                    for (size_t c = 0; c < nr; ++c)
+                                        ct[r * ldc + c] = c_tmp[r * 8 + c];
+                            } else {
+                                for (size_t r = 0; r < mr; ++r)
+                                    for (size_t c = 0; c < nr; ++c)
+                                        ct[r * ldc + c] += c_tmp[r * 8 + c];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+#undef RCRE_TARGET_DOTPROD
+#endif
+
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_MATMUL_INT8) || defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 10))
+#if !defined(__ARM_FEATURE_MATMUL_INT8)
+#define RCRE_TARGET_I8MM __attribute__((target("+i8mm")))
+#else
+#define RCRE_TARGET_I8MM
+#endif
+
+RCRE_TARGET_I8MM
+static void neon_gemm_i8_i8mm_ukernel_8x8(size_t kc8,
+                                          const int8_t* restrict packA,
+                                          const int8_t* restrict packB,
+                                          bool overwrite, int32_t* restrict C, size_t ldc) {
+    /* 4 row-pairs x 4 col-pairs of 2x2 int32x4_t blocks = 16 accumulators */
+    int32x4_t c00 = vdupq_n_s32(0), c01 = vdupq_n_s32(0), c02 = vdupq_n_s32(0), c03 = vdupq_n_s32(0);
+    int32x4_t c10 = vdupq_n_s32(0), c11 = vdupq_n_s32(0), c12 = vdupq_n_s32(0), c13 = vdupq_n_s32(0);
+    int32x4_t c20 = vdupq_n_s32(0), c21 = vdupq_n_s32(0), c22 = vdupq_n_s32(0), c23 = vdupq_n_s32(0);
+    int32x4_t c30 = vdupq_n_s32(0), c31 = vdupq_n_s32(0), c32 = vdupq_n_s32(0), c33 = vdupq_n_s32(0);
+
+    const int8_t* pa = packA;
+    const int8_t* pb = packB;
+    for (size_t k = 0; k < kc8; k += 8) {
+        int8x16_t a0 = vld1q_s8(pa + 0);
+        int8x16_t a1 = vld1q_s8(pa + 16);
+        int8x16_t a2 = vld1q_s8(pa + 32);
+        int8x16_t a3 = vld1q_s8(pa + 48);
+        int8x16_t b0 = vld1q_s8(pb + 0);
+        int8x16_t b1 = vld1q_s8(pb + 16);
+        int8x16_t b2 = vld1q_s8(pb + 32);
+        int8x16_t b3 = vld1q_s8(pb + 48);
+        c00 = vmmlaq_s32(c00, a0, b0); c01 = vmmlaq_s32(c01, a0, b1); c02 = vmmlaq_s32(c02, a0, b2); c03 = vmmlaq_s32(c03, a0, b3);
+        c10 = vmmlaq_s32(c10, a1, b0); c11 = vmmlaq_s32(c11, a1, b1); c12 = vmmlaq_s32(c12, a1, b2); c13 = vmmlaq_s32(c13, a1, b3);
+        c20 = vmmlaq_s32(c20, a2, b0); c21 = vmmlaq_s32(c21, a2, b1); c22 = vmmlaq_s32(c22, a2, b2); c23 = vmmlaq_s32(c23, a2, b3);
+        c30 = vmmlaq_s32(c30, a3, b0); c31 = vmmlaq_s32(c31, a3, b1); c32 = vmmlaq_s32(c32, a3, b2); c33 = vmmlaq_s32(c33, a3, b3);
+        pa += 64;
+        pb += 64;
+    }
+
+    #define RCRE_NEON_I8MM_ST_PAIR(rp, d0, d1, d2, d3) do { \
+        int32_t* r0 = C + ((rp) * 2 + 0) * ldc; \
+        int32_t* r1 = C + ((rp) * 2 + 1) * ldc; \
+        int32x4_t lo0 = vcombine_s32(vget_low_s32(d0), vget_low_s32(d1)); \
+        int32x4_t lo1 = vcombine_s32(vget_low_s32(d2), vget_low_s32(d3)); \
+        int32x4_t hi0 = vcombine_s32(vget_high_s32(d0), vget_high_s32(d1)); \
+        int32x4_t hi1 = vcombine_s32(vget_high_s32(d2), vget_high_s32(d3)); \
+        if (overwrite) { \
+            vst1q_s32(r0 + 0, lo0); vst1q_s32(r0 + 4, lo1); \
+            vst1q_s32(r1 + 0, hi0); vst1q_s32(r1 + 4, hi1); \
+        } else { \
+            vst1q_s32(r0 + 0, vaddq_s32(vld1q_s32(r0 + 0), lo0)); \
+            vst1q_s32(r0 + 4, vaddq_s32(vld1q_s32(r0 + 4), lo1)); \
+            vst1q_s32(r1 + 0, vaddq_s32(vld1q_s32(r1 + 0), hi0)); \
+            vst1q_s32(r1 + 4, vaddq_s32(vld1q_s32(r1 + 4), hi1)); \
+        } \
+    } while (0)
+    RCRE_NEON_I8MM_ST_PAIR(0, c00, c01, c02, c03);
+    RCRE_NEON_I8MM_ST_PAIR(1, c10, c11, c12, c13);
+    RCRE_NEON_I8MM_ST_PAIR(2, c20, c21, c22, c23);
+    RCRE_NEON_I8MM_ST_PAIR(3, c30, c31, c32, c33);
+    #undef RCRE_NEON_I8MM_ST_PAIR
+}
+
+RCRE_TARGET_I8MM
+void rcre_neon_gemm_i8_i8mm(size_t M, size_t N, size_t K,
+                            const int8_t* A, size_t lda,
+                            const int8_t* B, size_t ldb,
+                            int32_t* C, size_t ldc) {
+    if (M == 0 || N == 0) return;
+    if (K == 0) {
+        for (size_t i = 0; i < M; ++i)
+            for (size_t j = 0; j < N; ++j)
+                C[i * ldc + j] = 0;
+        return;
+    }
+
+#ifdef RCRE_FREESTANDING
+    enum { MC = 32, NC = 32, KC = 128 };
+#else
+    enum { MC = 64, NC = 64, KC = 256 };
+#endif
+    _Alignas(64) int8_t packA[MC * KC];
+    _Alignas(64) int8_t packB[KC * NC];
+    _Alignas(64) int32_t c_tmp[8 * 8];
+
+    for (size_t jc = 0; jc < N; jc += NC) {
+        size_t nc = (jc + NC < N) ? NC : N - jc;
+        for (size_t pc = 0; pc < K; pc += KC) {
+            size_t kc = (pc + KC < K) ? KC : K - pc;
+            size_t kc8 = (kc + 7U) & ~(size_t)7U;
+            bool overwrite = (pc == 0);
+
+            /* Pack B: 8-col strips, each k8 group = 4 col-pairs x (2 cols x 8 k) */
+            for (size_t jr = 0; jr < nc; jr += 8) {
+                size_t nr = (jr + 8 < nc) ? 8 : nc - jr;
+                int8_t* dst = packB + jr * kc8;
+                for (size_t k = 0; k < kc8; k += 8) {
+                    int8_t* blk = dst + k * 8;
+                    for (size_t c = 0; c < 8; ++c) {
+                        size_t j_idx = jc + jr + c;
+                        for (size_t kk = 0; kk < 8; ++kk) {
+                            blk[c * 8 + kk] = (c < nr && (k + kk) < kc)
+                                ? B[(pc + k + kk) * ldb + j_idx] : 0;
+                        }
+                    }
+                }
+            }
+
+            /* Pack A: 8-row strips, each k8 group = 4 row-pairs x (2 rows x 8 k) */
+            for (size_t ic = 0; ic < M; ic += MC) {
+                size_t mc = (ic + MC < M) ? MC : M - ic;
+                for (size_t ir = 0; ir < mc; ir += 8) {
+                    size_t mr = (ir + 8 < mc) ? 8 : mc - ir;
+                    int8_t* dst = packA + ir * kc8;
+                    for (size_t k = 0; k < kc8; k += 8) {
+                        int8_t* blk = dst + k * 8;
+                        for (size_t r = 0; r < 8; ++r) {
+                            size_t i_idx = ic + ir + r;
+                            for (size_t kk = 0; kk < 8; ++kk) {
+                                blk[r * 8 + kk] = (r < mr && (k + kk) < kc)
+                                    ? A[i_idx * lda + (pc + k + kk)] : 0;
+                            }
+                        }
+                    }
+                }
+
+                for (size_t jr = 0; jr < nc; jr += 8) {
+                    size_t nr = (jr + 8 < nc) ? 8 : nc - jr;
+                    for (size_t ir = 0; ir < mc; ir += 8) {
+                        size_t mr = (ir + 8 < mc) ? 8 : mc - ir;
+                        int32_t* ct = C + (ic + ir) * ldc + (jc + jr);
+                        if (mr == 8 && nr == 8) {
+                            neon_gemm_i8_i8mm_ukernel_8x8(kc8, packA + ir * kc8, packB + jr * kc8, overwrite, ct, ldc);
+                        } else {
+                            neon_gemm_i8_i8mm_ukernel_8x8(kc8, packA + ir * kc8, packB + jr * kc8, true, c_tmp, 8);
+                            if (overwrite) {
+                                for (size_t r = 0; r < mr; ++r)
+                                    for (size_t c = 0; c < nr; ++c)
+                                        ct[r * ldc + c] = c_tmp[r * 8 + c];
+                            } else {
+                                for (size_t r = 0; r < mr; ++r)
+                                    for (size_t c = 0; c < nr; ++c)
+                                        ct[r * ldc + c] += c_tmp[r * 8 + c];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+#undef RCRE_TARGET_I8MM
+#endif
+
+/* ========================================================================= */
+/* BF16 GEMM on NEON (FP32-widening BLIS fallback + hardware BFMMLA 8x8)     */
+/* ========================================================================= */
+
+static inline float neon_bf16_u16_to_f32(uint16_t b) {
+    uint32_t u = ((uint32_t)b) << 16;
+    float f = 0.0f;
+    __builtin_memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
+void rcre_neon_gemm_bf16(size_t M, size_t N, size_t K, float alpha,
+                         const uint16_t* A, size_t lda,
+                         const uint16_t* B, size_t ldb,
+                         float beta, float* C, size_t ldc) {
+    if (M == 0 || N == 0) return;
+    if (K == 0 || alpha == 0.0f) {
+        rcre_blis_scale_c_f32(M, N, beta, C, ldc);
+        return;
+    }
+
+#if defined(__aarch64__)
+    enum { MR = 8, NR = 12 };
+#else
+    enum { MR = 4, NR = 8 };
+#endif
+    _Alignas(64) float stack_buf[RCRE_BLIS_STACK_F32_CAP];
+    _Alignas(64) float c_tmp[MR * NR];
+    const size_t MC = (RCRE_BLIS_STACK_F32_MC / MR) * MR;
+    const size_t NC = (RCRE_BLIS_STACK_F32_NC / NR) * NR;
+    const size_t KC = RCRE_BLIS_STACK_F32_KC;
+    float* packA = stack_buf;
+    float* packB = stack_buf + MC * KC;
+
+    for (size_t jc = 0; jc < N; jc += NC) {
+        size_t nc = rcre_blis_min_sz(NC, N - jc);
+        for (size_t pc = 0; pc < K; pc += KC) {
+            size_t kc = rcre_blis_min_sz(KC, K - pc);
+            float beta_cur = (pc == 0) ? beta : 1.0f;
+
+            /* Pack B (BF16 -> F32 via NEON shift-left-16 on full 4-wide chunks) */
+            for (size_t jr = 0; jr < nc; jr += NR) {
+                size_t nr = rcre_blis_min_sz(NR, nc - jr);
+                float* dst = packB + jr * kc;
+                for (size_t k = 0; k < kc; ++k) {
+                    const uint16_t* src = B + (pc + k) * ldb + (jc + jr);
+                    float* d = dst + k * NR;
+                    size_t c = 0;
+                    if (nr == NR) {
+                        for (; c + 4 <= NR; c += 4) {
+                            uint32x4_t u32 = vshll_n_u16(vld1_u16(src + c), 16);
+                            vst1q_f32(d + c, vreinterpretq_f32_u32(u32));
+                        }
+                    }
+                    for (; c < nr; ++c) d[c] = neon_bf16_u16_to_f32(src[c]);
+                    for (; c < NR; ++c) d[c] = 0.0f;
+                }
+            }
+
+            /* Pack A (BF16 -> F32) */
+            for (size_t ic = 0; ic < M; ic += MC) {
+                size_t mc = rcre_blis_min_sz(MC, M - ic);
+                for (size_t ir = 0; ir < mc; ir += MR) {
+                    size_t mr = rcre_blis_min_sz(MR, mc - ir);
+                    float* dst = packA + ir * kc;
+                    for (size_t k = 0; k < kc; ++k) {
+                        float* d = dst + k * MR;
+                        size_t r = 0;
+                        for (; r < mr; ++r) {
+                            d[r] = neon_bf16_u16_to_f32(A[(ic + ir + r) * lda + (pc + k)]);
+                        }
+                        for (; r < MR; ++r) d[r] = 0.0f;
+                    }
+                }
+
+                for (size_t jr = 0; jr < nc; jr += NR) {
+                    size_t nr = rcre_blis_min_sz(NR, nc - jr);
+                    const float* b_strip = packB + jr * kc;
+                    for (size_t ir = 0; ir < mc; ir += MR) {
+                        size_t mr = rcre_blis_min_sz(MR, mc - ir);
+                        const float* a_strip = packA + ir * kc;
+                        float* ct = C + (ic + ir) * ldc + (jc + jr);
+                        if (mr == MR && nr == NR) {
+#if defined(__aarch64__)
+                            neon_gemm_f32_ukernel_8x12(kc, alpha, a_strip, b_strip, beta_cur, ct, ldc);
+#else
+                            neon_gemm_f32_ukernel_4x8(kc, alpha, a_strip, b_strip, beta_cur, ct, ldc);
+#endif
+                        } else {
+#if defined(__aarch64__)
+                            neon_gemm_f32_ukernel_8x12(kc, alpha, a_strip, b_strip, 0.0f, c_tmp, NR);
+#else
+                            neon_gemm_f32_ukernel_4x8(kc, alpha, a_strip, b_strip, 0.0f, c_tmp, NR);
+#endif
+                            if (beta_cur == 0.0f) {
+                                for (size_t r = 0; r < mr; ++r)
+                                    for (size_t c = 0; c < nr; ++c)
+                                        ct[r * ldc + c] = c_tmp[r * NR + c];
+                            } else if (beta_cur == 1.0f) {
+                                for (size_t r = 0; r < mr; ++r)
+                                    for (size_t c = 0; c < nr; ++c)
+                                        ct[r * ldc + c] += c_tmp[r * NR + c];
+                            } else {
+                                for (size_t r = 0; r < mr; ++r)
+                                    for (size_t c = 0; c < nr; ++c)
+                                        ct[r * ldc + c] = beta_cur * ct[r * ldc + c] + c_tmp[r * NR + c];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_BF16) || defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 10))
+#if !defined(__ARM_FEATURE_BF16)
+#define RCRE_TARGET_BF16 __attribute__((target("+bf16")))
+#else
+#define RCRE_TARGET_BF16
+#endif
+
+RCRE_TARGET_BF16
+static void neon_gemm_bf16_bfmmla_ukernel_8x8(size_t kc4, float alpha,
+                                              const uint16_t* restrict packA,
+                                              const uint16_t* restrict packB,
+                                              float beta, float* restrict C, size_t ldc) {
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f), c23 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f), c33 = vdupq_n_f32(0.0f);
+
+    const uint16_t* pa = packA;
+    const uint16_t* pb = packB;
+    for (size_t k = 0; k < kc4; k += 4) {
+        bfloat16x8_t a0 = vreinterpretq_bf16_u16(vld1q_u16(pa + 0));
+        bfloat16x8_t a1 = vreinterpretq_bf16_u16(vld1q_u16(pa + 8));
+        bfloat16x8_t a2 = vreinterpretq_bf16_u16(vld1q_u16(pa + 16));
+        bfloat16x8_t a3 = vreinterpretq_bf16_u16(vld1q_u16(pa + 24));
+        bfloat16x8_t b0 = vreinterpretq_bf16_u16(vld1q_u16(pb + 0));
+        bfloat16x8_t b1 = vreinterpretq_bf16_u16(vld1q_u16(pb + 8));
+        bfloat16x8_t b2 = vreinterpretq_bf16_u16(vld1q_u16(pb + 16));
+        bfloat16x8_t b3 = vreinterpretq_bf16_u16(vld1q_u16(pb + 24));
+        c00 = vbfmmlaq_f32(c00, a0, b0); c01 = vbfmmlaq_f32(c01, a0, b1); c02 = vbfmmlaq_f32(c02, a0, b2); c03 = vbfmmlaq_f32(c03, a0, b3);
+        c10 = vbfmmlaq_f32(c10, a1, b0); c11 = vbfmmlaq_f32(c11, a1, b1); c12 = vbfmmlaq_f32(c12, a1, b2); c13 = vbfmmlaq_f32(c13, a1, b3);
+        c20 = vbfmmlaq_f32(c20, a2, b0); c21 = vbfmmlaq_f32(c21, a2, b1); c22 = vbfmmlaq_f32(c22, a2, b2); c23 = vbfmmlaq_f32(c23, a2, b3);
+        c30 = vbfmmlaq_f32(c30, a3, b0); c31 = vbfmmlaq_f32(c31, a3, b1); c32 = vbfmmlaq_f32(c32, a3, b2); c33 = vbfmmlaq_f32(c33, a3, b3);
+        pa += 32;
+        pb += 32;
+    }
+
+    float32x4_t valpha = vdupq_n_f32(alpha);
+    #define RCRE_NEON_BFMMLA_ST_PAIR(rp, d0, d1, d2, d3) do { \
+        float* r0 = C + ((rp) * 2 + 0) * ldc; \
+        float* r1 = C + ((rp) * 2 + 1) * ldc; \
+        float32x4_t lo0 = vcombine_f32(vget_low_f32(d0), vget_low_f32(d1)); \
+        float32x4_t lo1 = vcombine_f32(vget_low_f32(d2), vget_low_f32(d3)); \
+        float32x4_t hi0 = vcombine_f32(vget_high_f32(d0), vget_high_f32(d1)); \
+        float32x4_t hi1 = vcombine_f32(vget_high_f32(d2), vget_high_f32(d3)); \
+        if (beta == 0.0f) { \
+            vst1q_f32(r0 + 0, vmulq_f32(lo0, valpha)); vst1q_f32(r0 + 4, vmulq_f32(lo1, valpha)); \
+            vst1q_f32(r1 + 0, vmulq_f32(hi0, valpha)); vst1q_f32(r1 + 4, vmulq_f32(hi1, valpha)); \
+        } else if (beta == 1.0f) { \
+            vst1q_f32(r0 + 0, vfmaq_f32(vld1q_f32(r0 + 0), lo0, valpha)); \
+            vst1q_f32(r0 + 4, vfmaq_f32(vld1q_f32(r0 + 4), lo1, valpha)); \
+            vst1q_f32(r1 + 0, vfmaq_f32(vld1q_f32(r1 + 0), hi0, valpha)); \
+            vst1q_f32(r1 + 4, vfmaq_f32(vld1q_f32(r1 + 4), hi1, valpha)); \
+        } else { \
+            float32x4_t vbeta = vdupq_n_f32(beta); \
+            vst1q_f32(r0 + 0, vfmaq_f32(vmulq_f32(vld1q_f32(r0 + 0), vbeta), lo0, valpha)); \
+            vst1q_f32(r0 + 4, vfmaq_f32(vmulq_f32(vld1q_f32(r0 + 4), vbeta), lo1, valpha)); \
+            vst1q_f32(r1 + 0, vfmaq_f32(vmulq_f32(vld1q_f32(r1 + 0), vbeta), hi0, valpha)); \
+            vst1q_f32(r1 + 4, vfmaq_f32(vmulq_f32(vld1q_f32(r1 + 4), vbeta), hi1, valpha)); \
+        } \
+    } while (0)
+    RCRE_NEON_BFMMLA_ST_PAIR(0, c00, c01, c02, c03);
+    RCRE_NEON_BFMMLA_ST_PAIR(1, c10, c11, c12, c13);
+    RCRE_NEON_BFMMLA_ST_PAIR(2, c20, c21, c22, c23);
+    RCRE_NEON_BFMMLA_ST_PAIR(3, c30, c31, c32, c33);
+    #undef RCRE_NEON_BFMMLA_ST_PAIR
+}
+
+RCRE_TARGET_BF16
+void rcre_neon_gemm_bf16_bfmmla(size_t M, size_t N, size_t K, float alpha,
+                                const uint16_t* A, size_t lda,
+                                const uint16_t* B, size_t ldb,
+                                float beta, float* C, size_t ldc) {
+    if (M == 0 || N == 0) return;
+    if (K == 0 || alpha == 0.0f) {
+        rcre_blis_scale_c_f32(M, N, beta, C, ldc);
+        return;
+    }
+
+#ifdef RCRE_FREESTANDING
+    enum { MC = 32, NC = 32, KC = 64 };
+#else
+    enum { MC = 64, NC = 64, KC = 128 };
+#endif
+    _Alignas(64) uint16_t packA[MC * KC];
+    _Alignas(64) uint16_t packB[KC * NC];
+    _Alignas(64) float c_tmp[8 * 8];
+
+    for (size_t jc = 0; jc < N; jc += NC) {
+        size_t nc = rcre_blis_min_sz(NC, N - jc);
+        for (size_t pc = 0; pc < K; pc += KC) {
+            size_t kc = rcre_blis_min_sz(KC, K - pc);
+            size_t kc4 = (kc + 3U) & ~(size_t)3U;
+            float beta_cur = (pc == 0) ? beta : 1.0f;
+
+            /* Pack B: 8-col strips, each k4 group = 4 col-pairs x (2 cols x 4 k) */
+            for (size_t jr = 0; jr < nc; jr += 8) {
+                size_t nr = rcre_blis_min_sz(8, nc - jr);
+                uint16_t* dst = packB + jr * kc4;
+                for (size_t k = 0; k < kc4; k += 4) {
+                    uint16_t* blk = dst + k * 8;
+                    for (size_t c = 0; c < 8; ++c) {
+                        size_t j_idx = jc + jr + c;
+                        for (size_t kk = 0; kk < 4; ++kk) {
+                            blk[c * 4 + kk] = (c < nr && (k + kk) < kc)
+                                ? B[(pc + k + kk) * ldb + j_idx] : 0U;
+                        }
+                    }
+                }
+            }
+
+            /* Pack A: 8-row strips, each k4 group = 4 row-pairs x (2 rows x 4 k) */
+            for (size_t ic = 0; ic < M; ic += MC) {
+                size_t mc = rcre_blis_min_sz(MC, M - ic);
+                for (size_t ir = 0; ir < mc; ir += 8) {
+                    size_t mr = rcre_blis_min_sz(8, mc - ir);
+                    uint16_t* dst = packA + ir * kc4;
+                    for (size_t k = 0; k < kc4; k += 4) {
+                        uint16_t* blk = dst + k * 8;
+                        for (size_t r = 0; r < 8; ++r) {
+                            size_t i_idx = ic + ir + r;
+                            for (size_t kk = 0; kk < 4; ++kk) {
+                                blk[r * 4 + kk] = (r < mr && (k + kk) < kc)
+                                    ? A[i_idx * lda + (pc + k + kk)] : 0U;
+                            }
+                        }
+                    }
+                }
+
+                for (size_t jr = 0; jr < nc; jr += 8) {
+                    size_t nr = rcre_blis_min_sz(8, nc - jr);
+                    for (size_t ir = 0; ir < mc; ir += 8) {
+                        size_t mr = rcre_blis_min_sz(8, mc - ir);
+                        float* ct = C + (ic + ir) * ldc + (jc + jr);
+                        if (mr == 8 && nr == 8) {
+                            neon_gemm_bf16_bfmmla_ukernel_8x8(kc4, alpha, packA + ir * kc4, packB + jr * kc4, beta_cur, ct, ldc);
+                        } else {
+                            neon_gemm_bf16_bfmmla_ukernel_8x8(kc4, alpha, packA + ir * kc4, packB + jr * kc4, 0.0f, c_tmp, 8);
+                            if (beta_cur == 0.0f) {
+                                for (size_t r = 0; r < mr; ++r)
+                                    for (size_t c = 0; c < nr; ++c)
+                                        ct[r * ldc + c] = c_tmp[r * 8 + c];
+                            } else if (beta_cur == 1.0f) {
+                                for (size_t r = 0; r < mr; ++r)
+                                    for (size_t c = 0; c < nr; ++c)
+                                        ct[r * ldc + c] += c_tmp[r * 8 + c];
+                            } else {
+                                for (size_t r = 0; r < mr; ++r)
+                                    for (size_t c = 0; c < nr; ++c)
+                                        ct[r * ldc + c] = beta_cur * ct[r * ldc + c] + c_tmp[r * 8 + c];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+#undef RCRE_TARGET_BF16
+#endif
+
+/* H0 (2.1.0) + BLIS Packed Upgrade: F64 GEMM — NEON 128-bit (2-wide)      */
 /* =========================================================================
- * aarch64 NEON's 128-bit double vector is float64x2_t (2 doubles per
- * register — unlike the 4-wide F32 case). Element-wise ops (dot/axpy/
- * scale/sum) use the q- intrinsics directly; GEMM uses a 4x2 micro-kernel
- * (4 rows x 2 cols per k-step) with the same 64/64/64 blocking as the F32
- * driver. Determinism: k-outer accumulation order matches the scalar
- * baseline; cross-ISA parity is tolerance-gated (docs/hpc.md).
+ * aarch64: 6x8 packed micro-kernel (24 accumulators + 3 A + 4 B = 31 regs,
+ *          alpha hoisted out of the k-loop, indexed vfmaq_laneq_f64).
+ *          Measured ~111 GF/s peak on M5 Max (vs ~58 GF/s for 4x8).
+ * armv7:   scalar _ex fallback.
  * ========================================================================= */
+#if defined(__aarch64__)
+static void neon_gemm_f64_ukernel_6x8(size_t kc, double alpha,
+                                      const double* restrict packA,
+                                      const double* restrict packB,
+                                      double beta, double* restrict C, size_t ldc) {
+    float64x2_t c00 = vdupq_n_f64(0.0), c01 = vdupq_n_f64(0.0), c02 = vdupq_n_f64(0.0), c03 = vdupq_n_f64(0.0);
+    float64x2_t c10 = vdupq_n_f64(0.0), c11 = vdupq_n_f64(0.0), c12 = vdupq_n_f64(0.0), c13 = vdupq_n_f64(0.0);
+    float64x2_t c20 = vdupq_n_f64(0.0), c21 = vdupq_n_f64(0.0), c22 = vdupq_n_f64(0.0), c23 = vdupq_n_f64(0.0);
+    float64x2_t c30 = vdupq_n_f64(0.0), c31 = vdupq_n_f64(0.0), c32 = vdupq_n_f64(0.0), c33 = vdupq_n_f64(0.0);
+    float64x2_t c40 = vdupq_n_f64(0.0), c41 = vdupq_n_f64(0.0), c42 = vdupq_n_f64(0.0), c43 = vdupq_n_f64(0.0);
+    float64x2_t c50 = vdupq_n_f64(0.0), c51 = vdupq_n_f64(0.0), c52 = vdupq_n_f64(0.0), c53 = vdupq_n_f64(0.0);
 
-/* alpha scales the A load (F32-driver convention); the C part in the
- * accumulator keeps its beta*C0 value untouched. */
-static void neon_gemm64_microkernel_4x2(size_t K, double alpha,
-                                        const double* A, size_t lda,
-                                        const double* B, size_t ldb,
-                                        double* C, size_t ldc) {
-    float64x2_t acc[4];
-    for (size_t i = 0; i < 4; ++i) acc[i] = vld1q_f64(&C[i * ldc]);
-    for (size_t k = 0; k < K; ++k) {
-        float64x2_t b = vld1q_f64(&B[k * ldb]);      /* B[k, 0..1] */
-        for (size_t i = 0; i < 4; ++i)
-            acc[i] = vfmaq_n_f64(acc[i], b, A[i * lda + k] * alpha);
+    const double* pa = packA;
+    const double* pb = packB;
+
+    #define RCRE_NEON_F64_STEP() do { \
+        float64x2_t b0 = vld1q_f64(pb + 0); \
+        float64x2_t b1 = vld1q_f64(pb + 2); \
+        float64x2_t b2 = vld1q_f64(pb + 4); \
+        float64x2_t b3 = vld1q_f64(pb + 6); \
+        float64x2_t a0 = vld1q_f64(pa + 0); \
+        float64x2_t a1 = vld1q_f64(pa + 2); \
+        float64x2_t a2 = vld1q_f64(pa + 4); \
+        c00 = vfmaq_laneq_f64(c00, b0, a0, 0); c01 = vfmaq_laneq_f64(c01, b1, a0, 0); \
+        c02 = vfmaq_laneq_f64(c02, b2, a0, 0); c03 = vfmaq_laneq_f64(c03, b3, a0, 0); \
+        c10 = vfmaq_laneq_f64(c10, b0, a0, 1); c11 = vfmaq_laneq_f64(c11, b1, a0, 1); \
+        c12 = vfmaq_laneq_f64(c12, b2, a0, 1); c13 = vfmaq_laneq_f64(c13, b3, a0, 1); \
+        c20 = vfmaq_laneq_f64(c20, b0, a1, 0); c21 = vfmaq_laneq_f64(c21, b1, a1, 0); \
+        c22 = vfmaq_laneq_f64(c22, b2, a1, 0); c23 = vfmaq_laneq_f64(c23, b3, a1, 0); \
+        c30 = vfmaq_laneq_f64(c30, b0, a1, 1); c31 = vfmaq_laneq_f64(c31, b1, a1, 1); \
+        c32 = vfmaq_laneq_f64(c32, b2, a1, 1); c33 = vfmaq_laneq_f64(c33, b3, a1, 1); \
+        c40 = vfmaq_laneq_f64(c40, b0, a2, 0); c41 = vfmaq_laneq_f64(c41, b1, a2, 0); \
+        c42 = vfmaq_laneq_f64(c42, b2, a2, 0); c43 = vfmaq_laneq_f64(c43, b3, a2, 0); \
+        c50 = vfmaq_laneq_f64(c50, b0, a2, 1); c51 = vfmaq_laneq_f64(c51, b1, a2, 1); \
+        c52 = vfmaq_laneq_f64(c52, b2, a2, 1); c53 = vfmaq_laneq_f64(c53, b3, a2, 1); \
+        pa += 6; \
+        pb += 8; \
+    } while (0)
+
+    size_t k = 0;
+    for (; k + 4 <= kc; k += 4) {
+        __builtin_prefetch(pa + 48, 0, 0);
+        __builtin_prefetch(pb + 64, 0, 0);
+        RCRE_NEON_F64_STEP();
+        RCRE_NEON_F64_STEP();
+        RCRE_NEON_F64_STEP();
+        RCRE_NEON_F64_STEP();
     }
-    for (size_t i = 0; i < 4; ++i) vst1q_f64(&C[i * ldc], acc[i]);
+    for (; k < kc; ++k) {
+        RCRE_NEON_F64_STEP();
+    }
+    #undef RCRE_NEON_F64_STEP
+
+    float64x2_t valpha = vdupq_n_f64(alpha);
+    if (beta == 0.0) {
+        #define RCRE_NEON_F64_ST0(r, v0, v1, v2, v3) do { \
+            double* row = C + (r) * ldc; \
+            vst1q_f64(row + 0, vmulq_f64((v0), valpha)); \
+            vst1q_f64(row + 2, vmulq_f64((v1), valpha)); \
+            vst1q_f64(row + 4, vmulq_f64((v2), valpha)); \
+            vst1q_f64(row + 6, vmulq_f64((v3), valpha)); \
+        } while (0)
+        RCRE_NEON_F64_ST0(0, c00, c01, c02, c03);
+        RCRE_NEON_F64_ST0(1, c10, c11, c12, c13);
+        RCRE_NEON_F64_ST0(2, c20, c21, c22, c23);
+        RCRE_NEON_F64_ST0(3, c30, c31, c32, c33);
+        RCRE_NEON_F64_ST0(4, c40, c41, c42, c43);
+        RCRE_NEON_F64_ST0(5, c50, c51, c52, c53);
+        #undef RCRE_NEON_F64_ST0
+    } else if (beta == 1.0) {
+        #define RCRE_NEON_F64_ST1(r, v0, v1, v2, v3) do { \
+            double* row = C + (r) * ldc; \
+            vst1q_f64(row + 0, vfmaq_f64(vld1q_f64(row + 0), (v0), valpha)); \
+            vst1q_f64(row + 2, vfmaq_f64(vld1q_f64(row + 2), (v1), valpha)); \
+            vst1q_f64(row + 4, vfmaq_f64(vld1q_f64(row + 4), (v2), valpha)); \
+            vst1q_f64(row + 6, vfmaq_f64(vld1q_f64(row + 6), (v3), valpha)); \
+        } while (0)
+        RCRE_NEON_F64_ST1(0, c00, c01, c02, c03);
+        RCRE_NEON_F64_ST1(1, c10, c11, c12, c13);
+        RCRE_NEON_F64_ST1(2, c20, c21, c22, c23);
+        RCRE_NEON_F64_ST1(3, c30, c31, c32, c33);
+        RCRE_NEON_F64_ST1(4, c40, c41, c42, c43);
+        RCRE_NEON_F64_ST1(5, c50, c51, c52, c53);
+        #undef RCRE_NEON_F64_ST1
+    } else {
+        float64x2_t vbeta = vdupq_n_f64(beta);
+        #define RCRE_NEON_F64_STB(r, v0, v1, v2, v3) do { \
+            double* row = C + (r) * ldc; \
+            vst1q_f64(row + 0, vfmaq_f64(vmulq_f64(vld1q_f64(row + 0), vbeta), (v0), valpha)); \
+            vst1q_f64(row + 2, vfmaq_f64(vmulq_f64(vld1q_f64(row + 2), vbeta), (v1), valpha)); \
+            vst1q_f64(row + 4, vfmaq_f64(vmulq_f64(vld1q_f64(row + 4), vbeta), (v2), valpha)); \
+            vst1q_f64(row + 6, vfmaq_f64(vmulq_f64(vld1q_f64(row + 6), vbeta), (v3), valpha)); \
+        } while (0)
+        RCRE_NEON_F64_STB(0, c00, c01, c02, c03);
+        RCRE_NEON_F64_STB(1, c10, c11, c12, c13);
+        RCRE_NEON_F64_STB(2, c20, c21, c22, c23);
+        RCRE_NEON_F64_STB(3, c30, c31, c32, c33);
+        RCRE_NEON_F64_STB(4, c40, c41, c42, c43);
+        RCRE_NEON_F64_STB(5, c50, c51, c52, c53);
+        #undef RCRE_NEON_F64_STB
+    }
 }
+
+void rcre_neon_gemm_f64_ex(bool transA, bool transB,
+                           size_t M, size_t N, size_t K, double alpha,
+                           const double* A, size_t lda,
+                           const double* B, size_t ldb,
+                           double beta, double* C, size_t ldc,
+                           RCRE_Arena* scratch) {
+    rcre_blis_gemm_f64_driver(transA, transB, M, N, K, alpha, A, lda, B, ldb,
+                              beta, C, ldc, scratch,
+                              neon_gemm_f64_ukernel_6x8, 6, 8);
+}
+#else
+void rcre_neon_gemm_f64_ex(bool transA, bool transB,
+                           size_t M, size_t N, size_t K, double alpha,
+                           const double* A, size_t lda,
+                           const double* B, size_t ldb,
+                           double beta, double* C, size_t ldc,
+                           RCRE_Arena* scratch) {
+    rcre_scalar_gemm_f64_ex(transA, transB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, scratch);
+}
+#endif
 
 void rcre_neon_gemm_f64(size_t M, size_t N, size_t K, double alpha,
                         const double* A, size_t lda, const double* B, size_t ldb,
                         double beta, double* C, size_t ldc) {
-    if (beta != 1.0) {
-        for (size_t i = 0; i < M; ++i)
-            for (size_t j = 0; j < N; ++j)
-                C[i * ldc + j] = (beta == 0.0) ? 0.0 : C[i * ldc + j] * beta;
-    }
-    if (alpha == 0.0 || M == 0 || N == 0 || K == 0) return;
-
-    const size_t MB = 64, NB = 64, KB = 64;
-    for (size_t ii = 0; ii < M; ii += MB) {
-        size_t i_end = (ii + MB < M) ? ii + MB : M;
-        for (size_t jj = 0; jj < N; jj += NB) {
-            size_t j_end = (jj + NB < N) ? jj + NB : N;
-            for (size_t kk = 0; kk < K; kk += KB) {
-                size_t k_end = (kk + KB < K) ? kk + KB : K;
-                size_t i = ii;
-                for (; i + 3 < i_end; i += 4) {
-                    size_t j = jj;
-                    for (; j + 1 < j_end; j += 2)
-                        neon_gemm64_microkernel_4x2(k_end - kk, alpha,
-                                                    &A[i * lda + kk], lda,
-                                                    &B[kk * ldb + j], ldb,
-                                                    &C[i * ldc + j], ldc);
-                    for (; j < j_end; ++j)
-                        for (size_t r = 0; r < 4; ++r) {
-                            double acc = 0.0;
-                            for (size_t k = kk; k < k_end; ++k)
-                                acc += (A[(i + r) * lda + k] * alpha) * B[k * ldb + j];
-                            C[(i + r) * ldc + j] += acc;
-                        }
-                }
-                for (; i < i_end; ++i)
-                    for (size_t j = jj; j < j_end; ++j) {
-                        double acc = 0.0;
-                        for (size_t k = kk; k < k_end; ++k)
-                            acc += (A[i * lda + k] * alpha) * B[k * ldb + j];
-                        C[i * ldc + j] += acc;
-                    }
-            }
-        }
-    }
+    rcre_neon_gemm_f64_ex(false, false, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, nullptr);
 }
 
 double rcre_neon_dot_f64(const double* x, const double* y, size_t n) {
@@ -9939,163 +13515,195 @@ void rcre_avx2_axpy_f32(size_t n, float alpha, const float* x, float* y) {
     }
 }
 
-/* 4x16 register-blocked GEMM micro-kernel on AVX2 + FMA (8 YMM accumulators) */
-static void avx2_gemm_microkernel_4x16(size_t K, float alpha,
-                                       const float* A, size_t lda,
-                                       const float* B, size_t ldb,
-                                       float beta, float* C, size_t ldc) {
-    __m256 c00 = _mm256_setzero_ps();
-    __m256 c01 = _mm256_setzero_ps();
-    __m256 c10 = _mm256_setzero_ps();
-    __m256 c11 = _mm256_setzero_ps();
-    __m256 c20 = _mm256_setzero_ps();
-    __m256 c21 = _mm256_setzero_ps();
-    __m256 c30 = _mm256_setzero_ps();
-    __m256 c31 = _mm256_setzero_ps();
+/* 6x16 register-blocked packed GEMM micro-kernel on AVX2 + FMA (12 YMM accs) */
+static void avx2_gemm_f32_ukernel_6x16(size_t kc, float alpha,
+                                       const float* restrict packA,
+                                       const float* restrict packB,
+                                       float beta, float* restrict C, size_t ldc) {
+    __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
+    __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
+    __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps();
+    __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps();
+    __m256 c40 = _mm256_setzero_ps(), c41 = _mm256_setzero_ps();
+    __m256 c50 = _mm256_setzero_ps(), c51 = _mm256_setzero_ps();
 
-    for (size_t k = 0; k < K; ++k) {
-        __m256 b0 = _mm256_loadu_ps(&B[k * ldb + 0]);
-        __m256 b1 = _mm256_loadu_ps(&B[k * ldb + 8]);
+    const float* pa = packA;
+    const float* pb = packB;
+    #define RCRE_AVX2_F32_STEP() do { \
+        __m256 b0 = _mm256_loadu_ps(pb + 0); \
+        __m256 b1 = _mm256_loadu_ps(pb + 8); \
+        __m256 a; \
+        a = _mm256_set1_ps(pa[0]); c00 = _mm256_fmadd_ps(a, b0, c00); c01 = _mm256_fmadd_ps(a, b1, c01); \
+        a = _mm256_set1_ps(pa[1]); c10 = _mm256_fmadd_ps(a, b0, c10); c11 = _mm256_fmadd_ps(a, b1, c11); \
+        a = _mm256_set1_ps(pa[2]); c20 = _mm256_fmadd_ps(a, b0, c20); c21 = _mm256_fmadd_ps(a, b1, c21); \
+        a = _mm256_set1_ps(pa[3]); c30 = _mm256_fmadd_ps(a, b0, c30); c31 = _mm256_fmadd_ps(a, b1, c31); \
+        a = _mm256_set1_ps(pa[4]); c40 = _mm256_fmadd_ps(a, b0, c40); c41 = _mm256_fmadd_ps(a, b1, c41); \
+        a = _mm256_set1_ps(pa[5]); c50 = _mm256_fmadd_ps(a, b0, c50); c51 = _mm256_fmadd_ps(a, b1, c51); \
+        pa += 6; \
+        pb += 16; \
+    } while (0)
 
-        __m256 a0 = _mm256_set1_ps(A[0 * lda + k]);
-        c00 = _mm256_fmadd_ps(a0, b0, c00);
-        c01 = _mm256_fmadd_ps(a0, b1, c01);
-
-        __m256 a1 = _mm256_set1_ps(A[1 * lda + k]);
-        c10 = _mm256_fmadd_ps(a1, b0, c10);
-        c11 = _mm256_fmadd_ps(a1, b1, c11);
-
-        __m256 a2 = _mm256_set1_ps(A[2 * lda + k]);
-        c20 = _mm256_fmadd_ps(a2, b0, c20);
-        c21 = _mm256_fmadd_ps(a2, b1, c21);
-
-        __m256 a3 = _mm256_set1_ps(A[3 * lda + k]);
-        c30 = _mm256_fmadd_ps(a3, b0, c30);
-        c31 = _mm256_fmadd_ps(a3, b1, c31);
+    size_t k = 0;
+    for (; k + 2 <= kc; k += 2) {
+        RCRE_AVX2_F32_STEP();
+        RCRE_AVX2_F32_STEP();
     }
+    if (k < kc) {
+        RCRE_AVX2_F32_STEP();
+    }
+    #undef RCRE_AVX2_F32_STEP
 
-    __m256 a_vec = _mm256_set1_ps(alpha);
-    __m256 b_vec = _mm256_set1_ps(beta);
-
-    #define STORE_ROW_AVX2_16(row, acc0, acc1) do { \
-        __m256 old0 = (beta == 0.0f) ? _mm256_setzero_ps() : _mm256_loadu_ps(&C[(row) * ldc + 0]); \
-        __m256 old1 = (beta == 0.0f) ? _mm256_setzero_ps() : _mm256_loadu_ps(&C[(row) * ldc + 8]); \
-        __m256 out0 = _mm256_fmadd_ps(acc0, a_vec, _mm256_mul_ps(old0, b_vec)); \
-        __m256 out1 = _mm256_fmadd_ps(acc1, a_vec, _mm256_mul_ps(old1, b_vec)); \
-        _mm256_storeu_ps(&C[(row) * ldc + 0], out0); \
-        _mm256_storeu_ps(&C[(row) * ldc + 8], out1); \
-    } while(0)
-
-    STORE_ROW_AVX2_16(0, c00, c01);
-    STORE_ROW_AVX2_16(1, c10, c11);
-    STORE_ROW_AVX2_16(2, c20, c21);
-    STORE_ROW_AVX2_16(3, c30, c31);
-    #undef STORE_ROW_AVX2_16
+    __m256 valpha = _mm256_set1_ps(alpha);
+    if (beta == 0.0f) {
+        #define RCRE_AVX2_F32_ST0(r, v0, v1) do { \
+            float* row = C + (r) * ldc; \
+            _mm256_storeu_ps(row + 0, _mm256_mul_ps((v0), valpha)); \
+            _mm256_storeu_ps(row + 8, _mm256_mul_ps((v1), valpha)); \
+        } while (0)
+        RCRE_AVX2_F32_ST0(0, c00, c01);
+        RCRE_AVX2_F32_ST0(1, c10, c11);
+        RCRE_AVX2_F32_ST0(2, c20, c21);
+        RCRE_AVX2_F32_ST0(3, c30, c31);
+        RCRE_AVX2_F32_ST0(4, c40, c41);
+        RCRE_AVX2_F32_ST0(5, c50, c51);
+        #undef RCRE_AVX2_F32_ST0
+    } else if (beta == 1.0f) {
+        #define RCRE_AVX2_F32_ST1(r, v0, v1) do { \
+            float* row = C + (r) * ldc; \
+            _mm256_storeu_ps(row + 0, _mm256_fmadd_ps((v0), valpha, _mm256_loadu_ps(row + 0))); \
+            _mm256_storeu_ps(row + 8, _mm256_fmadd_ps((v1), valpha, _mm256_loadu_ps(row + 8))); \
+        } while (0)
+        RCRE_AVX2_F32_ST1(0, c00, c01);
+        RCRE_AVX2_F32_ST1(1, c10, c11);
+        RCRE_AVX2_F32_ST1(2, c20, c21);
+        RCRE_AVX2_F32_ST1(3, c30, c31);
+        RCRE_AVX2_F32_ST1(4, c40, c41);
+        RCRE_AVX2_F32_ST1(5, c50, c51);
+        #undef RCRE_AVX2_F32_ST1
+    } else {
+        __m256 vbeta = _mm256_set1_ps(beta);
+        #define RCRE_AVX2_F32_STB(r, v0, v1) do { \
+            float* row = C + (r) * ldc; \
+            _mm256_storeu_ps(row + 0, _mm256_fmadd_ps((v0), valpha, _mm256_mul_ps(_mm256_loadu_ps(row + 0), vbeta))); \
+            _mm256_storeu_ps(row + 8, _mm256_fmadd_ps((v1), valpha, _mm256_mul_ps(_mm256_loadu_ps(row + 8), vbeta))); \
+        } while (0)
+        RCRE_AVX2_F32_STB(0, c00, c01);
+        RCRE_AVX2_F32_STB(1, c10, c11);
+        RCRE_AVX2_F32_STB(2, c20, c21);
+        RCRE_AVX2_F32_STB(3, c30, c31);
+        RCRE_AVX2_F32_STB(4, c40, c41);
+        RCRE_AVX2_F32_STB(5, c50, c51);
+        #undef RCRE_AVX2_F32_STB
+    }
 }
 
-/* 4x8 register-blocked GEMM micro-kernel fallback for narrower column blocks */
-static void avx2_gemm_microkernel_4x8(size_t K, float alpha,
-                                      const float* A, size_t lda,
-                                      const float* B, size_t ldb,
-                                      float beta, float* C, size_t ldc) {
-    __m256 c0 = _mm256_setzero_ps();
-    __m256 c1 = _mm256_setzero_ps();
-    __m256 c2 = _mm256_setzero_ps();
-    __m256 c3 = _mm256_setzero_ps();
-
-    for (size_t k = 0; k < K; ++k) {
-        __m256 b0 = _mm256_loadu_ps(&B[k * ldb + 0]);
-
-        c0 = _mm256_fmadd_ps(_mm256_set1_ps(A[0 * lda + k]), b0, c0);
-        c1 = _mm256_fmadd_ps(_mm256_set1_ps(A[1 * lda + k]), b0, c1);
-        c2 = _mm256_fmadd_ps(_mm256_set1_ps(A[2 * lda + k]), b0, c2);
-        c3 = _mm256_fmadd_ps(_mm256_set1_ps(A[3 * lda + k]), b0, c3);
-    }
-
-    __m256 a_vec = _mm256_set1_ps(alpha);
-    __m256 b_vec = _mm256_set1_ps(beta);
-
-    #define STORE_ROW_AVX2_8(row, acc) do { \
-        __m256 old = (beta == 0.0f) ? _mm256_setzero_ps() : _mm256_loadu_ps(&C[(row) * ldc + 0]); \
-        __m256 out = _mm256_fmadd_ps(acc, a_vec, _mm256_mul_ps(old, b_vec)); \
-        _mm256_storeu_ps(&C[(row) * ldc + 0], out); \
-    } while(0)
-
-    STORE_ROW_AVX2_8(0, c0);
-    STORE_ROW_AVX2_8(1, c1);
-    STORE_ROW_AVX2_8(2, c2);
-    STORE_ROW_AVX2_8(3, c3);
-    #undef STORE_ROW_AVX2_8
+void rcre_avx2_gemm_f32_ex(bool transA, bool transB,
+                           size_t M, size_t N, size_t K, float alpha,
+                           const float* A, size_t lda,
+                           const float* B, size_t ldb,
+                           float beta, float* C, size_t ldc,
+                           RCRE_Arena* scratch) {
+    rcre_blis_gemm_f32_driver(transA, transB, M, N, K, alpha, A, lda, B, ldb,
+                              beta, C, ldc, scratch,
+                              avx2_gemm_f32_ukernel_6x16, 6, 16);
 }
 
-void rcre_avx2_gemm_f32(size_t M, size_t N, size_t K, float alpha, 
-                        const float* A, size_t lda, 
-                        const float* B, size_t ldb, 
+void rcre_avx2_gemm_f32(size_t M, size_t N, size_t K, float alpha,
+                        const float* A, size_t lda,
+                        const float* B, size_t ldb,
                         float beta, float* C, size_t ldc) {
-    /* Cache-blocked driver: MB x NB x KB blocks */
-    const size_t MB = 64;
-    const size_t NB = 64;
-    const size_t KB = 64;
+    rcre_avx2_gemm_f32_ex(false, false, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, nullptr);
+}
 
-    /* Initialize C with beta scaling if needed */
-    if (beta != 1.0f) {
-        for (size_t i = 0; i < M; ++i) {
-            for (size_t j = 0; j < N; ++j) {
-                C[i * ldc + j] = (beta == 0.0f) ? 0.0f : C[i * ldc + j] * beta;
-            }
-        }
+static inline float avx2_bf16_u16_to_f32(uint16_t b) {
+    uint32_t u = ((uint32_t)b) << 16;
+    float f = 0.0f;
+    __builtin_memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
+void rcre_avx2_gemm_bf16(size_t M, size_t N, size_t K, float alpha,
+                         const uint16_t* A, size_t lda,
+                         const uint16_t* B, size_t ldb,
+                         float beta, float* C, size_t ldc) {
+    if (M == 0 || N == 0) return;
+    if (K == 0 || alpha == 0.0f) {
+        rcre_blis_scale_c_f32(M, N, beta, C, ldc);
+        return;
     }
 
-    if (alpha == 0.0f) return;
+    enum { MR = 6, NR = 16 };
+    _Alignas(64) float stack_buf[RCRE_BLIS_STACK_F32_CAP];
+    _Alignas(64) float c_tmp[MR * NR];
+    const size_t MC = (RCRE_BLIS_STACK_F32_MC / MR) * MR;
+    const size_t NC = (RCRE_BLIS_STACK_F32_NC / NR) * NR;
+    const size_t KC = RCRE_BLIS_STACK_F32_KC;
+    float* packA = stack_buf;
+    float* packB = stack_buf + MC * KC;
 
-    for (size_t ii = 0; ii < M; ii += MB) {
-        size_t i_end = (ii + MB < M) ? ii + MB : M;
+    for (size_t jc = 0; jc < N; jc += NC) {
+        size_t nc = rcre_blis_min_sz(NC, N - jc);
+        for (size_t pc = 0; pc < K; pc += KC) {
+            size_t kc = rcre_blis_min_sz(KC, K - pc);
+            float beta_cur = (pc == 0) ? beta : 1.0f;
 
-        for (size_t jj = 0; jj < N; jj += NB) {
-            size_t j_end = (jj + NB < N) ? jj + NB : N;
-
-            for (size_t kk = 0; kk < K; kk += KB) {
-                size_t k_end = (kk + KB < K) ? kk + KB : K;
-                size_t sub_K = k_end - kk;
-
-                /* 4x16 and 4x8 tiled blocks */
-                size_t i = ii;
-                for (; i + 3 < i_end; i += 4) {
-                    size_t j = jj;
-                    for (; j + 15 < j_end; j += 16) {
-                        avx2_gemm_microkernel_4x16(sub_K, alpha,
-                                                   &A[i * lda + kk], lda,
-                                                   &B[kk * ldb + j], ldb,
-                                                   1.0f, /* C pre-scaled by beta */
-                                                   &C[i * ldc + j], ldc);
-                    }
-                    for (; j + 7 < j_end; j += 8) {
-                        avx2_gemm_microkernel_4x8(sub_K, alpha,
-                                                  &A[i * lda + kk], lda,
-                                                  &B[kk * ldb + j], ldb,
-                                                  1.0f,
-                                                  &C[i * ldc + j], ldc);
-                    }
-                    /* Remainder columns in 4-row block */
-                    for (; j < j_end; ++j) {
-                        for (size_t r = 0; r < 4; ++r) {
-                            float acc = 0.0f;
-                            for (size_t k = kk; k < k_end; ++k) {
-                                acc += A[(i + r) * lda + k] * B[k * ldb + j];
-                            }
-                            C[(i + r) * ldc + j] += alpha * acc;
+            for (size_t jr = 0; jr < nc; jr += NR) {
+                size_t nr = rcre_blis_min_sz(NR, nc - jr);
+                float* dst = packB + jr * kc;
+                for (size_t k = 0; k < kc; ++k) {
+                    const uint16_t* src = B + (pc + k) * ldb + (jc + jr);
+                    float* d = dst + k * NR;
+                    size_t c = 0;
+                    if (nr == NR) {
+                        for (; c + 8 <= NR; c += 8) {
+                            __m128i u16 = _mm_loadu_si128((const __m128i*)(src + c));
+                            __m256i u32 = _mm256_slli_epi32(_mm256_cvtepu16_epi32(u16), 16);
+                            _mm256_storeu_ps(d + c, _mm256_castsi256_ps(u32));
                         }
+                    }
+                    for (; c < nr; ++c) d[c] = avx2_bf16_u16_to_f32(src[c]);
+                    for (; c < NR; ++c) d[c] = 0.0f;
+                }
+            }
+
+            for (size_t ic = 0; ic < M; ic += MC) {
+                size_t mc = rcre_blis_min_sz(MC, M - ic);
+                for (size_t ir = 0; ir < mc; ir += MR) {
+                    size_t mr = rcre_blis_min_sz(MR, mc - ir);
+                    float* dst = packA + ir * kc;
+                    for (size_t k = 0; k < kc; ++k) {
+                        float* d = dst + k * MR;
+                        size_t r = 0;
+                        for (; r < mr; ++r) d[r] = avx2_bf16_u16_to_f32(A[(ic + ir + r) * lda + (pc + k)]);
+                        for (; r < MR; ++r) d[r] = 0.0f;
                     }
                 }
 
-                /* Remainder rows */
-                for (; i < i_end; ++i) {
-                    for (size_t j = jj; j < j_end; ++j) {
-                        float acc = 0.0f;
-                        for (size_t k = kk; k < k_end; ++k) {
-                            acc += A[i * lda + k] * B[k * ldb + j];
+                for (size_t jr = 0; jr < nc; jr += NR) {
+                    size_t nr = rcre_blis_min_sz(NR, nc - jr);
+                    const float* b_strip = packB + jr * kc;
+                    for (size_t ir = 0; ir < mc; ir += MR) {
+                        size_t mr = rcre_blis_min_sz(MR, mc - ir);
+                        const float* a_strip = packA + ir * kc;
+                        float* ct = C + (ic + ir) * ldc + (jc + jr);
+                        if (mr == MR && nr == NR) {
+                            avx2_gemm_f32_ukernel_6x16(kc, alpha, a_strip, b_strip, beta_cur, ct, ldc);
+                        } else {
+                            avx2_gemm_f32_ukernel_6x16(kc, alpha, a_strip, b_strip, 0.0f, c_tmp, NR);
+                            if (beta_cur == 0.0f) {
+                                for (size_t r = 0; r < mr; ++r)
+                                    for (size_t c = 0; c < nr; ++c)
+                                        ct[r * ldc + c] = c_tmp[r * NR + c];
+                            } else if (beta_cur == 1.0f) {
+                                for (size_t r = 0; r < mr; ++r)
+                                    for (size_t c = 0; c < nr; ++c)
+                                        ct[r * ldc + c] += c_tmp[r * NR + c];
+                            } else {
+                                for (size_t r = 0; r < mr; ++r)
+                                    for (size_t c = 0; c < nr; ++c)
+                                        ct[r * ldc + c] = beta_cur * ct[r * ldc + c] + c_tmp[r * NR + c];
+                            }
                         }
-                        C[i * ldc + j] += alpha * acc;
                     }
                 }
             }
@@ -10266,97 +13874,221 @@ int32_t rcre_avx2_dot_i8(const int8_t* x, const int8_t* y, size_t n) {
     return sum;
 }
 
+static void avx2_gemm_i8_ukernel_4x16(size_t kc2,
+                                      const int16_t* restrict packA,
+                                      const int16_t* restrict packB,
+                                      bool overwrite, int32_t* restrict C, size_t ldc) {
+    __m256i c00 = _mm256_setzero_si256(), c01 = _mm256_setzero_si256();
+    __m256i c10 = _mm256_setzero_si256(), c11 = _mm256_setzero_si256();
+    __m256i c20 = _mm256_setzero_si256(), c21 = _mm256_setzero_si256();
+    __m256i c30 = _mm256_setzero_si256(), c31 = _mm256_setzero_si256();
+
+    const int32_t* pa = (const int32_t*)packA;
+    const __m256i* pb = (const __m256i*)packB;
+    for (size_t k = 0; k < kc2; k += 2) {
+        __m256i b0 = _mm256_loadu_si256(pb + 0);
+        __m256i b1 = _mm256_loadu_si256(pb + 1);
+        __m256i a;
+        a = _mm256_set1_epi32(pa[0]); c00 = _mm256_add_epi32(c00, _mm256_madd_epi16(a, b0)); c01 = _mm256_add_epi32(c01, _mm256_madd_epi16(a, b1));
+        a = _mm256_set1_epi32(pa[1]); c10 = _mm256_add_epi32(c10, _mm256_madd_epi16(a, b0)); c11 = _mm256_add_epi32(c11, _mm256_madd_epi16(a, b1));
+        a = _mm256_set1_epi32(pa[2]); c20 = _mm256_add_epi32(c20, _mm256_madd_epi16(a, b0)); c21 = _mm256_add_epi32(c21, _mm256_madd_epi16(a, b1));
+        a = _mm256_set1_epi32(pa[3]); c30 = _mm256_add_epi32(c30, _mm256_madd_epi16(a, b0)); c31 = _mm256_add_epi32(c31, _mm256_madd_epi16(a, b1));
+        pa += 4;
+        pb += 2;
+    }
+
+    #define RCRE_AVX2_I8_ST(r, v0, v1) do { \
+        int32_t* row = C + (r) * ldc; \
+        if (overwrite) { \
+            _mm256_storeu_si256((__m256i*)(row + 0), (v0)); \
+            _mm256_storeu_si256((__m256i*)(row + 8), (v1)); \
+        } else { \
+            _mm256_storeu_si256((__m256i*)(row + 0), _mm256_add_epi32(_mm256_loadu_si256((const __m256i*)(row + 0)), (v0))); \
+            _mm256_storeu_si256((__m256i*)(row + 8), _mm256_add_epi32(_mm256_loadu_si256((const __m256i*)(row + 8)), (v1))); \
+        } \
+    } while (0)
+    RCRE_AVX2_I8_ST(0, c00, c01);
+    RCRE_AVX2_I8_ST(1, c10, c11);
+    RCRE_AVX2_I8_ST(2, c20, c21);
+    RCRE_AVX2_I8_ST(3, c30, c31);
+    #undef RCRE_AVX2_I8_ST
+}
+
 void rcre_avx2_gemm_i8(size_t M, size_t N, size_t K,
                        const int8_t* A, size_t lda,
                        const int8_t* B, size_t ldb,
                        int32_t* C, size_t ldc) {
-    for (size_t i = 0; i < M; ++i) {
-        for (size_t j = 0; j < N; ++j) C[i * ldc + j] = 0;
+    if (M == 0 || N == 0) return;
+    if (K == 0) {
+        for (size_t i = 0; i < M; ++i)
+            for (size_t j = 0; j < N; ++j)
+                C[i * ldc + j] = 0;
+        return;
     }
-    for (size_t i = 0; i < M; ++i) {
-        for (size_t k = 0; k < K; ++k) {
-            __m256i va = _mm256_set1_epi32((int32_t)A[i * lda + k]);
-            size_t j = 0;
-            for (; j + 7 < N; j += 8) {
-                __m128i b8 = _mm_loadl_epi64((const __m128i*)&B[k * ldb + j]);
-                __m256i vb = _mm256_cvtepi8_epi32(b8);
-                __m256i vc = _mm256_loadu_si256((const __m256i*)&C[i * ldc + j]);
-                vc = _mm256_add_epi32(vc, _mm256_mullo_epi32(va, vb));
-                _mm256_storeu_si256((__m256i*)&C[i * ldc + j], vc);
+
+    enum { MC = 48, NC = 64, KC = 128 };
+    _Alignas(64) int16_t packA[MC * KC];
+    _Alignas(64) int16_t packB[KC * NC];
+    _Alignas(64) int32_t c_tmp[4 * 16];
+
+    for (size_t jc = 0; jc < N; jc += NC) {
+        size_t nc = (jc + NC < N) ? NC : N - jc;
+        for (size_t pc = 0; pc < K; pc += KC) {
+            size_t kc = (pc + KC < K) ? KC : K - pc;
+            size_t kc2 = (kc + 1U) & ~(size_t)1U;
+            bool overwrite = (pc == 0);
+
+            for (size_t jr = 0; jr < nc; jr += 16) {
+                size_t nr = (jr + 16 < nc) ? 16 : nc - jr;
+                int16_t* dst = packB + jr * kc2;
+                for (size_t k = 0; k < kc2; k += 2) {
+                    int16_t* blk = dst + k * 16;
+                    for (size_t c = 0; c < 16; ++c) {
+                        size_t j_idx = jc + jr + c;
+                        blk[c * 2 + 0] = (c < nr && k < kc) ? (int16_t)B[(pc + k) * ldb + j_idx] : 0;
+                        blk[c * 2 + 1] = (c < nr && (k + 1) < kc) ? (int16_t)B[(pc + k + 1) * ldb + j_idx] : 0;
+                    }
+                }
             }
-            for (; j < N; ++j) {
-                C[i * ldc + j] += (int32_t)A[i * lda + k] * (int32_t)B[k * ldb + j];
+
+            for (size_t ic = 0; ic < M; ic += MC) {
+                size_t mc = (ic + MC < M) ? MC : M - ic;
+                for (size_t ir = 0; ir < mc; ir += 4) {
+                    size_t mr = (ir + 4 < mc) ? 4 : mc - ir;
+                    int16_t* dst = packA + ir * kc2;
+                    for (size_t k = 0; k < kc2; k += 2) {
+                        int16_t* blk = dst + k * 4;
+                        for (size_t r = 0; r < 4; ++r) {
+                            size_t i_idx = ic + ir + r;
+                            blk[r * 2 + 0] = (r < mr && k < kc) ? (int16_t)A[i_idx * lda + (pc + k)] : 0;
+                            blk[r * 2 + 1] = (r < mr && (k + 1) < kc) ? (int16_t)A[i_idx * lda + (pc + k + 1)] : 0;
+                        }
+                    }
+                }
+
+                for (size_t jr = 0; jr < nc; jr += 16) {
+                    size_t nr = (jr + 16 < nc) ? 16 : nc - jr;
+                    for (size_t ir = 0; ir < mc; ir += 4) {
+                        size_t mr = (ir + 4 < mc) ? 4 : mc - ir;
+                        int32_t* ct = C + (ic + ir) * ldc + (jc + jr);
+                        if (mr == 4 && nr == 16) {
+                            avx2_gemm_i8_ukernel_4x16(kc2, packA + ir * kc2, packB + jr * kc2, overwrite, ct, ldc);
+                        } else {
+                            avx2_gemm_i8_ukernel_4x16(kc2, packA + ir * kc2, packB + jr * kc2, true, c_tmp, 16);
+                            if (overwrite) {
+                                for (size_t r = 0; r < mr; ++r)
+                                    for (size_t c = 0; c < nr; ++c)
+                                        ct[r * ldc + c] = c_tmp[r * 16 + c];
+                            } else {
+                                for (size_t r = 0; r < mr; ++r)
+                                    for (size_t c = 0; c < nr; ++c)
+                                        ct[r * ldc + c] += c_tmp[r * 16 + c];
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 }
 
-/* H0 (2.1.0): F64 cells — AVX2 256-bit / 4-wide doubles                     */
-/* =========================================================================
- * Same 4x4 micro-kernel shape as NEON; __m256d holds 4 doubles. _mm256_fmadd_pd
- * (FMA3) for the micro-kernel, mul+add for the vectorless tail. Determinism:
- * same k-outer order as the scalar baseline; gated at ISA-parity tolerance.
- * ========================================================================= */
+/* H0 (2.1.0) + BLIS Packed Upgrade: F64 GEMM — AVX2 256-bit (4-wide, 6x8)   */
+static void avx2_gemm_f64_ukernel_6x8(size_t kc, double alpha,
+                                      const double* restrict packA,
+                                      const double* restrict packB,
+                                      double beta, double* restrict C, size_t ldc) {
+    __m256d c00 = _mm256_setzero_pd(), c01 = _mm256_setzero_pd();
+    __m256d c10 = _mm256_setzero_pd(), c11 = _mm256_setzero_pd();
+    __m256d c20 = _mm256_setzero_pd(), c21 = _mm256_setzero_pd();
+    __m256d c30 = _mm256_setzero_pd(), c31 = _mm256_setzero_pd();
+    __m256d c40 = _mm256_setzero_pd(), c41 = _mm256_setzero_pd();
+    __m256d c50 = _mm256_setzero_pd(), c51 = _mm256_setzero_pd();
 
-static void avx2_gemm64_microkernel_4x4(size_t K, double alpha,
-                                        const double* A, size_t lda,
-                                        const double* B, size_t ldb,
-                                        double* C, size_t ldc) {
-    __m256d acc[4];
-    for (size_t i = 0; i < 4; ++i) acc[i] = _mm256_loadu_pd(&C[i * ldc]);
-    for (size_t k = 0; k < K; ++k) {
-        __m256d b = _mm256_loadu_pd(&B[k * ldb]);
-        for (size_t i = 0; i < 4; ++i) {
-            __m256d a = _mm256_set1_pd(A[i * lda + k] * alpha);
-            acc[i] = _mm256_fmadd_pd(a, b, acc[i]);
-        }
+    const double* pa = packA;
+    const double* pb = packB;
+    #define RCRE_AVX2_F64_STEP() do { \
+        __m256d b0 = _mm256_loadu_pd(pb + 0); \
+        __m256d b1 = _mm256_loadu_pd(pb + 4); \
+        __m256d a; \
+        a = _mm256_set1_pd(pa[0]); c00 = _mm256_fmadd_pd(a, b0, c00); c01 = _mm256_fmadd_pd(a, b1, c01); \
+        a = _mm256_set1_pd(pa[1]); c10 = _mm256_fmadd_pd(a, b0, c10); c11 = _mm256_fmadd_pd(a, b1, c11); \
+        a = _mm256_set1_pd(pa[2]); c20 = _mm256_fmadd_pd(a, b0, c20); c21 = _mm256_fmadd_pd(a, b1, c21); \
+        a = _mm256_set1_pd(pa[3]); c30 = _mm256_fmadd_pd(a, b0, c30); c31 = _mm256_fmadd_pd(a, b1, c31); \
+        a = _mm256_set1_pd(pa[4]); c40 = _mm256_fmadd_pd(a, b0, c40); c41 = _mm256_fmadd_pd(a, b1, c41); \
+        a = _mm256_set1_pd(pa[5]); c50 = _mm256_fmadd_pd(a, b0, c50); c51 = _mm256_fmadd_pd(a, b1, c51); \
+        pa += 6; \
+        pb += 8; \
+    } while (0)
+
+    size_t k = 0;
+    for (; k + 2 <= kc; k += 2) {
+        RCRE_AVX2_F64_STEP();
+        RCRE_AVX2_F64_STEP();
     }
-    for (size_t i = 0; i < 4; ++i) _mm256_storeu_pd(&C[i * ldc], acc[i]);
+    if (k < kc) {
+        RCRE_AVX2_F64_STEP();
+    }
+    #undef RCRE_AVX2_F64_STEP
+
+    __m256d valpha = _mm256_set1_pd(alpha);
+    if (beta == 0.0) {
+        #define RCRE_AVX2_F64_ST0(r, v0, v1) do { \
+            double* row = C + (r) * ldc; \
+            _mm256_storeu_pd(row + 0, _mm256_mul_pd((v0), valpha)); \
+            _mm256_storeu_pd(row + 4, _mm256_mul_pd((v1), valpha)); \
+        } while (0)
+        RCRE_AVX2_F64_ST0(0, c00, c01);
+        RCRE_AVX2_F64_ST0(1, c10, c11);
+        RCRE_AVX2_F64_ST0(2, c20, c21);
+        RCRE_AVX2_F64_ST0(3, c30, c31);
+        RCRE_AVX2_F64_ST0(4, c40, c41);
+        RCRE_AVX2_F64_ST0(5, c50, c51);
+        #undef RCRE_AVX2_F64_ST0
+    } else if (beta == 1.0) {
+        #define RCRE_AVX2_F64_ST1(r, v0, v1) do { \
+            double* row = C + (r) * ldc; \
+            _mm256_storeu_pd(row + 0, _mm256_fmadd_pd((v0), valpha, _mm256_loadu_pd(row + 0))); \
+            _mm256_storeu_pd(row + 4, _mm256_fmadd_pd((v1), valpha, _mm256_loadu_pd(row + 4))); \
+        } while (0)
+        RCRE_AVX2_F64_ST1(0, c00, c01);
+        RCRE_AVX2_F64_ST1(1, c10, c11);
+        RCRE_AVX2_F64_ST1(2, c20, c21);
+        RCRE_AVX2_F64_ST1(3, c30, c31);
+        RCRE_AVX2_F64_ST1(4, c40, c41);
+        RCRE_AVX2_F64_ST1(5, c50, c51);
+        #undef RCRE_AVX2_F64_ST1
+    } else {
+        __m256d vbeta = _mm256_set1_pd(beta);
+        #define RCRE_AVX2_F64_STB(r, v0, v1) do { \
+            double* row = C + (r) * ldc; \
+            _mm256_storeu_pd(row + 0, _mm256_fmadd_pd((v0), valpha, _mm256_mul_pd(_mm256_loadu_pd(row + 0), vbeta))); \
+            _mm256_storeu_pd(row + 4, _mm256_fmadd_pd((v1), valpha, _mm256_mul_pd(_mm256_loadu_pd(row + 4), vbeta))); \
+        } while (0)
+        RCRE_AVX2_F64_STB(0, c00, c01);
+        RCRE_AVX2_F64_STB(1, c10, c11);
+        RCRE_AVX2_F64_STB(2, c20, c21);
+        RCRE_AVX2_F64_STB(3, c30, c31);
+        RCRE_AVX2_F64_STB(4, c40, c41);
+        RCRE_AVX2_F64_STB(5, c50, c51);
+        #undef RCRE_AVX2_F64_STB
+    }
+}
+
+void rcre_avx2_gemm_f64_ex(bool transA, bool transB,
+                           size_t M, size_t N, size_t K, double alpha,
+                           const double* A, size_t lda,
+                           const double* B, size_t ldb,
+                           double beta, double* C, size_t ldc,
+                           RCRE_Arena* scratch) {
+    rcre_blis_gemm_f64_driver(transA, transB, M, N, K, alpha, A, lda, B, ldb,
+                              beta, C, ldc, scratch,
+                              avx2_gemm_f64_ukernel_6x8, 6, 8);
 }
 
 void rcre_avx2_gemm_f64(size_t M, size_t N, size_t K, double alpha,
                         const double* A, size_t lda, const double* B, size_t ldb,
                         double beta, double* C, size_t ldc) {
-    if (beta != 1.0) {
-        for (size_t i = 0; i < M; ++i)
-            for (size_t j = 0; j < N; ++j)
-                C[i * ldc + j] = (beta == 0.0) ? 0.0 : C[i * ldc + j] * beta;
-    }
-    if (alpha == 0.0 || M == 0 || N == 0 || K == 0) return;
-
-    const size_t MB = 64, NB = 64, KB = 64;
-    for (size_t ii = 0; ii < M; ii += MB) {
-        size_t i_end = (ii + MB < M) ? ii + MB : M;
-        for (size_t jj = 0; jj < N; jj += NB) {
-            size_t j_end = (jj + NB < N) ? jj + NB : N;
-            for (size_t kk = 0; kk < K; kk += KB) {
-                size_t k_end = (kk + KB < K) ? kk + KB : K;
-                size_t i = ii;
-                for (; i + 3 < i_end; i += 4) {
-                    size_t j = jj;
-                    for (; j + 3 < j_end; j += 4)
-                        avx2_gemm64_microkernel_4x4(k_end - kk, alpha,
-                                                    &A[i * lda + kk], lda,
-                                                    &B[kk * ldb + j], ldb,
-                                                    &C[i * ldc + j], ldc);
-                    for (; j < j_end; ++j)
-                        for (size_t r = 0; r < 4; ++r) {
-                            double acc = 0.0;
-                            for (size_t k = kk; k < k_end; ++k)
-                                acc += (A[(i + r) * lda + k] * alpha) * B[k * ldb + j];
-                            C[(i + r) * ldc + j] += acc;
-                        }
-                }
-                for (; i < i_end; ++i)
-                    for (size_t j = jj; j < j_end; ++j) {
-                        double acc = 0.0;
-                        for (size_t k = kk; k < k_end; ++k)
-                            acc += (A[i * lda + k] * alpha) * B[k * ldb + j];
-                        C[i * ldc + j] += acc;
-                    }
-            }
-        }
-    }
+    rcre_avx2_gemm_f64_ex(false, false, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, nullptr);
 }
 
 double rcre_avx2_dot_f64(const double* x, const double* y, size_t n) {
@@ -10663,90 +14395,197 @@ void rcre_avx512_gemv_f32(size_t M, size_t K, float alpha,
     }
 }
 
-static void avx512_gemm_microkernel_4x16(size_t K, float alpha,
-                                         const float* A, size_t lda,
-                                         const float* B, size_t ldb,
-                                         float beta, float* C, size_t ldc) {
-    __m512 c0 = _mm512_setzero_ps();
-    __m512 c1 = _mm512_setzero_ps();
-    __m512 c2 = _mm512_setzero_ps();
-    __m512 c3 = _mm512_setzero_ps();
+/* 12x32 packed GEMM micro-kernel on AVX-512F (24 ZMM accumulators) */
+static void avx512_gemm_f32_ukernel_12x32(size_t kc, float alpha,
+                                          const float* restrict packA,
+                                          const float* restrict packB,
+                                          float beta, float* restrict C, size_t ldc) {
+    __m512 c00  = _mm512_setzero_ps(), c01  = _mm512_setzero_ps();
+    __m512 c10  = _mm512_setzero_ps(), c11  = _mm512_setzero_ps();
+    __m512 c20  = _mm512_setzero_ps(), c21  = _mm512_setzero_ps();
+    __m512 c30  = _mm512_setzero_ps(), c31  = _mm512_setzero_ps();
+    __m512 c40  = _mm512_setzero_ps(), c41  = _mm512_setzero_ps();
+    __m512 c50  = _mm512_setzero_ps(), c51  = _mm512_setzero_ps();
+    __m512 c60  = _mm512_setzero_ps(), c61  = _mm512_setzero_ps();
+    __m512 c70  = _mm512_setzero_ps(), c71  = _mm512_setzero_ps();
+    __m512 c80  = _mm512_setzero_ps(), c81  = _mm512_setzero_ps();
+    __m512 c90  = _mm512_setzero_ps(), c91  = _mm512_setzero_ps();
+    __m512 c100 = _mm512_setzero_ps(), c101 = _mm512_setzero_ps();
+    __m512 c110 = _mm512_setzero_ps(), c111 = _mm512_setzero_ps();
 
-    for (size_t k = 0; k < K; ++k) {
-        __m512 b0 = _mm512_loadu_ps(&B[k * ldb]);
-        c0 = _mm512_fmadd_ps(_mm512_set1_ps(A[0 * lda + k]), b0, c0);
-        c1 = _mm512_fmadd_ps(_mm512_set1_ps(A[1 * lda + k]), b0, c1);
-        c2 = _mm512_fmadd_ps(_mm512_set1_ps(A[2 * lda + k]), b0, c2);
-        c3 = _mm512_fmadd_ps(_mm512_set1_ps(A[3 * lda + k]), b0, c3);
+    const float* pa = packA;
+    const float* pb = packB;
+    for (size_t k = 0; k < kc; ++k) {
+        __m512 b0 = _mm512_loadu_ps(pb + 0);
+        __m512 b1 = _mm512_loadu_ps(pb + 16);
+        __m512 a;
+        a = _mm512_set1_ps(pa[0]);  c00  = _mm512_fmadd_ps(a, b0, c00);  c01  = _mm512_fmadd_ps(a, b1, c01);
+        a = _mm512_set1_ps(pa[1]);  c10  = _mm512_fmadd_ps(a, b0, c10);  c11  = _mm512_fmadd_ps(a, b1, c11);
+        a = _mm512_set1_ps(pa[2]);  c20  = _mm512_fmadd_ps(a, b0, c20);  c21  = _mm512_fmadd_ps(a, b1, c21);
+        a = _mm512_set1_ps(pa[3]);  c30  = _mm512_fmadd_ps(a, b0, c30);  c31  = _mm512_fmadd_ps(a, b1, c31);
+        a = _mm512_set1_ps(pa[4]);  c40  = _mm512_fmadd_ps(a, b0, c40);  c41  = _mm512_fmadd_ps(a, b1, c41);
+        a = _mm512_set1_ps(pa[5]);  c50  = _mm512_fmadd_ps(a, b0, c50);  c51  = _mm512_fmadd_ps(a, b1, c51);
+        a = _mm512_set1_ps(pa[6]);  c60  = _mm512_fmadd_ps(a, b0, c60);  c61  = _mm512_fmadd_ps(a, b1, c61);
+        a = _mm512_set1_ps(pa[7]);  c70  = _mm512_fmadd_ps(a, b0, c70);  c71  = _mm512_fmadd_ps(a, b1, c71);
+        a = _mm512_set1_ps(pa[8]);  c80  = _mm512_fmadd_ps(a, b0, c80);  c81  = _mm512_fmadd_ps(a, b1, c81);
+        a = _mm512_set1_ps(pa[9]);  c90  = _mm512_fmadd_ps(a, b0, c90);  c91  = _mm512_fmadd_ps(a, b1, c91);
+        a = _mm512_set1_ps(pa[10]); c100 = _mm512_fmadd_ps(a, b0, c100); c101 = _mm512_fmadd_ps(a, b1, c101);
+        a = _mm512_set1_ps(pa[11]); c110 = _mm512_fmadd_ps(a, b0, c110); c111 = _mm512_fmadd_ps(a, b1, c111);
+        pa += 12;
+        pb += 32;
     }
 
     __m512 valpha = _mm512_set1_ps(alpha);
-    c0 = _mm512_mul_ps(c0, valpha);
-    c1 = _mm512_mul_ps(c1, valpha);
-    c2 = _mm512_mul_ps(c2, valpha);
-    c3 = _mm512_mul_ps(c3, valpha);
-
-    if (beta != 0.0f) {
+    if (beta == 0.0f) {
+        #define RCRE_AVX512_F32_ST0(r, v0, v1) do { \
+            float* row = C + (r) * ldc; \
+            _mm512_storeu_ps(row + 0,  _mm512_mul_ps((v0), valpha)); \
+            _mm512_storeu_ps(row + 16, _mm512_mul_ps((v1), valpha)); \
+        } while (0)
+        RCRE_AVX512_F32_ST0(0, c00, c01);   RCRE_AVX512_F32_ST0(1, c10, c11);
+        RCRE_AVX512_F32_ST0(2, c20, c21);   RCRE_AVX512_F32_ST0(3, c30, c31);
+        RCRE_AVX512_F32_ST0(4, c40, c41);   RCRE_AVX512_F32_ST0(5, c50, c51);
+        RCRE_AVX512_F32_ST0(6, c60, c61);   RCRE_AVX512_F32_ST0(7, c70, c71);
+        RCRE_AVX512_F32_ST0(8, c80, c81);   RCRE_AVX512_F32_ST0(9, c90, c91);
+        RCRE_AVX512_F32_ST0(10, c100, c101); RCRE_AVX512_F32_ST0(11, c110, c111);
+        #undef RCRE_AVX512_F32_ST0
+    } else if (beta == 1.0f) {
+        #define RCRE_AVX512_F32_ST1(r, v0, v1) do { \
+            float* row = C + (r) * ldc; \
+            _mm512_storeu_ps(row + 0,  _mm512_fmadd_ps((v0), valpha, _mm512_loadu_ps(row + 0))); \
+            _mm512_storeu_ps(row + 16, _mm512_fmadd_ps((v1), valpha, _mm512_loadu_ps(row + 16))); \
+        } while (0)
+        RCRE_AVX512_F32_ST1(0, c00, c01);   RCRE_AVX512_F32_ST1(1, c10, c11);
+        RCRE_AVX512_F32_ST1(2, c20, c21);   RCRE_AVX512_F32_ST1(3, c30, c31);
+        RCRE_AVX512_F32_ST1(4, c40, c41);   RCRE_AVX512_F32_ST1(5, c50, c51);
+        RCRE_AVX512_F32_ST1(6, c60, c61);   RCRE_AVX512_F32_ST1(7, c70, c71);
+        RCRE_AVX512_F32_ST1(8, c80, c81);   RCRE_AVX512_F32_ST1(9, c90, c91);
+        RCRE_AVX512_F32_ST1(10, c100, c101); RCRE_AVX512_F32_ST1(11, c110, c111);
+        #undef RCRE_AVX512_F32_ST1
+    } else {
         __m512 vbeta = _mm512_set1_ps(beta);
-        c0 = _mm512_fmadd_ps(vbeta, _mm512_loadu_ps(&C[0 * ldc]), c0);
-        c1 = _mm512_fmadd_ps(vbeta, _mm512_loadu_ps(&C[1 * ldc]), c1);
-        c2 = _mm512_fmadd_ps(vbeta, _mm512_loadu_ps(&C[2 * ldc]), c2);
-        c3 = _mm512_fmadd_ps(vbeta, _mm512_loadu_ps(&C[3 * ldc]), c3);
+        #define RCRE_AVX512_F32_STB(r, v0, v1) do { \
+            float* row = C + (r) * ldc; \
+            _mm512_storeu_ps(row + 0,  _mm512_fmadd_ps((v0), valpha, _mm512_mul_ps(_mm512_loadu_ps(row + 0), vbeta))); \
+            _mm512_storeu_ps(row + 16, _mm512_fmadd_ps((v1), valpha, _mm512_mul_ps(_mm512_loadu_ps(row + 16), vbeta))); \
+        } while (0)
+        RCRE_AVX512_F32_STB(0, c00, c01);   RCRE_AVX512_F32_STB(1, c10, c11);
+        RCRE_AVX512_F32_STB(2, c20, c21);   RCRE_AVX512_F32_STB(3, c30, c31);
+        RCRE_AVX512_F32_STB(4, c40, c41);   RCRE_AVX512_F32_STB(5, c50, c51);
+        RCRE_AVX512_F32_STB(6, c60, c61);   RCRE_AVX512_F32_STB(7, c70, c71);
+        RCRE_AVX512_F32_STB(8, c80, c81);   RCRE_AVX512_F32_STB(9, c90, c91);
+        RCRE_AVX512_F32_STB(10, c100, c101); RCRE_AVX512_F32_STB(11, c110, c111);
+        #undef RCRE_AVX512_F32_STB
     }
+}
 
-    _mm512_storeu_ps(&C[0 * ldc], c0);
-    _mm512_storeu_ps(&C[1 * ldc], c1);
-    _mm512_storeu_ps(&C[2 * ldc], c2);
-    _mm512_storeu_ps(&C[3 * ldc], c3);
+void rcre_avx512_gemm_f32_ex(bool transA, bool transB,
+                             size_t M, size_t N, size_t K, float alpha,
+                             const float* A, size_t lda,
+                             const float* B, size_t ldb,
+                             float beta, float* C, size_t ldc,
+                             RCRE_Arena* scratch) {
+    rcre_blis_gemm_f32_driver(transA, transB, M, N, K, alpha, A, lda, B, ldb,
+                              beta, C, ldc, scratch,
+                              avx512_gemm_f32_ukernel_12x32, 12, 32);
 }
 
 void rcre_avx512_gemm_f32(size_t M, size_t N, size_t K, float alpha,
                           const float* A, size_t lda,
                           const float* B, size_t ldb,
                           float beta, float* C, size_t ldc) {
-    const size_t MB = 64, NB = 64, KB = 64;
-    if (beta != 1.0f) {
-        for (size_t i = 0; i < M; ++i) {
-            for (size_t j = 0; j < N; ++j) {
-                C[i * ldc + j] = (beta == 0.0f) ? 0.0f : (C[i * ldc + j] * beta);
-            }
-        }
-    }
-    if (alpha == 0.0f) return;
+    rcre_avx512_gemm_f32_ex(false, false, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, nullptr);
+}
 
-    for (size_t ii = 0; ii < M; ii += MB) {
-        size_t i_end = (ii + MB < M) ? ii + MB : M;
-        for (size_t jj = 0; jj < N; jj += NB) {
-            size_t j_end = (jj + NB < N) ? jj + NB : N;
-            for (size_t kk = 0; kk < K; kk += KB) {
-                size_t k_end = (kk + KB < K) ? kk + KB : K;
-                size_t sub_K = k_end - kk;
-                size_t i = ii;
-                for (; i + 3 < i_end; i += 4) {
-                    size_t j = jj;
-                    for (; j + 15 < j_end; j += 16) {
-                        avx512_gemm_microkernel_4x16(sub_K, alpha,
-                                                     &A[i * lda + kk], lda,
-                                                     &B[kk * ldb + j], ldb,
-                                                     1.0f, &C[i * ldc + j], ldc);
-                    }
-                    for (; j < j_end; ++j) {
-                        for (size_t r = 0; r < 4; ++r) {
-                            float acc = 0.0f;
-                            for (size_t k = kk; k < k_end; ++k) {
-                                acc += A[(i + r) * lda + k] * B[k * ldb + j];
-                            }
-                            C[(i + r) * ldc + j] += alpha * acc;
+static inline float avx512_bf16_u16_to_f32(uint16_t b) {
+    uint32_t u = ((uint32_t)b) << 16;
+    float f = 0.0f;
+    __builtin_memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
+void rcre_avx512_gemm_bf16(size_t M, size_t N, size_t K, float alpha,
+                           const uint16_t* A, size_t lda,
+                           const uint16_t* B, size_t ldb,
+                           float beta, float* C, size_t ldc) {
+    if (M == 0 || N == 0) return;
+    if (K == 0 || alpha == 0.0f) {
+        rcre_blis_scale_c_f32(M, N, beta, C, ldc);
+        return;
+    }
+
+    enum { MR = 12, NR = 32 };
+    _Alignas(64) float stack_buf[RCRE_BLIS_STACK_F32_CAP];
+    _Alignas(64) float c_tmp[MR * NR];
+    const size_t MC = (RCRE_BLIS_STACK_F32_MC / MR) * MR;
+    const size_t NC = (RCRE_BLIS_STACK_F32_NC / NR) * NR;
+    const size_t KC = RCRE_BLIS_STACK_F32_KC;
+    float* packA = stack_buf;
+    float* packB = stack_buf + MC * KC;
+
+    for (size_t jc = 0; jc < N; jc += NC) {
+        size_t nc = rcre_blis_min_sz(NC, N - jc);
+        for (size_t pc = 0; pc < K; pc += KC) {
+            size_t kc = rcre_blis_min_sz(KC, K - pc);
+            float beta_cur = (pc == 0) ? beta : 1.0f;
+
+            for (size_t jr = 0; jr < nc; jr += NR) {
+                size_t nr = rcre_blis_min_sz(NR, nc - jr);
+                float* dst = packB + jr * kc;
+                for (size_t k = 0; k < kc; ++k) {
+                    const uint16_t* src = B + (pc + k) * ldb + (jc + jr);
+                    float* d = dst + k * NR;
+                    size_t c = 0;
+                    if (nr == NR) {
+                        for (; c + 16 <= NR; c += 16) {
+                            __m256i u16 = _mm256_loadu_si256((const __m256i*)(src + c));
+                            __m512i u32 = _mm512_slli_epi32(_mm512_cvtepu16_epi32(u16), 16);
+                            _mm512_storeu_ps(d + c, _mm512_castsi512_ps(u32));
                         }
+                    }
+                    for (; c < nr; ++c) d[c] = avx512_bf16_u16_to_f32(src[c]);
+                    for (; c < NR; ++c) d[c] = 0.0f;
+                }
+            }
+
+            for (size_t ic = 0; ic < M; ic += MC) {
+                size_t mc = rcre_blis_min_sz(MC, M - ic);
+                for (size_t ir = 0; ir < mc; ir += MR) {
+                    size_t mr = rcre_blis_min_sz(MR, mc - ir);
+                    float* dst = packA + ir * kc;
+                    for (size_t k = 0; k < kc; ++k) {
+                        float* d = dst + k * MR;
+                        size_t r = 0;
+                        for (; r < mr; ++r) d[r] = avx512_bf16_u16_to_f32(A[(ic + ir + r) * lda + (pc + k)]);
+                        for (; r < MR; ++r) d[r] = 0.0f;
                     }
                 }
-                for (; i < i_end; ++i) {
-                    for (size_t j = jj; j < j_end; ++j) {
-                        float acc = 0.0f;
-                        for (size_t k = kk; k < k_end; ++k) {
-                            acc += A[i * lda + k] * B[k * ldb + j];
+
+                for (size_t jr = 0; jr < nc; jr += NR) {
+                    size_t nr = rcre_blis_min_sz(NR, nc - jr);
+                    const float* b_strip = packB + jr * kc;
+                    for (size_t ir = 0; ir < mc; ir += MR) {
+                        size_t mr = rcre_blis_min_sz(MR, mc - ir);
+                        const float* a_strip = packA + ir * kc;
+                        float* ct = C + (ic + ir) * ldc + (jc + jr);
+                        if (mr == MR && nr == NR) {
+                            avx512_gemm_f32_ukernel_12x32(kc, alpha, a_strip, b_strip, beta_cur, ct, ldc);
+                        } else {
+                            avx512_gemm_f32_ukernel_12x32(kc, alpha, a_strip, b_strip, 0.0f, c_tmp, NR);
+                            if (beta_cur == 0.0f) {
+                                for (size_t r = 0; r < mr; ++r)
+                                    for (size_t c = 0; c < nr; ++c)
+                                        ct[r * ldc + c] = c_tmp[r * NR + c];
+                            } else if (beta_cur == 1.0f) {
+                                for (size_t r = 0; r < mr; ++r)
+                                    for (size_t c = 0; c < nr; ++c)
+                                        ct[r * ldc + c] += c_tmp[r * NR + c];
+                            } else {
+                                for (size_t r = 0; r < mr; ++r)
+                                    for (size_t c = 0; c < nr; ++c)
+                                        ct[r * ldc + c] = beta_cur * ct[r * ldc + c] + c_tmp[r * NR + c];
+                            }
                         }
-                        C[i * ldc + j] += alpha * acc;
                     }
                 }
             }
@@ -10754,67 +14593,91 @@ void rcre_avx512_gemm_f32(size_t M, size_t N, size_t K, float alpha,
     }
 }
 
-/* 8x8 micro-kernel: eight row accumulators (__m512d = 8 doubles each);
- * each k-step broadcasts A[i,k] against the 8-wide B columns. */
-static void avx512_gemm64_microkernel_8x8(size_t K, double alpha,
-                              const double* A, size_t lda,
-                              const double* B, size_t ldb,
-                              double* C, size_t ldc) {
-    __m512d acc[8];
-    for (size_t i = 0; i < 8; ++i) acc[i] = _mm512_loadu_pd(&C[i * ldc]);
-    for (size_t k = 0; k < K; ++k) {
-        __m512d b = _mm512_loadu_pd(&B[k * ldb]);
-        for (size_t i = 0; i < 8; ++i) {
-            __m512d a = _mm512_set1_pd(A[i * lda + k] * alpha);
-            acc[i] = _mm512_fmadd_pd(a, b, acc[i]);
-        }
+/* 8x16 packed GEMM micro-kernel on AVX-512F (16 ZMM accumulators, alpha in epilogue) */
+static void avx512_gemm_f64_ukernel_8x16(size_t kc, double alpha,
+                                         const double* restrict packA,
+                                         const double* restrict packB,
+                                         double beta, double* restrict C, size_t ldc) {
+    __m512d c00 = _mm512_setzero_pd(), c01 = _mm512_setzero_pd();
+    __m512d c10 = _mm512_setzero_pd(), c11 = _mm512_setzero_pd();
+    __m512d c20 = _mm512_setzero_pd(), c21 = _mm512_setzero_pd();
+    __m512d c30 = _mm512_setzero_pd(), c31 = _mm512_setzero_pd();
+    __m512d c40 = _mm512_setzero_pd(), c41 = _mm512_setzero_pd();
+    __m512d c50 = _mm512_setzero_pd(), c51 = _mm512_setzero_pd();
+    __m512d c60 = _mm512_setzero_pd(), c61 = _mm512_setzero_pd();
+    __m512d c70 = _mm512_setzero_pd(), c71 = _mm512_setzero_pd();
+
+    const double* pa = packA;
+    const double* pb = packB;
+    for (size_t k = 0; k < kc; ++k) {
+        __m512d b0 = _mm512_loadu_pd(pb + 0);
+        __m512d b1 = _mm512_loadu_pd(pb + 8);
+        __m512d a;
+        a = _mm512_set1_pd(pa[0]); c00 = _mm512_fmadd_pd(a, b0, c00); c01 = _mm512_fmadd_pd(a, b1, c01);
+        a = _mm512_set1_pd(pa[1]); c10 = _mm512_fmadd_pd(a, b0, c10); c11 = _mm512_fmadd_pd(a, b1, c11);
+        a = _mm512_set1_pd(pa[2]); c20 = _mm512_fmadd_pd(a, b0, c20); c21 = _mm512_fmadd_pd(a, b1, c21);
+        a = _mm512_set1_pd(pa[3]); c30 = _mm512_fmadd_pd(a, b0, c30); c31 = _mm512_fmadd_pd(a, b1, c31);
+        a = _mm512_set1_pd(pa[4]); c40 = _mm512_fmadd_pd(a, b0, c40); c41 = _mm512_fmadd_pd(a, b1, c41);
+        a = _mm512_set1_pd(pa[5]); c50 = _mm512_fmadd_pd(a, b0, c50); c51 = _mm512_fmadd_pd(a, b1, c51);
+        a = _mm512_set1_pd(pa[6]); c60 = _mm512_fmadd_pd(a, b0, c60); c61 = _mm512_fmadd_pd(a, b1, c61);
+        a = _mm512_set1_pd(pa[7]); c70 = _mm512_fmadd_pd(a, b0, c70); c71 = _mm512_fmadd_pd(a, b1, c71);
+        pa += 8;
+        pb += 16;
     }
-    for (size_t i = 0; i < 8; ++i) _mm512_storeu_pd(&C[i * ldc], acc[i]);
+
+    __m512d valpha = _mm512_set1_pd(alpha);
+    if (beta == 0.0) {
+        #define RCRE_AVX512_F64_ST0(r, v0, v1) do { \
+            double* row = C + (r) * ldc; \
+            _mm512_storeu_pd(row + 0, _mm512_mul_pd((v0), valpha)); \
+            _mm512_storeu_pd(row + 8, _mm512_mul_pd((v1), valpha)); \
+        } while (0)
+        RCRE_AVX512_F64_ST0(0, c00, c01); RCRE_AVX512_F64_ST0(1, c10, c11);
+        RCRE_AVX512_F64_ST0(2, c20, c21); RCRE_AVX512_F64_ST0(3, c30, c31);
+        RCRE_AVX512_F64_ST0(4, c40, c41); RCRE_AVX512_F64_ST0(5, c50, c51);
+        RCRE_AVX512_F64_ST0(6, c60, c61); RCRE_AVX512_F64_ST0(7, c70, c71);
+        #undef RCRE_AVX512_F64_ST0
+    } else if (beta == 1.0) {
+        #define RCRE_AVX512_F64_ST1(r, v0, v1) do { \
+            double* row = C + (r) * ldc; \
+            _mm512_storeu_pd(row + 0, _mm512_fmadd_pd((v0), valpha, _mm512_loadu_pd(row + 0))); \
+            _mm512_storeu_pd(row + 8, _mm512_fmadd_pd((v1), valpha, _mm512_loadu_pd(row + 8))); \
+        } while (0)
+        RCRE_AVX512_F64_ST1(0, c00, c01); RCRE_AVX512_F64_ST1(1, c10, c11);
+        RCRE_AVX512_F64_ST1(2, c20, c21); RCRE_AVX512_F64_ST1(3, c30, c31);
+        RCRE_AVX512_F64_ST1(4, c40, c41); RCRE_AVX512_F64_ST1(5, c50, c51);
+        RCRE_AVX512_F64_ST1(6, c60, c61); RCRE_AVX512_F64_ST1(7, c70, c71);
+        #undef RCRE_AVX512_F64_ST1
+    } else {
+        __m512d vbeta = _mm512_set1_pd(beta);
+        #define RCRE_AVX512_F64_STB(r, v0, v1) do { \
+            double* row = C + (r) * ldc; \
+            _mm512_storeu_pd(row + 0, _mm512_fmadd_pd((v0), valpha, _mm512_mul_pd(_mm512_loadu_pd(row + 0), vbeta))); \
+            _mm512_storeu_pd(row + 8, _mm512_fmadd_pd((v1), valpha, _mm512_mul_pd(_mm512_loadu_pd(row + 8), vbeta))); \
+        } while (0)
+        RCRE_AVX512_F64_STB(0, c00, c01); RCRE_AVX512_F64_STB(1, c10, c11);
+        RCRE_AVX512_F64_STB(2, c20, c21); RCRE_AVX512_F64_STB(3, c30, c31);
+        RCRE_AVX512_F64_STB(4, c40, c41); RCRE_AVX512_F64_STB(5, c50, c51);
+        RCRE_AVX512_F64_STB(6, c60, c61); RCRE_AVX512_F64_STB(7, c70, c71);
+        #undef RCRE_AVX512_F64_STB
+    }
+}
+
+void rcre_avx512_gemm_f64_ex(bool transA, bool transB,
+                             size_t M, size_t N, size_t K, double alpha,
+                             const double* A, size_t lda,
+                             const double* B, size_t ldb,
+                             double beta, double* C, size_t ldc,
+                             RCRE_Arena* scratch) {
+    rcre_blis_gemm_f64_driver(transA, transB, M, N, K, alpha, A, lda, B, ldb,
+                              beta, C, ldc, scratch,
+                              avx512_gemm_f64_ukernel_8x16, 8, 16);
 }
 
 void rcre_avx512_gemm_f64(size_t M, size_t N, size_t K, double alpha,
-                     const double* A, size_t lda, const double* B, size_t ldb,
-                     double beta, double* C, size_t ldc) {
-    if (beta != 1.0) {
-        for (size_t i = 0; i < M; ++i)
-            for (size_t j = 0; j < N; ++j)
-                C[i * ldc + j] = (beta == 0.0) ? 0.0 : C[i * ldc + j] * beta;
-    }
-    if (alpha == 0.0 || M == 0 || N == 0 || K == 0) return;
-
-    const size_t MB = 64, NB = 64, KB = 64;
-    for (size_t ii = 0; ii < M; ii += MB) {
-        size_t i_end = (ii + MB < M) ? ii + MB : M;
-        for (size_t jj = 0; jj < N; jj += NB) {
-            size_t j_end = (jj + NB < N) ? jj + NB : N;
-            for (size_t kk = 0; kk < K; kk += KB) {
-                size_t k_end = (kk + KB < K) ? kk + KB : K;
-                size_t i = ii;
-                for (; i + 7 < i_end; i += 8) {
-                    size_t j = jj;
-                    for (; j + 7 < j_end; j += 8)
-                        avx512_gemm64_microkernel_8x8(k_end - kk, alpha,
-                                                      &A[i * lda + kk], lda,
-                                                      &B[kk * ldb + j], ldb,
-                                                      &C[i * ldc + j], ldc);
-                    for (; j < j_end; ++j)
-                        for (size_t r = 0; r < 8; ++r) {
-                            double acc = 0.0;
-                            for (size_t k = kk; k < k_end; ++k)
-                                acc += (A[(i + r) * lda + k] * alpha) * B[k * ldb + j];
-                            C[(i + r) * ldc + j] += acc;
-                        }
-                }
-                for (; i < i_end; ++i)
-                    for (size_t j = jj; j < j_end; ++j) {
-                        double acc = 0.0;
-                        for (size_t k = kk; k < k_end; ++k)
-                            acc += (A[i * lda + k] * alpha) * B[k * ldb + j];
-                        C[i * ldc + j] += acc;
-                    }
-            }
-        }
-    }
+                          const double* A, size_t lda, const double* B, size_t ldb,
+                          double beta, double* C, size_t ldc) {
+    rcre_avx512_gemm_f64_ex(false, false, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, nullptr);
 }
 
 double rcre_avx512_dot_f64(const double* x, const double* y, size_t n) {
@@ -10886,6 +14749,158 @@ double rcre_avx512_sum_f64(const double* x, size_t n) {
     #pragma GCC pop_options
   #endif
   #undef RCRE_NEED_POP_AVX512
+#endif
+
+/* Optional hardware AVX512-BF16 dot-product kernel (Sapphire Rapids / Zen 4+) */
+#if defined(__AVX512BF16__) || defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 10)
+#if !defined(__AVX512BF16__)
+#define RCRE_TARGET_AVX512_BF16 __attribute__((target("avx512f,avx512bf16")))
+#else
+#define RCRE_TARGET_AVX512_BF16
+#endif
+
+RCRE_TARGET_AVX512_BF16
+static void avx512_gemm_bf16_hw_ukernel_8x32(size_t kc2, float alpha,
+                                             const uint16_t* restrict packA,
+                                             const uint16_t* restrict packB,
+                                             float beta, float* restrict C, size_t ldc) {
+    __m512 c00 = _mm512_setzero_ps(), c01 = _mm512_setzero_ps();
+    __m512 c10 = _mm512_setzero_ps(), c11 = _mm512_setzero_ps();
+    __m512 c20 = _mm512_setzero_ps(), c21 = _mm512_setzero_ps();
+    __m512 c30 = _mm512_setzero_ps(), c31 = _mm512_setzero_ps();
+    __m512 c40 = _mm512_setzero_ps(), c41 = _mm512_setzero_ps();
+    __m512 c50 = _mm512_setzero_ps(), c51 = _mm512_setzero_ps();
+    __m512 c60 = _mm512_setzero_ps(), c61 = _mm512_setzero_ps();
+    __m512 c70 = _mm512_setzero_ps(), c71 = _mm512_setzero_ps();
+
+    const uint32_t* pa = (const uint32_t*)packA;
+    const uint16_t* pb = packB;
+    for (size_t k = 0; k < kc2; k += 2) {
+        __m512bh b0 = (__m512bh)_mm512_loadu_si512((const __m512i*)(pb + 0));
+        __m512bh b1 = (__m512bh)_mm512_loadu_si512((const __m512i*)(pb + 32));
+        __m512bh a;
+        a = (__m512bh)_mm512_set1_epi32((int)pa[0]); c00 = _mm512_dpbf16_ps(c00, a, b0); c01 = _mm512_dpbf16_ps(c01, a, b1);
+        a = (__m512bh)_mm512_set1_epi32((int)pa[1]); c10 = _mm512_dpbf16_ps(c10, a, b0); c11 = _mm512_dpbf16_ps(c11, a, b1);
+        a = (__m512bh)_mm512_set1_epi32((int)pa[2]); c20 = _mm512_dpbf16_ps(c20, a, b0); c21 = _mm512_dpbf16_ps(c21, a, b1);
+        a = (__m512bh)_mm512_set1_epi32((int)pa[3]); c30 = _mm512_dpbf16_ps(c30, a, b0); c31 = _mm512_dpbf16_ps(c31, a, b1);
+        a = (__m512bh)_mm512_set1_epi32((int)pa[4]); c40 = _mm512_dpbf16_ps(c40, a, b0); c41 = _mm512_dpbf16_ps(c41, a, b1);
+        a = (__m512bh)_mm512_set1_epi32((int)pa[5]); c50 = _mm512_dpbf16_ps(c50, a, b0); c51 = _mm512_dpbf16_ps(c51, a, b1);
+        a = (__m512bh)_mm512_set1_epi32((int)pa[6]); c60 = _mm512_dpbf16_ps(c60, a, b0); c61 = _mm512_dpbf16_ps(c61, a, b1);
+        a = (__m512bh)_mm512_set1_epi32((int)pa[7]); c70 = _mm512_dpbf16_ps(c70, a, b0); c71 = _mm512_dpbf16_ps(c71, a, b1);
+        pa += 8;
+        pb += 64;
+    }
+
+    __m512 valpha = _mm512_set1_ps(alpha);
+    #define RCRE_AVX512_BF16_ST(r, v0, v1) do { \
+        float* row = C + (r) * ldc; \
+        if (beta == 0.0f) { \
+            _mm512_storeu_ps(row + 0,  _mm512_mul_ps((v0), valpha)); \
+            _mm512_storeu_ps(row + 16, _mm512_mul_ps((v1), valpha)); \
+        } else if (beta == 1.0f) { \
+            _mm512_storeu_ps(row + 0,  _mm512_fmadd_ps((v0), valpha, _mm512_loadu_ps(row + 0))); \
+            _mm512_storeu_ps(row + 16, _mm512_fmadd_ps((v1), valpha, _mm512_loadu_ps(row + 16))); \
+        } else { \
+            __m512 vbeta = _mm512_set1_ps(beta); \
+            _mm512_storeu_ps(row + 0,  _mm512_fmadd_ps((v0), valpha, _mm512_mul_ps(_mm512_loadu_ps(row + 0), vbeta))); \
+            _mm512_storeu_ps(row + 16, _mm512_fmadd_ps((v1), valpha, _mm512_mul_ps(_mm512_loadu_ps(row + 16), vbeta))); \
+        } \
+    } while (0)
+    RCRE_AVX512_BF16_ST(0, c00, c01); RCRE_AVX512_BF16_ST(1, c10, c11);
+    RCRE_AVX512_BF16_ST(2, c20, c21); RCRE_AVX512_BF16_ST(3, c30, c31);
+    RCRE_AVX512_BF16_ST(4, c40, c41); RCRE_AVX512_BF16_ST(5, c50, c51);
+    RCRE_AVX512_BF16_ST(6, c60, c61); RCRE_AVX512_BF16_ST(7, c70, c71);
+    #undef RCRE_AVX512_BF16_ST
+}
+
+RCRE_TARGET_AVX512_BF16
+void rcre_avx512_gemm_bf16_hw(size_t M, size_t N, size_t K, float alpha,
+                              const uint16_t* A, size_t lda,
+                              const uint16_t* B, size_t ldb,
+                              float beta, float* C, size_t ldc) {
+    if (M == 0 || N == 0) return;
+    if (K == 0 || alpha == 0.0f) {
+        rcre_blis_scale_c_f32(M, N, beta, C, ldc);
+        return;
+    }
+
+    enum { MC = 64, NC = 64, KC = 128 };
+    _Alignas(64) uint16_t packA[MC * KC];
+    _Alignas(64) uint16_t packB[KC * NC];
+    _Alignas(64) float c_tmp[8 * 32];
+
+    for (size_t jc = 0; jc < N; jc += NC) {
+        size_t nc = rcre_blis_min_sz(NC, N - jc);
+        for (size_t pc = 0; pc < K; pc += KC) {
+            size_t kc = rcre_blis_min_sz(KC, K - pc);
+            size_t kc2 = (kc + 1U) & ~(size_t)1U;
+            float beta_cur = (pc == 0) ? beta : 1.0f;
+
+            for (size_t jr = 0; jr < nc; jr += 32) {
+                size_t nr = rcre_blis_min_sz(32, nc - jr);
+                uint16_t* dst = packB + jr * kc2;
+                for (size_t k = 0; k < kc2; k += 2) {
+                    uint16_t* blk = dst + k * 32;
+                    for (size_t c = 0; c < 32; ++c) {
+                        size_t j_idx = jc + jr + c;
+                        blk[c * 2 + 0] = (c < nr && k < kc) ? B[(pc + k) * ldb + j_idx] : 0U;
+                        blk[c * 2 + 1] = (c < nr && (k + 1) < kc) ? B[(pc + k + 1) * ldb + j_idx] : 0U;
+                    }
+                }
+            }
+
+            for (size_t ic = 0; ic < M; ic += MC) {
+                size_t mc = rcre_blis_min_sz(MC, M - ic);
+                for (size_t ir = 0; ir < mc; ir += 8) {
+                    size_t mr = rcre_blis_min_sz(8, mc - ir);
+                    uint16_t* dst = packA + ir * kc2;
+                    for (size_t k = 0; k < kc2; k += 2) {
+                        uint16_t* blk = dst + k * 8;
+                        for (size_t r = 0; r < 8; ++r) {
+                            size_t i_idx = ic + ir + r;
+                            blk[r * 2 + 0] = (r < mr && k < kc) ? A[i_idx * lda + (pc + k)] : 0U;
+                            blk[r * 2 + 1] = (r < mr && (k + 1) < kc) ? A[i_idx * lda + (pc + k + 1)] : 0U;
+                        }
+                    }
+                }
+
+                for (size_t jr = 0; jr < nc; jr += 32) {
+                    size_t nr = rcre_blis_min_sz(32, nc - jr);
+                    for (size_t ir = 0; ir < mc; ir += 8) {
+                        size_t mr = rcre_blis_min_sz(8, mc - ir);
+                        float* ct = C + (ic + ir) * ldc + (jc + jr);
+                        if (mr == 8 && nr == 32) {
+                            avx512_gemm_bf16_hw_ukernel_8x32(kc2, alpha, packA + ir * kc2, packB + jr * kc2, beta_cur, ct, ldc);
+                        } else {
+                            avx512_gemm_bf16_hw_ukernel_8x32(kc2, alpha, packA + ir * kc2, packB + jr * kc2, 0.0f, c_tmp, 32);
+                            if (beta_cur == 0.0f) {
+                                for (size_t r = 0; r < mr; ++r)
+                                    for (size_t c = 0; c < nr; ++c)
+                                        ct[r * ldc + c] = c_tmp[r * 32 + c];
+                            } else if (beta_cur == 1.0f) {
+                                for (size_t r = 0; r < mr; ++r)
+                                    for (size_t c = 0; c < nr; ++c)
+                                        ct[r * ldc + c] += c_tmp[r * 32 + c];
+                            } else {
+                                for (size_t r = 0; r < mr; ++r)
+                                    for (size_t c = 0; c < nr; ++c)
+                                        ct[r * ldc + c] = beta_cur * ct[r * ldc + c] + c_tmp[r * 32 + c];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+#undef RCRE_TARGET_AVX512_BF16
+#else
+void rcre_avx512_gemm_bf16_hw(size_t M, size_t N, size_t K, float alpha,
+                              const uint16_t* A, size_t lda,
+                              const uint16_t* B, size_t ldb,
+                              float beta, float* C, size_t ldc) {
+    rcre_avx512_gemm_bf16(M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+}
 #endif
 
 #endif /* (__x86_64__ || _M_X64) && AVX512F-capable compiler */
@@ -11070,6 +15085,19 @@ void rcre_wasm_gemm_f32(size_t M, size_t N, size_t K, float alpha,
             }
         }
     }
+}
+
+void rcre_wasm_gemm_f32_ex(bool transA, bool transB,
+                           size_t M, size_t N, size_t K, float alpha,
+                           const float* A, size_t lda,
+                           const float* B, size_t ldb,
+                           float beta, float* C, size_t ldc,
+                           RCRE_Arena* scratch) {
+    if (!transA && !transB) {
+        rcre_wasm_gemm_f32(M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+        return;
+    }
+    rcre_scalar_gemm_f32_ex(transA, transB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, scratch);
 }
 
 void rcre_wasm_rgb_to_gray_u8(const uint8_t* rgb, uint8_t* gray, size_t num_pixels) {
@@ -11334,12 +15362,14 @@ void rcre_wasm_ascii_to_upper(const uint8_t* src, uint8_t* dst, size_t len) {
 #include <sys/sysctl.h>
 #elif defined(__linux__) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__))
 #include <cpuid.h>
+#elif defined(__linux__) && defined(__aarch64__) && !defined(RCRE_FREESTANDING)
+#include <sys/auxv.h>
 #endif
 
 static atomic_bool s_probed = false;
 static uint32_t s_features = 0;
 static char s_brand[128] = "Unknown CPU";
-static RCRE_CpuTopology s_topology = { 1, 1, 0, 1, 0 };
+static RCRE_CpuTopology s_topology = { 1, 1, 0, 1, 0, 32768, 262144, 0, 64 };
 
 static uint32_t probe_env_positive_u32(const char* name) {
     const char* v = getenv(name);
@@ -11350,7 +15380,85 @@ static uint32_t probe_env_positive_u32(const char* name) {
     return (uint32_t)parsed;
 }
 
-#if defined(__linux__)
+#if defined(__linux__) && !defined(RCRE_FREESTANDING)
+static uint32_t probe_parse_cache_bytes(const char* text) {
+    if (!text || text[0] == '\0') return 0;
+    char* end = nullptr;
+    unsigned long long val = strtoull(text, &end, 10);
+    if (end == text || val == 0) return 0;
+    if (*end == 'K' || *end == 'k') val *= 1024ULL;
+    else if (*end == 'M' || *end == 'm') val *= 1024ULL * 1024ULL;
+    else if (*end == 'G' || *end == 'g') val *= 1024ULL * 1024ULL * 1024ULL;
+    if (val > 0xFFFFFFFFULL) return 0xFFFFFFFFU;
+    return (uint32_t)val;
+}
+
+static bool probe_read_small_file(const char* path, char* buf, size_t cap) {
+    FILE* f = fopen(path, "r");
+    if (!f) return false;
+    bool ok = (fgets(buf, (int)cap, f) != nullptr);
+    fclose(f);
+    if (ok) {
+        size_t n = strlen(buf);
+        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) {
+            buf[--n] = '\0';
+        }
+    }
+    return ok;
+}
+
+static void probe_linux_caches(uint32_t* l1d, uint32_t* l2, uint32_t* l3, uint32_t* line) {
+    for (int idx = 0; idx < 8; ++idx) {
+        char path[128];
+        char buf[64];
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu0/cache/index%d/level", idx);
+        if (!probe_read_small_file(path, buf, sizeof(buf))) break;
+        int level = atoi(buf);
+
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu0/cache/index%d/type", idx);
+        if (!probe_read_small_file(path, buf, sizeof(buf))) continue;
+        if (strcmp(buf, "Instruction") == 0) continue;
+
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu0/cache/index%d/size", idx);
+        uint32_t sz = probe_read_small_file(path, buf, sizeof(buf))
+                    ? probe_parse_cache_bytes(buf) : 0;
+
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu0/cache/index%d/coherency_line_size", idx);
+        uint32_t cl = probe_read_small_file(path, buf, sizeof(buf))
+                    ? (uint32_t)strtoul(buf, nullptr, 10) : 0;
+
+        if (level == 1 && sz > 0) *l1d = sz;
+        else if (level == 2 && sz > 0) *l2 = sz;
+        else if (level == 3 && sz > 0) *l3 = sz;
+        if (level == 1 && cl >= 32 && cl <= 256) *line = cl;
+    }
+
+#ifdef _SC_LEVEL1_DCACHE_SIZE
+    if (*l1d == 0) {
+        long v = sysconf(_SC_LEVEL1_DCACHE_SIZE);
+        if (v > 0) *l1d = (uint32_t)v;
+    }
+#endif
+#ifdef _SC_LEVEL2_CACHE_SIZE
+    if (*l2 == 0) {
+        long v = sysconf(_SC_LEVEL2_CACHE_SIZE);
+        if (v > 0) *l2 = (uint32_t)v;
+    }
+#endif
+#ifdef _SC_LEVEL3_CACHE_SIZE
+    if (*l3 == 0) {
+        long v = sysconf(_SC_LEVEL3_CACHE_SIZE);
+        if (v > 0) *l3 = (uint32_t)v;
+    }
+#endif
+#ifdef _SC_LEVEL1_DCACHE_LINESIZE
+    if (*line == 0) {
+        long v = sysconf(_SC_LEVEL1_DCACHE_LINESIZE);
+        if (v >= 32 && v <= 256) *line = (uint32_t)v;
+    }
+#endif
+}
+
 static uint32_t probe_linux_cgroup_quota_cores(uint32_t host_cores) {
     /* cgroup v2: /sys/fs/cgroup/cpu.max format: "<quota_us> <period_us>" or "max 100000" */
     FILE* f = fopen("/sys/fs/cgroup/cpu.max", "r");
@@ -11386,6 +15494,11 @@ static void probe_topology(void) {
     uint32_t quota = logical;
     uint64_t ram_bytes = 0;
 
+    uint32_t l1d_bytes = 0;
+    uint32_t l2_bytes = 0;
+    uint32_t l3_bytes = 0;
+    uint32_t line_bytes = 0;
+
 #if defined(__APPLE__)
     int p_val = 0, e_val = 0;
     size_t sz_p = sizeof(p_val), sz_e = sizeof(e_val);
@@ -11400,14 +15513,46 @@ static void probe_topology(void) {
     if (sysctlbyname("hw.memsize", &mem64, &sz_mem, nullptr, 0) == 0) {
         ram_bytes = mem64;
     }
-#elif defined(__linux__)
+    uint64_t cval = 0;
+    size_t sz_c = sizeof(cval);
+    if (sysctlbyname("hw.perflevel0.l1dcachesize", &cval, &sz_c, nullptr, 0) == 0 && cval > 0) {
+        l1d_bytes = (uint32_t)cval;
+    } else {
+        cval = 0; sz_c = sizeof(cval);
+        if (sysctlbyname("hw.l1dcachesize", &cval, &sz_c, nullptr, 0) == 0 && cval > 0) {
+            l1d_bytes = (uint32_t)cval;
+        }
+    }
+    cval = 0; sz_c = sizeof(cval);
+    if (sysctlbyname("hw.perflevel0.l2cachesize", &cval, &sz_c, nullptr, 0) == 0 && cval > 0) {
+        l2_bytes = (uint32_t)cval;
+    } else {
+        cval = 0; sz_c = sizeof(cval);
+        if (sysctlbyname("hw.l2cachesize", &cval, &sz_c, nullptr, 0) == 0 && cval > 0) {
+            l2_bytes = (uint32_t)cval;
+        }
+    }
+    cval = 0; sz_c = sizeof(cval);
+    if (sysctlbyname("hw.l3cachesize", &cval, &sz_c, nullptr, 0) == 0 && cval > 0) {
+        l3_bytes = (uint32_t)cval;
+    }
+    cval = 0; sz_c = sizeof(cval);
+    if (sysctlbyname("hw.cachelinesize", &cval, &sz_c, nullptr, 0) == 0 && cval >= 32 && cval <= 256) {
+        line_bytes = (uint32_t)cval;
+    }
+#elif defined(__linux__) && !defined(RCRE_FREESTANDING)
     quota = probe_linux_cgroup_quota_cores(logical);
     long pages = sysconf(_SC_PHYS_PAGES);
     long page_sz = sysconf(_SC_PAGESIZE);
     if (pages > 0 && page_sz > 0) {
         ram_bytes = (uint64_t)pages * (uint64_t)page_sz;
     }
+    probe_linux_caches(&l1d_bytes, &l2_bytes, &l3_bytes, &line_bytes);
 #endif
+
+    if (l1d_bytes == 0) l1d_bytes = 32768U;
+    if (l2_bytes == 0)  l2_bytes  = 262144U;
+    if (line_bytes == 0) line_bytes = 64U;
 
     /* Respect HPC scheduler per-allocation limits if narrower than cgroup/host */
     uint32_t slurm_cpus = probe_env_positive_u32("SLURM_CPUS_ON_NODE");
@@ -11423,6 +15568,10 @@ static void probe_topology(void) {
     s_topology.eff_cores             = eff;
     s_topology.effective_quota_cores = (quota > 0) ? quota : 1;
     s_topology.total_ram_bytes       = ram_bytes;
+    s_topology.l1d_bytes             = l1d_bytes;
+    s_topology.l2_bytes              = l2_bytes;
+    s_topology.l3_bytes              = l3_bytes;
+    s_topology.cache_line_bytes      = line_bytes;
 }
 
 static void probe_cpu(void) {
@@ -11434,8 +15583,58 @@ static void probe_cpu(void) {
 #if defined(__ARM_FEATURE_DOTPROD)
     feats |= RCRE_CPU_FEAT_ARM_DOTPROD;
 #endif
+#if defined(__ARM_FEATURE_BF16)
+    feats |= RCRE_CPU_FEAT_ARM_BF16;
+#endif
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+    feats |= RCRE_CPU_FEAT_ARM_I8MM;
+#endif
 #if defined(__ARM_FEATURE_SVE2)
     feats |= RCRE_CPU_FEAT_ARM_SVE2;
+#endif
+
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+    {
+        int val = 0;
+        size_t sz = sizeof(val);
+        if (sysctlbyname("hw.optional.arm.FEAT_DotProd", &val, &sz, nullptr, 0) == 0 && val) {
+            feats |= RCRE_CPU_FEAT_ARM_DOTPROD;
+        }
+        val = 0; sz = sizeof(val);
+        if (sysctlbyname("hw.optional.arm.FEAT_BF16", &val, &sz, nullptr, 0) == 0 && val) {
+            feats |= RCRE_CPU_FEAT_ARM_BF16;
+        }
+        val = 0; sz = sizeof(val);
+        if (sysctlbyname("hw.optional.arm.FEAT_I8MM", &val, &sz, nullptr, 0) == 0 && val) {
+            feats |= RCRE_CPU_FEAT_ARM_I8MM;
+        }
+    }
+#elif defined(__linux__) && defined(__aarch64__) && !defined(RCRE_FREESTANDING)
+    {
+        #ifndef HWCAP_ASIMDDP
+        #define RCRE_HWCAP_ASIMDDP (1UL << 20)
+        #else
+        #define RCRE_HWCAP_ASIMDDP HWCAP_ASIMDDP
+        #endif
+        #ifndef HWCAP2_I8MM
+        #define RCRE_HWCAP2_I8MM (1UL << 13)
+        #else
+        #define RCRE_HWCAP2_I8MM HWCAP2_I8MM
+        #endif
+        #ifndef HWCAP2_BF16
+        #define RCRE_HWCAP2_BF16 (1UL << 14)
+        #else
+        #define RCRE_HWCAP2_BF16 HWCAP2_BF16
+        #endif
+        unsigned long hwcap = getauxval(AT_HWCAP);
+        unsigned long hwcap2 = getauxval(AT_HWCAP2);
+        if (hwcap & RCRE_HWCAP_ASIMDDP) feats |= RCRE_CPU_FEAT_ARM_DOTPROD;
+        if (hwcap2 & RCRE_HWCAP2_BF16)  feats |= RCRE_CPU_FEAT_ARM_BF16;
+        if (hwcap2 & RCRE_HWCAP2_I8MM)  feats |= RCRE_CPU_FEAT_ARM_I8MM;
+        #undef RCRE_HWCAP_ASIMDDP
+        #undef RCRE_HWCAP2_I8MM
+        #undef RCRE_HWCAP2_BF16
+    }
 #endif
 
 #if defined(__wasm_simd128__)
@@ -11456,11 +15655,17 @@ static void probe_cpu(void) {
         }
     }
     if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
+        unsigned int max_leaf7 = eax;
         if (ebx & (1 << 5)) {
             feats |= RCRE_CPU_FEAT_AVX2;
         }
         if (ebx & (1 << 16)) {
             feats |= RCRE_CPU_FEAT_AVX512F;
+        }
+        if (max_leaf7 >= 1 && __get_cpuid_count(7, 1, &eax, &ebx, &ecx, &edx)) {
+            if (eax & (1 << 5)) {
+                feats |= RCRE_CPU_FEAT_AVX512_BF16;
+            }
         }
     }
 
@@ -11593,7 +15798,10 @@ RCRE_HalDispatch rcre_hal = {
     .utf8_validate   = rcre_scalar_utf8_validate,
     .find_substr     = rcre_scalar_find_substr,
     .ascii_to_lower  = rcre_scalar_ascii_to_lower,
-    .ascii_to_upper  = rcre_scalar_ascii_to_upper
+    .ascii_to_upper  = rcre_scalar_ascii_to_upper,
+    /* BLIS-style packed & transposed GEMM extensions */
+    .gemm_f32_ex     = rcre_scalar_gemm_f32_ex,
+    .gemm_f64_ex     = rcre_scalar_gemm_f64_ex
 };
 
 /*
@@ -11616,8 +15824,32 @@ static void rcre_hal_select_backend(void) {
         rcre_hal.gemv_f32       = rcre_neon_gemv_f32;
         rcre_hal.dot_f32        = rcre_neon_dot_f32;
         rcre_hal.dot_i8         = rcre_neon_dot_i8;
-        rcre_hal.gemm_i8        = rcre_neon_gemm_i8;
-        rcre_hal.gemm_bf16      = rcre_scalar_gemm_bf16;
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_MATMUL_INT8) || defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 10))
+        if (feats & RCRE_CPU_FEAT_ARM_I8MM) {
+            rcre_hal.gemm_i8    = rcre_neon_gemm_i8_i8mm;
+        } else
+#endif
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_DOTPROD) || defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 9))
+        if (feats & RCRE_CPU_FEAT_ARM_DOTPROD) {
+            rcre_hal.gemm_i8    = rcre_neon_gemm_i8_sdot;
+        } else
+#endif
+        {
+            rcre_hal.gemm_i8    = rcre_neon_gemm_i8;
+        }
+/* On Apple Silicon (M-series), NEON vbfmmlaq_f32 tops out at ~63 GF/s
+ * while NEON BF16->F32 widening into the 8x12 FMLA micro-kernel sustains
+ * >104 GF/s. Non-Apple ARMv8.6+ servers (e.g. Graviton 3/4) use BFMMLA. */
+#if !defined(__APPLE__) && defined(__aarch64__) && (defined(__ARM_FEATURE_BF16) || defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 10))
+        if (feats & RCRE_CPU_FEAT_ARM_BF16) {
+            rcre_hal.gemm_bf16  = rcre_neon_gemm_bf16_bfmmla;
+        } else
+#endif
+        {
+            rcre_hal.gemm_bf16  = rcre_neon_gemm_bf16;
+        }
+        rcre_hal.gemm_f32_ex    = rcre_neon_gemm_f32_ex;
+        rcre_hal.gemm_f64_ex    = rcre_neon_gemm_f64_ex;
         rcre_hal.axpy_f32       = rcre_neon_axpy_f32;
         rcre_hal.rgb_to_gray_u8 = rcre_neon_rgb_to_gray_u8;
         rcre_hal.find_byte      = rcre_neon_find_byte;
@@ -11649,7 +15881,11 @@ static void rcre_hal_select_backend(void) {
         rcre_hal.dot_f32        = rcre_avx512_dot_f32;
         rcre_hal.dot_i8         = rcre_avx2_dot_i8;
         rcre_hal.gemm_i8        = rcre_avx2_gemm_i8;
-        rcre_hal.gemm_bf16      = rcre_scalar_gemm_bf16;
+        rcre_hal.gemm_bf16      = (feats & RCRE_CPU_FEAT_AVX512_BF16)
+                                    ? rcre_avx512_gemm_bf16_hw
+                                    : rcre_avx512_gemm_bf16;
+        rcre_hal.gemm_f32_ex    = rcre_avx512_gemm_f32_ex;
+        rcre_hal.gemm_f64_ex    = rcre_avx512_gemm_f64_ex;
         rcre_hal.axpy_f32       = rcre_avx512_axpy_f32;
         rcre_hal.rgb_to_gray_u8 = rcre_avx2_rgb_to_gray_u8;
         rcre_hal.find_byte      = rcre_avx2_find_byte;
@@ -11679,7 +15915,9 @@ static void rcre_hal_select_backend(void) {
         rcre_hal.dot_f32        = rcre_avx2_dot_f32;
         rcre_hal.dot_i8         = rcre_avx2_dot_i8;
         rcre_hal.gemm_i8        = rcre_avx2_gemm_i8;
-        rcre_hal.gemm_bf16      = rcre_scalar_gemm_bf16;
+        rcre_hal.gemm_bf16      = rcre_avx2_gemm_bf16;
+        rcre_hal.gemm_f32_ex    = rcre_avx2_gemm_f32_ex;
+        rcre_hal.gemm_f64_ex    = rcre_avx2_gemm_f64_ex;
         rcre_hal.axpy_f32       = rcre_avx2_axpy_f32;
         rcre_hal.rgb_to_gray_u8 = rcre_avx2_rgb_to_gray_u8;
         rcre_hal.find_byte      = rcre_avx2_find_byte;
@@ -11710,6 +15948,8 @@ static void rcre_hal_select_backend(void) {
         rcre_hal.dot_i8         = rcre_scalar_dot_i8;
         rcre_hal.gemm_i8        = rcre_scalar_gemm_i8;
         rcre_hal.gemm_bf16      = rcre_scalar_gemm_bf16;
+        rcre_hal.gemm_f32_ex    = rcre_wasm_gemm_f32_ex;
+        rcre_hal.gemm_f64_ex    = rcre_scalar_gemm_f64_ex;
         rcre_hal.axpy_f32       = rcre_wasm_axpy_f32;
         rcre_hal.rgb_to_gray_u8 = rcre_wasm_rgb_to_gray_u8;
         rcre_hal.find_byte      = rcre_wasm_find_byte;
@@ -11738,6 +15978,8 @@ static void rcre_hal_select_backend(void) {
     rcre_hal.find_substr    = rcre_scalar_find_substr;
     rcre_hal.ascii_to_lower = rcre_scalar_ascii_to_lower;
     rcre_hal.ascii_to_upper = rcre_scalar_ascii_to_upper;
+    rcre_hal.gemm_f32_ex    = rcre_scalar_gemm_f32_ex;
+    rcre_hal.gemm_f64_ex    = rcre_scalar_gemm_f64_ex;
 }
 
 void rcre_hal_init(void) {
@@ -11764,21 +16006,38 @@ typedef struct {
     const float* A; size_t lda;
     const float* B; size_t ldb;
     float* C;       size_t ldc;
-    size_t rows_per_task;
+    size_t tile_align;
+    size_t base_blocks;
+    size_t rem_blocks;
+    bool   split_m;
 } RCRE_GemmMTCtx;
 
 static void rcre_hal_gemm_mt_worker(void* arg, size_t task_id) {
     RCRE_GemmMTCtx* ctx = (RCRE_GemmMTCtx*)arg;
-    size_t r0 = task_id * ctx->rows_per_task;
-    if (r0 >= ctx->M) return;
-    size_t r1 = r0 + ctx->rows_per_task;
-    if (r1 > ctx->M) r1 = ctx->M;
-    rcre_hal.gemm_f32(r1 - r0, ctx->N, ctx->K,
-                      ctx->alpha,
-                      ctx->A + r0 * ctx->lda, ctx->lda,
-                      ctx->B, ctx->ldb,
-                      ctx->beta,
-                      ctx->C + r0 * ctx->ldc, ctx->ldc);
+    size_t b0 = task_id * ctx->base_blocks + (task_id < ctx->rem_blocks ? task_id : ctx->rem_blocks);
+    size_t nb = ctx->base_blocks + (task_id < ctx->rem_blocks ? 1U : 0U);
+    size_t s0 = b0 * ctx->tile_align;
+    size_t s1 = s0 + nb * ctx->tile_align;
+
+    if (ctx->split_m) {
+        if (s0 >= ctx->M) return;
+        if (s1 > ctx->M) s1 = ctx->M;
+        rcre_hal.gemm_f32(s1 - s0, ctx->N, ctx->K,
+                          ctx->alpha,
+                          ctx->A + s0 * ctx->lda, ctx->lda,
+                          ctx->B, ctx->ldb,
+                          ctx->beta,
+                          ctx->C + s0 * ctx->ldc, ctx->ldc);
+    } else {
+        if (s0 >= ctx->N) return;
+        if (s1 > ctx->N) s1 = ctx->N;
+        rcre_hal.gemm_f32(ctx->M, s1 - s0, ctx->K,
+                          ctx->alpha,
+                          ctx->A, ctx->lda,
+                          ctx->B + s0, ctx->ldb,
+                          ctx->beta,
+                          ctx->C + s0, ctx->ldc);
+    }
 }
 
 void rcre_hal_gemm_f32_mt(RCRE_ThreadPool* pool,
@@ -11786,21 +16045,37 @@ void rcre_hal_gemm_f32_mt(RCRE_ThreadPool* pool,
                           const float* A, size_t lda,
                           const float* B, size_t ldb,
                           float beta, float* C, size_t ldc) {
-    if (!pool || M < 16 || (M * N * K) < 16384) {
+    size_t workers = rcre_threadpool_worker_count(pool);
+    bool is_small = (M < 16384U && N < 16384U && K < 16384U &&
+                     (uint64_t)M * (uint64_t)N < 16384ULL &&
+                     ((uint64_t)M * (uint64_t)N) * (uint64_t)K < 16384ULL);
+    if (!pool || workers <= 1U || M == 0 || N == 0 || K == 0 || is_small) {
         rcre_hal.gemm_f32(M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
         return;
     }
-    size_t num_tasks = 16;
-    if (num_tasks > M / 4) num_tasks = M / 4;
-    if (num_tasks < 2) {
+
+    bool split_m = (M >= N);
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const size_t nr_align = 12U;
+#else
+    const size_t nr_align = 16U;
+#endif
+    size_t tile_align = split_m ? 8U : nr_align;
+    size_t axis_len = split_m ? M : N;
+    size_t total_blocks = (axis_len + tile_align - 1U) / tile_align;
+    size_t num_tasks = (workers < total_blocks) ? workers : total_blocks;
+    if (num_tasks < 2U) {
         rcre_hal.gemm_f32(M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
         return;
     }
-    size_t rows_per_task = (M + num_tasks - 1) / num_tasks;
+
     RCRE_GemmMTCtx ctx = {
         .M = M, .N = N, .K = K, .alpha = alpha, .beta = beta,
         .A = A, .lda = lda, .B = B, .ldb = ldb, .C = C, .ldc = ldc,
-        .rows_per_task = rows_per_task
+        .tile_align = tile_align,
+        .base_blocks = total_blocks / num_tasks,
+        .rem_blocks = total_blocks % num_tasks,
+        .split_m = split_m
     };
     rcre_threadpool_parallel_for(pool, num_tasks, rcre_hal_gemm_mt_worker, &ctx);
 }
@@ -14608,34 +18883,21 @@ void rcre_linalg_gemm_blocked_f64(size_t M, size_t N, size_t K, double alpha,
                                   const double* A, size_t lda, const double* B, size_t ldb,
                                   double beta, double* C, size_t ldc) {
     if (M == 0 || N == 0) return;
-    /* K == 0: C = beta*C only */
-    if (K == 0) {
-        for (size_t i = 0; i < M; ++i)
-            for (size_t j = 0; j < N; ++j)
-                C[i * ldc + j] *= beta;
-        return;
-    }
-    const size_t BM = 64, BN = 64, BK = 64;
+    rcre_hal.gemm_f64(M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+}
 
-    for (size_t i0 = 0; i0 < M; i0 += BM) {
-        const size_t im = (i0 + BM < M) ? BM : M - i0;
-        for (size_t k0 = 0; k0 < K; k0 += BK) {
-            const size_t kk = (k0 + BK < K) ? BK : K - k0;
-            const double* a_panel = A + i0 * lda + k0;
-            /* alpha multiplies every panel (alpha*sum_k A_k B_k);
-             * beta applies only to the first panel (preserves beta*C0). */
-            const double panel_beta = (k0 == 0) ? beta : 1.0;
-            for (size_t j0 = 0; j0 < N; j0 += BN) {
-                const size_t jm = (j0 + BN < N) ? BN : N - j0;
-                /* C(i0:i0+im, j0:j0+jm) += A_panel @ B(k0:k0+kk, j0:j0+jm) */
-                rcre_hal.gemm_f64(im, jm, kk, alpha,
-                                  a_panel, lda,
-                                  B + k0 * ldb + j0, ldb,
-                                  panel_beta,
-                                  C + i0 * ldc + j0, ldc);
-            }
-        }
-    }
+void rcre_linalg_gemm_f32_ex(bool transA, bool transB,
+                             size_t M, size_t N, size_t K, float alpha,
+                             const float* A, size_t lda, const float* B, size_t ldb,
+                             float beta, float* C, size_t ldc, RCRE_Arena* scratch) {
+    rcre_hal.gemm_f32_ex(transA, transB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, scratch);
+}
+
+void rcre_linalg_gemm_f64_ex(bool transA, bool transB,
+                             size_t M, size_t N, size_t K, double alpha,
+                             const double* A, size_t lda, const double* B, size_t ldb,
+                             double beta, double* C, size_t ldc, RCRE_Arena* scratch) {
+    rcre_hal.gemm_f64_ex(transA, transB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, scratch);
 }
 
 /*
@@ -15467,18 +19729,40 @@ static void fft_rec(double* re, double* im, size_t n, int invert) {
         }
     }
 
-    /* 2. X_k = sum_d W_n^{d k} F_d(k mod q) */
-    for (size_t k = 0; k < n; ++k) {
-        double sr = 0.0, si = 0.0;
-        const size_t m = k % q;
-        for (size_t d = 0; d < p; ++d) {
+    /* 2. Recombine residue DFTs: X_k = sum_d W_n^{d k} F_d(k mod q) */
+    if (p == 2) {
+        for (size_t m = 0; m < q; ++m) {
             double wr, wi;
-            fft_w(&wr, &wi, d * k, n, invert);
-            sr += wr * f_re[d * q + m] - wi * f_im[d * q + m];
-            si += wr * f_im[d * q + m] + wi * f_re[d * q + m];
+            fft_w(&wr, &wi, m, n, invert);
+            const double f0r = f_re[m],     f0i = f_im[m];
+            const double f1r = f_re[q + m], f1i = f_im[q + m];
+            const double tr = wr * f1r - wi * f1i;
+            const double ti = wr * f1i + wi * f1r;
+            re[m]     = f0r + tr;
+            im[m]     = f0i + ti;
+            re[m + q] = f0r - tr;
+            im[m + q] = f0i - ti;
         }
-        re[k] = sr;
-        im[k] = si;
+    } else {
+        for (size_t k = 0; k < n; ++k) {
+            const size_t m = k % q;
+            double sr = f_re[m], si = f_im[m];
+            double w1r, w1i;
+            fft_w(&w1r, &w1i, k, n, invert);
+            double wr = w1r, wi = w1i;
+            for (size_t d = 1; d < p; ++d) {
+                const double fr = f_re[d * q + m], fi = f_im[d * q + m];
+                sr += wr * fr - wi * fi;
+                si += wr * fi + wi * fr;
+                if (d + 1 < p) {
+                    const double nwr = wr * w1r - wi * w1i;
+                    const double nwi = wr * w1i + wi * w1r;
+                    wr = nwr; wi = nwi;
+                }
+            }
+            re[k] = sr;
+            im[k] = si;
+        }
     }
     free(f_re); free(f_im); free(buf_r); free(buf_i);
 }
@@ -15495,6 +19779,8 @@ static void fft_bluestein(double* re, double* im, size_t n, int invert) {
     double* aim = (double*)calloc(N, sizeof(double));
     double* bre = (double*)calloc(N, sizeof(double));
     double* bim = (double*)calloc(N, sizeof(double));
+    double* ch_re = (double*)malloc(n * sizeof(double));
+    double* ch_im = (double*)malloc(n * sizeof(double));
 
     /* a' side chirp c_j and b' side conjugate chirp — exact modular
      * phase (see fft_chirp). The Bluestein identity x_m = W^{m^2/2}
@@ -15502,6 +19788,8 @@ static void fft_bluestein(double* re, double* im, size_t n, int invert) {
     for (size_t j = 0; j < n; ++j) {
         double cr, ci;
         fft_chirp(&cr, &ci, j, n, invert);
+        ch_re[j] = cr;
+        ch_im[j] = ci;
         are[j] = re[j] * cr - im[j] * ci;
         aim[j] = re[j] * ci + im[j] * cr;
         /* conjugate chirp: negate the imaginary part */
@@ -15528,14 +19816,14 @@ static void fft_bluestein(double* re, double* im, size_t n, int invert) {
     fft_pow2_core(are, aim, N, !invert);
 
     /* apply the final chirp and the 1/N' convolution scale */
+    const double inv_N = 1.0 / (double)N;
     for (size_t j = 0; j < n; ++j) {
-        double cr, ci;
-        fft_chirp(&cr, &ci, j, n, invert);
-        const double yr = are[j] / (double)N, yi = aim[j] / (double)N;
+        const double cr = ch_re[j], ci = ch_im[j];
+        const double yr = are[j] * inv_N, yi = aim[j] * inv_N;
         re[j] = yr * cr - yi * ci;
         im[j] = yr * ci + yi * cr;
     }
-    free(are); free(aim); free(bre); free(bim);
+    free(are); free(aim); free(bre); free(bim); free(ch_re); free(ch_im);
 }
 
 /* ---- power-of-two fast path (H9, 2.6.0: the bar-gated table cache) ------ */
@@ -15570,18 +19858,29 @@ static void fft_pow2_core(double* re, double* im, size_t n, int invert) {
             im[j] = ti;
         }
     }
-    /* stages m = 2, 4, ..., n; per-stage table of m/2 twiddles
-     * W_m^t = exp(sign * 2 pi i t / m) */
+    /* Precompute n/2 twiddles once: W_n^t = exp(sign * 2 pi i t / n).
+     * Stage m uses stride step = n / m so W_m^t = W_n^{t * step}. */
+    const size_t n2 = n >> 1;
+    double* tw_re = (double*)malloc(n2 * sizeof(double));
+    double* tw_im = (double*)malloc(n2 * sizeof(double));
+    if (!tw_re || !tw_im) { free(tw_re); free(tw_im); return; }
     const double sgn = invert ? 1.0 : -1.0;
+    const double ang_base = sgn * 2.0 * M_PI / (double)n;
+    for (size_t t = 0; t < n2; ++t) {
+        const double ang = ang_base * (double)t;
+        tw_re[t] = cos(ang);
+        tw_im[t] = sin(ang);
+    }
     for (size_t m = 2; m <= n; m <<= 1) {
         const size_t half = m >> 1;
-        const double ang_step = sgn * 2.0 * M_PI / (double)m;
+        const size_t step = n / m;
         for (size_t k2 = 0; k2 < n; k2 += m) {
             for (size_t t = 0; t < half; ++t) {
-                const double wr = cos(ang_step * (double)t);
-                const double wi = sin(ang_step * (double)t);
-                const size_t a = (size_t)(k2 + t);
-                const size_t b = (size_t)(k2 + t + half);
+                const size_t tw_idx = t * step;
+                const double wr = tw_re[tw_idx];
+                const double wi = tw_im[tw_idx];
+                const size_t a = k2 + t;
+                const size_t b = a + half;
                 const double br = re[b], bi = im[b];
                 const double xr = wr * br - wi * bi;
                 const double xi = wr * bi + wi * br;
@@ -15592,6 +19891,8 @@ static void fft_pow2_core(double* re, double* im, size_t n, int invert) {
             }
         }
     }
+    free(tw_re);
+    free(tw_im);
 }
 
 RCRE_NODISCARD int rcre_fft_pow2_f64(double* re, double* im, size_t n,
@@ -16008,175 +20309,80 @@ static int sytrd_f64(double* A, size_t lda, size_t n, double* d, double* e,
 }
 
 /**
- * @brief Wilkinson-shift implicit QL iteration on a tridiagonal
- * (d, e in/out, length n; e[n-1] unused).
+ * @brief Wilkinson-shift implicit QL bulge-chasing iteration on a
+ * symmetric tridiagonal matrix (d, e in/out, length n; e[n-1] unused).
  *
- * Each sweep computes the exact implicit step T+ = Q^T T Q where
- * Q = G_l^T ... G_{na-2}^T is the Givens product from the QR of
- * M = T - mu*I (mu = the Wilkinson shift from the trailing 2x2).
+ * Standard EISPACK tql2 / LAPACK dsteqr algorithm:
+ *  - Zero scratch heap allocations (O(1) stack state).
+ *  - O(n^2) total work for eigenvalues, O(n^3) with eigenvectors.
+ *  - Overflow/underflow-safe Givens rotations via hypot().
+ *  - Exact similarity accumulation S <- S * G_i on row-major S (ldv)
+ *    seeded with sytrd's Householder Q so A*S = S*diag(w) on return.
  *
- * The Givens follow from the QR evolution of M. Key facts (verified
- * numerically): the z-value at step i is the sweep-START sub-diagonal
- * e[i] (rotations never touch rows below i+1), and the x-value
- * (the running M diagonal) has the closed form
- *   x_l     = d_l - mu
- *   x_{i+1} = -s_i*(c_{i-1}*e[i]) + c_i*(d[i+1] - mu),  c_{l-1} := 1
- * (the super-diagonal of M before G_i is c_{i-1}*e[i], the original).
- *
- * Q is formed densely per sweep (O(n^2)); the new tridiagonal is
- * computed directly as T+ = Q^T T Q using only Q's columns:
- *   d'_i = T_ii*(Q_ii^2 + Q_{i-1,i}^2 + Q_{i+1,i}^2)
- *          + 2*T_i,i+1*Q_ii*Q_{i+1,i} + 2*T_i-1,i*Q_ii*Q_{i-1,i}
- *   e'_i = T_ii*Q_ii*Q_i,i+1 + T_i+1,i+1*(Q_i+1,i*Q_i,i+1 +
- *          Q_i,i+1*Q_i+1,i+1) + T_i,i+1*(Q_ii*Q_i+1,i+1 +
- *          Q_i+1,i*Q_i,i+1) + T_i-1,i-1*Q_i-1,i*Q_i-1,i+1
- *          + T_i-1,i*(Q_i-1,i*Q_i,i+1 + Q_ii*Q_i-1,i+1)
- * (T tridiagonal; Q rows below l are untouched identity rows).
- * In exact arithmetic a Wilkinson-shift sweep deflates the bottom
- * element; the 30n+10 sweep budget per block is the standard bound.
- *
- * Eigenvectors: S (the running similarity, T = S^T A S) is updated
- * S <- S*Q per sweep (Q = G_l^T ... G_{na-2}^T with G_l^T leftmost,
- * applied to the columns in ASCENDING i). When all sweeps finish, T
- * is diagonal and S = S0*Q_1 ... Q_k is exactly the eigenvector
- * matrix in the original coordinates (A*S = S*diag(w)).
- *
- * -1 on non-convergence.
+ * Returns 0 on convergence, -1 if any eigenvalue exceeds 60 iterations.
  */
 static int steqr_f64(double* d, double* e, size_t n,
                      double* S, size_t ldv, int compute_vectors) {
+    if (n <= 1) return 0;
     const double EPS = 2.220446049250313e-16;
-    double* cA  = (double*)malloc(n * sizeof(double));
-    double* sA  = (double*)malloc(n * sizeof(double));
-    double* esnap = (double*)malloc((n > 1 ? n : 1) * sizeof(double));
-    double* Q   = (double*)malloc((n ? n : 1) * (n ? n : 1) * sizeof(double));
-    double* B   = (double*)malloc((n ? n : 1) * (n ? n : 1) * sizeof(double));
-    double* TP  = (double*)malloc((n ? n : 1) * (n ? n : 1) * sizeof(double));
-    double* nd  = (double*)malloc(n * sizeof(double));
-    double* ne  = (double*)malloc((n > 1 ? n : 1) * sizeof(double));
-    int ok = 1;
-    size_t na = n; /* active size (bottom na elements) */
-    const long budget = 30L * (long)n + 10;
-    while (na > 1) {
-        /* deflation scan from the bottom: e[idx] connects d[idx],
-         * d[idx+1]; the first (bottom) candidate is e[na-2]. */
-        size_t l = 0;
-        int found = 0;
-        for (size_t i = na - 1; i > 1; --i) {
-            const size_t idx = i - 1;
-            if (e[idx] == 0.0 ||
-                fabs(e[idx]) <= EPS * (fabs(d[idx]) + fabs(d[idx + 1]))) {
-                e[idx] = 0.0;
-                l = idx + 1; /* active block = [idx+1 .. na-1] */
-                found = 1;
-                break;
-            }
-        }
-        if (found && l == na - 1) break;
-        long iters = 0;
+    const int max_iter = 60;
+    e[n - 1] = 0.0;
+    for (size_t l = 0; l < n; ++l) {
+        int iter = 0;
         for (;;) {
-            if (++iters > budget) { ok = 0; break; }
-            /* exact Wilkinson shift: the trailing 2x2's eigenvalue
-             * closest to d[na-1] (stable form, no cancellation). */
-            const double delta = d[na - 1] - d[na - 2];
-            const double ev = e[na - 2];
-            double mu;
-            if (delta != 0.0) {
-                const double g = delta / 2.0 +
-                                  (delta > 0.0 ? 1.0 : -1.0) * hypot(delta / 2.0, ev);
-                mu = d[na - 1] + ev * ev / g;
-            } else {
-                mu = d[na - 1] + fabs(ev);
-            }
-            /* snapshot the sweep-start sub-diagonal (the z-values) */
-            for (size_t i = l; i + 1 < na; ++i) esnap[i] = e[i];
-            /* the Givens of the QR of M = T - mu I */
-            double x = d[l] - mu;
-            double c_prev = 1.0;
-            for (size_t i = l; i + 1 < na; ++i) {
-                const double z = esnap[i];
-                const double rho = hypot(x, z);
-                double c = 1.0, s = 0.0;
-                if (rho != 0.0) { c = x / rho; s = z / rho; }
-                cA[i] = c;
-                sA[i] = s;
-                /* next x: -s_i*(c_{i-1}*e[i]) + c_i*(d[i+1]-mu) */
-                x = -s * c_prev * esnap[i] + c * (d[i + 1] - mu);
-                c_prev = c;
-            }
-            /* Q = G_l^T ... G_{na-2}^T (G_l^T leftmost): start from
-             * the identity, apply G_i^T from the left in DECREASING
-             * i (G_{na-2}^T first, G_l^T last). */
-            for (size_t i = 0; i < n; ++i)
-                for (size_t j = 0; j < n; ++j)
-                    Q[i * n + j] = (i == j) ? 1.0 : 0.0;
-            for (long i = (long)na - 2; i >= (long)l; --i) {
-                const double c = cA[i], s = sA[i];
-                for (size_t j = 0; j < n; ++j) {
-                    const double a = Q[i * n + j];
-                    const double b = Q[(i + 1) * n + j];
-                    Q[i * n + j] = c * a - s * b;
-                    Q[(i + 1) * n + j] = s * a + c * b;
+            /* Find smallest m in [l, n-1] with negligible e[m]. */
+            size_t m = l;
+            while (m + 1 < n) {
+                const double dd = fabs(d[m]) + fabs(d[m + 1]);
+                if (fabs(e[m]) <= EPS * dd) {
+                    e[m] = 0.0;
+                    break;
                 }
+                ++m;
             }
-            /* T+ = Q^T T Q. Q's band grows with the number of Givens, so
-             * the column-local forms are invalid; compute exactly:
-             *   B  = Q^T T  (O(n^2): T tridiagonal, each B column is a
-             *          3-term sum over Q's columns)
-             *   T+ = B * Q  (dense gemm, O(n^3) per sweep)
-             * The result is tridiagonal in exact arithmetic (the bulge
-             * closes); take the diagonal and the symmetrized
-             * super-diagonal, discard the roundoff-level fill. */
-            /* Active-block restriction: Q's rows/columns outside
-             * [l, na) are exact identity rows (the Givens only touch
-             * rows l..na-1) and T is block-diagonal there (deflated
-             * e = 0), so the products over k outside [l, na) vanish.
-             * Cost per sweep: O(m^3) with m = na-l, shrinking as the
-             * eigenvalues deflate. */
-            const size_t m = na - l;
-            for (size_t i = l; i < na; ++i)
-                for (size_t j = l; j < na; ++j) {
-                    double a = 0.0;
-                    a += Q[j * n + i] * d[j];
-                    if (j + 1 < na) a += Q[(j + 1) * n + i] * e[j];
-                    if (j > l) a += Q[(j - 1) * n + i] * e[j - 1];
-                    B[i * n + j] = a;
+            if (m == l) break;
+            if (++iter > max_iter) return -1;
+            /* Wilkinson shift from leading 2x2 (d[l], e[l]; e[l], d[l+1]). */
+            double g = (d[l + 1] - d[l]) / (2.0 * e[l]);
+            double r = hypot(g, 1.0);
+            g = d[m] - d[l] + e[l] / (g + (g >= 0.0 ? r : -r));
+            /* Implicit QL bulge chase from m-1 down to l. */
+            double s = 1.0, c = 1.0, p = 0.0;
+            int underflow = 0;
+            for (size_t i = m; i-- > l;) {
+                const double f = s * e[i];
+                const double b = c * e[i];
+                r = hypot(f, g);
+                e[i + 1] = r;
+                if (r == 0.0) {
+                    d[i + 1] -= p;
+                    e[m] = 0.0;
+                    underflow = 1;
+                    break;
                 }
-            rcre_linalg_gemm_f64(m, m, m, 1.0, B + l * n, n, Q + l * n, n,
-                                 0.0, TP + l * n, n);
-            for (size_t i = l; i < na; ++i)
-                nd[i] = TP[i * n + i];
-            for (size_t i = l; i + 1 < na; ++i)
-                ne[i] = 0.5 * (TP[i * n + (i + 1)] + TP[(i + 1) * n + i]);
-            for (size_t i = l; i < na; ++i) d[i] = nd[i];
-            for (size_t i = l; i + 1 < na; ++i) e[i] = ne[i];
-            /* S <- S*Q (= S*G_l^T ... G_{na-2}^T with G_l^T leftmost:
-             * evaluate left-to-right, apply G_i^T to the columns in
-             * ASCENDING i: S <- S*G_i^T per step). At the end of all
-             * sweeps T is diagonal, so S = S0*Q_1 ... Q_k is exactly
-             * the eigenvector matrix in the original coordinates. */
-            if (compute_vectors && S != NULL) {
-                for (size_t i = l; i + 1 < na; ++i) {
-                    const double c = cA[i], s = sA[i];
-                    for (size_t r = 0; r < n; ++r) {
-                        const double a = S[r * ldv + i];
-                        const double b = S[r * ldv + i + 1];
-                        S[r * ldv + i] = c * a + s * b;
-                        S[r * ldv + i + 1] = -s * a + c * b;
+                s = f / r;
+                c = g / r;
+                g = d[i + 1] - p;
+                r = (d[i] - g) * s + 2.0 * c * b;
+                p = s * r;
+                d[i + 1] = g + p;
+                g = c * r - b;
+                if (compute_vectors && S != NULL) {
+                    for (size_t k = 0; k < n; ++k) {
+                        const double z_i   = S[k * ldv + i];
+                        const double z_ip1 = S[k * ldv + (i + 1)];
+                        S[k * ldv + (i + 1)] = s * z_i + c * z_ip1;
+                        S[k * ldv + i]       = c * z_i - s * z_ip1;
                     }
                 }
             }
-            if (e[na - 2] == 0.0 ||
-                fabs(e[na - 2]) <= EPS * (fabs(d[na - 2]) + fabs(d[na - 1]))) {
-                e[na - 2] = 0.0;
-                na -= 1;
-                break;
-            }
+            if (underflow) continue;
+            d[l] -= p;
+            e[l] = g;
+            e[m] = 0.0;
         }
-        if (!ok) break;
     }
-    free(cA); free(sA); free(esnap); free(Q); free(B); free(TP); free(nd); free(ne);
-    return ok ? 0 : -1;
+    return 0;
 }
 
 int rcre_linalg_syev_f64(double* A, size_t lda, size_t n, int compute_vectors,
@@ -20463,23 +24669,125 @@ RCRE_NODISCARD int rcre_mcmc_hmc_sample_f64(int d, const double* x0,
 }
 
 /* ------------------------------------------------------------------ */
-/* NUTS (Hoffman & Gelman 2014, Algorithm 1 + dual averaging)         */
+/* NUTS (Hoffman & Gelman 2014, Algorithm 3 + Algorithm 6 dual avg.)  */
 /* ------------------------------------------------------------------ */
 
 #define RCRE_NUTS_DIVERGENCE_TOL 1000.0
-/* Target for P(non-root pick) — the NUTS "acceptance". 0.8 (not the
- * 0.65 of Metropolis-style NUTS): exact slice sampling has no
- * rejection step, and P(pick != root) ~ 1 is the healthy regime
- * (the tree finds a node under the slice); P -> 0 means the chain
- * is stuck. 0.8 leaves headroom so DA keeps eps modest on hard
- * targets instead of inflating it until divergences appear. */
 #define RCRE_NUTS_TARGET_ACCEPT  0.80
-/* Robbins-Monro gain for the acceptance-based dual averaging below. */
-#define RCRE_NUTS_DA_ALPHA       0.75
-/* Practical step-size clamp so the chain can never freeze (eps -> 0)
- * or blow up (eps -> large) regardless of the target's geometry. */
 #define RCRE_NUTS_EPS_MIN        1e-3
 #define RCRE_NUTS_EPS_MAX        5.0
+
+static int nuts_no_uturn(const double* xm, const double* xp,
+                         const double* rm, const double* rp, int d) {
+    double dm = 0.0, dp = 0.0;
+    for (int i = 0; i < d; ++i) {
+        const double dx = xp[i] - xm[i];
+        dm += dx * rm[i];
+        dp += dx * rp[i];
+    }
+    return (dm >= 0.0) && (dp >= 0.0);
+}
+
+typedef struct {
+    int d;
+    rcre_mcmc_logpdf_t logpdf;
+    rcre_mcmc_grad_t grad;
+    void* user;
+    RCRE_RNG* rng;
+    double eps;
+    double A0;
+    double H0;
+    double log_u;
+    double* g;
+    double* xn;
+    double* rn;
+    /* per-depth alias-free scratch: (max_tree + 1) * 6 * d */
+    double* depth_buf;
+} RCRE_NutsCtx;
+
+typedef struct {
+    int n;
+    int s;
+    int diverged;
+    double alpha_sum;
+    int n_alpha;
+} RCRE_NutsTreeRes;
+
+/* Hoffman & Gelman (2014) Algorithm 3 recursive BuildTree (exact slice
+ * NUTS with symmetric two-endpoint doubling and subtree U-turn checks).
+ * out_xm/rm/xp/rp/q must not alias q_in/p_in. */
+static RCRE_NutsTreeRes nuts_build_tree(RCRE_NutsCtx* ctx, int depth,
+                                        const double* q_in, const double* p_in,
+                                        int v, int j,
+                                        double* out_xm, double* out_rm,
+                                        double* out_xp, double* out_rp,
+                                        double* out_q) {
+    const int d = ctx->d;
+    const size_t bytes = (size_t)d * sizeof(double);
+    RCRE_NutsTreeRes res = {0, 0, 0, 0.0, 0};
+
+    if (j == 0) {
+        mcmc_leapfrog_one(q_in, p_in, ctx->eps, v, ctx->grad, ctx->user,
+                          d, ctx->g, ctx->xn, ctx->rn);
+        const double lpn = ctx->logpdf(ctx->xn, d, ctx->user);
+        const double An = lpn - 0.5 * mcmc_dot2(ctx->rn, d);
+        memcpy(out_xm, ctx->xn, bytes);
+        memcpy(out_rm, ctx->rn, bytes);
+        memcpy(out_xp, ctx->xn, bytes);
+        memcpy(out_rp, ctx->rn, bytes);
+        memcpy(out_q, ctx->xn, bytes);
+        res.n_alpha = 1;
+        if (!isfinite(An) || fabs(-An - ctx->H0) > RCRE_NUTS_DIVERGENCE_TOL) {
+            res.diverged = 1;
+            res.s = 0;
+            res.n = 0;
+            res.alpha_sum = 0.0;
+            return res;
+        }
+        res.n = (ctx->log_u <= An) ? 1 : 0;
+        res.s = (ctx->log_u < RCRE_NUTS_DIVERGENCE_TOL + An) ? 1 : 0;
+        const double dA = An - ctx->A0;
+        res.alpha_sum = (dA >= 0.0) ? 1.0 : exp(dA < -745.0 ? -745.0 : dA);
+        return res;
+    }
+
+    double* slot = ctx->depth_buf + (size_t)depth * 6u * (size_t)d;
+    double* q_start = slot;
+    double* p_start = slot + d;
+    double* dx = slot + 2 * d;
+    double* dr = slot + 3 * d;
+    double* q1 = slot + 4 * d;
+    double* q2 = slot + 5 * d;
+
+    res = nuts_build_tree(ctx, depth + 1, q_in, p_in, v, j - 1,
+                          out_xm, out_rm, out_xp, out_rp, q1);
+    memcpy(out_q, q1, bytes);
+    if (res.s == 1) {
+        RCRE_NutsTreeRes r2;
+        if (v == -1) {
+            memcpy(q_start, out_xm, bytes);
+            memcpy(p_start, out_rm, bytes);
+            r2 = nuts_build_tree(ctx, depth + 1, q_start, p_start, -1, j - 1,
+                                 out_xm, out_rm, dx, dr, q2);
+        } else {
+            memcpy(q_start, out_xp, bytes);
+            memcpy(p_start, out_rp, bytes);
+            r2 = nuts_build_tree(ctx, depth + 1, q_start, p_start, +1, j - 1,
+                                 dx, dr, out_xp, out_rp, q2);
+        }
+        const int n_tot = res.n + r2.n;
+        if (n_tot > 0) {
+            const double u = rcre_rng_pcg_next_f64(ctx->rng);
+            if (u * (double)n_tot < (double)r2.n) memcpy(out_q, q2, bytes);
+        }
+        res.alpha_sum += r2.alpha_sum;
+        res.n_alpha += r2.n_alpha;
+        res.diverged |= r2.diverged;
+        res.s = r2.s && nuts_no_uturn(out_xm, out_xp, out_rm, out_rp, d);
+        res.n = n_tot;
+    }
+    return res;
+}
 
 RCRE_NODISCARD int rcre_mcmc_nuts_sample_f64(int d, const double* x0,
                                              rcre_mcmc_logpdf_t logpdf,
@@ -20497,182 +24805,134 @@ RCRE_NODISCARD int rcre_mcmc_nuts_sample_f64(int d, const double* x0,
     RCRE_RNG rng;
     rcre_rng_pcg_init(&rng, seed);
 
-    double* x  = (double*)malloc((size_t)d * sizeof(double));
-    double* r  = (double*)malloc((size_t)d * sizeof(double));
-    double* xn = (double*)malloc((size_t)d * sizeof(double));
-    double* rn = (double*)malloc((size_t)d * sizeof(double));
-    double* g  = (double*)malloc((size_t)d * sizeof(double));
-    double* xorig = (double*)malloc((size_t)d * sizeof(double));
-    /* tree storage: up to 2^max_tree - 1 nodes, each a position */
-    const int max_nodes = (1 << max_tree) - 1;
-    double* nodes = (double*)malloc((size_t)max_nodes * d * sizeof(double));
-    double* nodeA = (double*)malloc((size_t)max_nodes * sizeof(double));
-    if (!x || !r || !xn || !rn || !g || !xorig || !nodes || !nodeA) {
-        free(x); free(r); free(xn); free(rn); free(g); free(xorig);
-        free(nodes); free(nodeA);
+    const size_t bytes = (size_t)d * sizeof(double);
+    double* x  = (double*)malloc(bytes);
+    double* r  = (double*)malloc(bytes);
+    double* xm = (double*)malloc(bytes);
+    double* rm = (double*)malloc(bytes);
+    double* xp = (double*)malloc(bytes);
+    double* rp = (double*)malloc(bytes);
+    double* xn = (double*)malloc(bytes);
+    double* rn = (double*)malloc(bytes);
+    double* g  = (double*)malloc(bytes);
+    double* q_start = (double*)malloc(bytes);
+    double* p_start = (double*)malloc(bytes);
+    double* q_prop  = (double*)malloc(bytes);
+    double* dx = (double*)malloc(bytes);
+    double* dr = (double*)malloc(bytes);
+    double* depth_buf = (double*)malloc((size_t)(max_tree + 1) * 6u * bytes);
+    if (!x || !r || !xm || !rm || !xp || !rp || !xn || !rn || !g ||
+        !q_start || !p_start || !q_prop || !dx || !dr || !depth_buf) {
+        free(x); free(r); free(xm); free(rm); free(xp); free(rp);
+        free(xn); free(rn); free(g); free(q_start); free(p_start);
+        free(q_prop); free(dx); free(dr); free(depth_buf);
         return -1;
     }
-    memcpy(x, x0, (size_t)d * sizeof(double));
+    memcpy(x, x0, bytes);
     const double lp0start = logpdf(x, d, user);
     if (!isfinite(lp0start)) {
-        free(x); free(r); free(xn); free(rn); free(g); free(xorig);
-        free(nodes); free(nodeA);
+        free(x); free(r); free(xm); free(rm); free(xp); free(rp);
+        free(xn); free(rn); free(g); free(q_start); free(p_start);
+        free(q_prop); free(dx); free(dr); free(depth_buf);
         return -1; /* infeasible start */
     }
 
     double eps = (eps0 > 0.0) ? eps0 : 0.1;
     if (eps < RCRE_NUTS_EPS_MIN) eps = RCRE_NUTS_EPS_MIN;
     if (eps > RCRE_NUTS_EPS_MAX) eps = RCRE_NUTS_EPS_MAX;
-    /* acceptance-based dual-averaging state: Robbins-Monro
-     * root-finding on E[P(pick != root)] = target, signal = the
-     * moving average (span ~100) of the per-iteration indicator.
-     *
-     * (Measured deviation from the plan: the draft used the
-     * Stan/H-G 2014 SS4.1 Hbar form, Hbar <- Hbar - exp(-gamma t)
-     * (log m - log target). Its log m drift has NO restoring term:
-     * on easy targets (1-D Gaussian, weakly coupled rook) the tree
-     * always runs to max_tree, Hbar decays by ~112 over a 750-step
-     * warmup, and eps is driven to ~1e-5 — the chain measurably
-     * FROZE (x constant to 6 digits for thousands of iterations).
-     * The acceptance-based form has a true equilibrium at the
-     * target and cannot run away. Documented in hpc.md 10.3.) */
-    double acc_ma = 0.5;
 
-    int sample_acc = 0;   /* non-root picks in the sampling phase */
+    /* Hoffman & Gelman (2014) Algorithm 6 dual averaging state */
+    const double mu = log(10.0 * eps);
+    const double da_gamma = 0.05;
+    const double da_t0 = 10.0;
+    const double da_kappa = 0.75;
+    double log_eps_bar = log(eps);
+    double Hbar = 0.0;
+
+    int sample_acc = 0;   /* non-root moves in the sampling phase */
     int divergent_count = 0;
     int iters = n_adapt + n_samples;
 
     for (int k = 0; k < iters; ++k) {
         for (int i = 0; i < d; ++i) r[i] = pcg_normal(&rng);
-        memcpy(xorig, x, (size_t)d * sizeof(double));
         const double lp = logpdf(x, d, user);
         const double A0 = lp - 0.5 * mcmc_dot2(r, d);
-        const double H0 = -A0; /* H = 1/2||r||^2 - logp = -A */
-        const double z = log(1.0 - rcre_rng_pcg_next_f64(&rng));
-        const double target = A0 + z;
+        const double H0 = -A0;
+        const double log_u = A0 + log(1.0 - rcre_rng_pcg_next_f64(&rng));
 
-        /* grow the tree (H-G Algorithm 1 structure: at level j extend by
-         * 2^j leapfrog steps in a coin-flipped direction, from the
-         * current endpoint). Every node is a symplectic (J=1) proposal
-         * of the root, so the MH ratio for node m is exp(A_m - A0) —
-         * the tree proposal is direction-symmetric (H-G Lemma 1's
-         * bookkeeping collapses to identity under exact slice sampling
-         * over the node set). */
-        int nnodes = 0;
+        memcpy(xm, x, bytes);
+        memcpy(rm, r, bytes);
+        memcpy(xp, x, bytes);
+        memcpy(rp, r, bytes);
+
+        RCRE_NutsCtx ctx = {
+            d, logpdf, grad, user, &rng, eps, A0, H0, log_u,
+            g, xn, rn, depth_buf
+        };
+
+        int n = 1;
+        int s = 1;
+        int j = 0;
+        int moved = 0;
         int diverged = 0;
-        int stop = 0;
-        double Amin = A0, Amax = A0;
-        for (int j = 0; j < max_tree && !stop; ++j) {
-            const int nnew = 1 << j;
-            const int dir = (rcre_rng_pcg_next_f64(&rng) < 0.5) ? -1 : +1;
-            double* px = x;  /* endpoint of the current tree */
-            double* pr = r;
-            /* endpoints live in (x, r); we must keep the ORIGINAL root
-             * separate — (x, r) is reused as the moving endpoint */
-            for (int nn = 0; nn < nnew && !diverged; ++nn) {
-                mcmc_leapfrog_one(px, pr, eps, dir, grad, user, d, g,
-                                  xn, rn);
-                const double lpn = logpdf(xn, d, user);
-                const double An = lpn - 0.5 * mcmc_dot2(rn, d);
-                if (!isfinite(An) ||
-                    fabs(-An - H0) > RCRE_NUTS_DIVERGENCE_TOL) {
-                    diverged = 1;
-                    break;
+        double alpha_sum = 0.0;
+        int n_alpha = 0;
+
+        while (s == 1 && j < max_tree) {
+            const int v = (rcre_rng_pcg_next_f64(&rng) < 0.5) ? -1 : +1;
+            RCRE_NutsTreeRes tr;
+            if (v == -1) {
+                memcpy(q_start, xm, bytes);
+                memcpy(p_start, rm, bytes);
+                tr = nuts_build_tree(&ctx, 0, q_start, p_start, -1, j,
+                                     xm, rm, dx, dr, q_prop);
+            } else {
+                memcpy(q_start, xp, bytes);
+                memcpy(p_start, rp, bytes);
+                tr = nuts_build_tree(&ctx, 0, q_start, p_start, +1, j,
+                                     dx, dr, xp, rp, q_prop);
+            }
+            if (tr.s == 1 && n > 0) {
+                const double acc_prob = (tr.n < n)
+                                            ? (double)tr.n / (double)n
+                                            : 1.0;
+                if (rcre_rng_pcg_next_f64(&rng) < acc_prob) {
+                    memcpy(x, q_prop, bytes);
+                    moved = 1;
                 }
-                /* store the node */
-                memcpy(&nodes[(size_t)nnodes * d], xn,
-                       (size_t)d * sizeof(double));
-                nodeA[nnodes] = An;
-                ++nnodes;
-                if (An < Amin) Amin = An;
-                if (An > Amax) Amax = An;
-                px = xn;
-                pr = rn;
             }
-            if (diverged) {
-                stop = 1;
-                break;
-            }
-            /* H-G stopping criterion */
-            if (Amin < target || Amax < target) stop = 1;
-            /* endpoint becomes the current state for the next level */
-            memcpy(x, xn, (size_t)d * sizeof(double));
-            memcpy(r, rn, (size_t)d * sizeof(double));
+            n += tr.n;
+            diverged |= tr.diverged;
+            alpha_sum += tr.alpha_sum;
+            n_alpha += tr.n_alpha;
+            s = tr.s && nuts_no_uturn(xm, xp, rm, rp, d);
+            ++j;
         }
         if (diverged) ++divergent_count;
 
-        /* EXACT slice update over the tree (Neal 2011 slice HMC with a
-         * discrete trajectory set): the candidate set is
-         *     {root} union { m : A_m >= A0 + z }
-         * in that fixed order (root first, then nodes 0..n-1), and we
-         * pick UNIFORMLY from the candidates under the slice. The root
-         * is always under the slice (z <= 0), so the set is nonempty.
-         * (Measured bug: the first draft sampled all nodes with weights
-         * exp(A_m) — that is a generic MH kernel, NOT slice sampling:
-         * nodes below the slice must be excluded, not merely
-         * down-weighted. The chain ran but its banana moments were
-         * badly biased, E[y] = +1.04 vs 0.) */
-        int n_under = 1; /* the root, always under the slice */
-        for (int m = 0; m < nnodes; ++m)
-            if (nodeA[m] >= target) ++n_under;
-        const double usel = rcre_rng_pcg_next_f64(&rng);
-        const int sel = (int)(usel * (double)n_under); /* in [0, n_under) */
-        int pick = -1;
-        if (sel == 0) {
-            pick = -1; /* root is the first candidate */
-        } else {
-            int rank = 1; /* root already counted */
-            for (int m = 0; m < nnodes && pick < 0; ++m) {
-                if (nodeA[m] < target) continue;
-                if (rank == sel) {
-                    pick = m;
-                    break;
-                }
-                ++rank;
-            }
-        }
-        if (pick >= 0) {
-            memcpy(x, &nodes[(size_t)pick * d], (size_t)d * sizeof(double));
-        } else {
-            /* root picked: restore the iteration's root (x currently
-             * holds the tree endpoint from the growth loop) */
-            memcpy(x, xorig, (size_t)d * sizeof(double));
-        }
-        /* next iteration starts from the picked position with fresh
-         * momentum (r is resampled at the top of the loop) */
-
         if (k >= n_adapt) {
             const int di = k - n_adapt;
-            memcpy(&out[(size_t)di * d], x, (size_t)d * sizeof(double));
-            if (pick >= 0) ++sample_acc;
-        }
-
-        /* dual-averaging update during ADAPTATION ONLY (m = number of
-         * leapfrog steps taken; Stan's form of H-G SS4.1) */
-        if (k < n_adapt) {
-            /* divergence guard: any divergence halves eps (floor at
-             * EPS_MIN) — the standard slice-NUTS tuning lever; the
-             * acceptance signal alone does not see unstable
-             * trajectories. */
-            if (diverged) {
-                eps *= 0.5;
-                if (eps < RCRE_NUTS_EPS_MIN) eps = RCRE_NUTS_EPS_MIN;
-            }
-            const double acc_ind = (pick >= 0) ? 1.0 : 0.0;
-            const double w = 2.0 / (100.0 + 1.0); /* EMMA, span ~100 */
-            acc_ma += w * (acc_ind - acc_ma);
-            /* Robbins-Monro: step 1/sqrt(k) — sum of steps diverges
-             * (reaches the root), sum of squares converges (settles).
-             * accept > target  ->  eps was too small  ->  increase
-             * accept < target  ->  eps was too large  ->  decrease */
-            const double step =
-                RCRE_NUTS_DA_ALPHA *
-                (acc_ma - RCRE_NUTS_TARGET_ACCEPT) /
-                sqrt((double)(k + 1));
-            double log_eps = log(eps) + step;
-            if (log_eps < -6.9) log_eps = -6.9;   /* ~ 1e-3 */
-            if (log_eps > 1.6) log_eps = 1.6;     /* ~ 5.0  */
+            memcpy(&out[(size_t)di * (size_t)d], x, bytes);
+            if (moved) ++sample_acc;
+        } else {
+            const double m = (double)(k + 1);
+            const double alpha_stat = (n_alpha > 0)
+                                          ? (alpha_sum / (double)n_alpha)
+                                          : 0.0;
+            const double w = 1.0 / (m + da_t0);
+            Hbar = (1.0 - w) * Hbar + w * (RCRE_NUTS_TARGET_ACCEPT - alpha_stat);
+            double log_eps = mu - (sqrt(m) / da_gamma) * Hbar;
+            if (log_eps < log(RCRE_NUTS_EPS_MIN)) log_eps = log(RCRE_NUTS_EPS_MIN);
+            if (log_eps > log(RCRE_NUTS_EPS_MAX)) log_eps = log(RCRE_NUTS_EPS_MAX);
             eps = exp(log_eps);
+            const double eta = pow(m, -da_kappa);
+            log_eps_bar = eta * log_eps + (1.0 - eta) * log_eps_bar;
+            if (k + 1 == n_adapt) {
+                double le = log_eps_bar;
+                if (le < log(RCRE_NUTS_EPS_MIN)) le = log(RCRE_NUTS_EPS_MIN);
+                if (le > log(RCRE_NUTS_EPS_MAX)) le = log(RCRE_NUTS_EPS_MAX);
+                eps = exp(le);
+            }
         }
     }
 
@@ -20685,8 +24945,9 @@ RCRE_NODISCARD int rcre_mcmc_nuts_sample_f64(int d, const double* x0,
         *out_accept = (n_samples > 0)
                           ? (double)sample_acc / (double)n_samples
                           : 0.0;
-    free(x); free(r); free(xn); free(rn); free(g); free(xorig);
-    free(nodes); free(nodeA);
+    free(x); free(r); free(xm); free(rm); free(xp); free(rp);
+    free(xn); free(rn); free(g); free(q_start); free(p_start);
+    free(q_prop); free(dx); free(dr); free(depth_buf);
     return 0;
 }
 
@@ -20806,6 +25067,7 @@ RCRE_NODISCARD int rcre_mcmc_integrate_f64(int d,
         } else { /* method 4 */
             if (d > RCRE_QRNG_HALTON_DIM) {
                 free(pt);
+                free(uvec);
                 return -1;
             }
             rcre_qrng_halton_at((uint64_t)i, d, pt);
@@ -21690,7 +25952,7 @@ RCRE_NODISCARD int rcre_spsa_f64(int n, double (*fun)(const double*, void*),
 }
 
 /* --- Source: gpu_ctx.c --- */
-/* RCRE H6 — GPU bridge: context plumbing + CPU reference backend (2.3.0)
+/* RCRE H6 — GPU bridge: context plumbing, async batch queue + CPU backend
  *
  * The context vtable isolates every backend (cuda/metal/cpu) behind one
  * C ABI (include/extras/rcre_gpu.h). This file is ALWAYS compiled:
@@ -21698,16 +25960,17 @@ RCRE_NODISCARD int rcre_spsa_f64(int n, double (*fun)(const double*, void*),
  *   - it owns the backend registry (backends self-register from a C
  *     constructor — the H5 hook lesson: no weak symbols, and the Makefile
  *     links the backend objects explicitly so their constructors run);
+ *   - it provides reusable host-convenience staging buffers (zero per-op
+ *     alloc/free churn) and explicit async command batching (RCRE_GpuBatch);
  *   - it implements the "cpu" backend: the conformance oracle. Its ops
  *     delegate to the SAME core/HAL functions the CPU solver paths use
  *     (rcre_linalg_gemm_*, rcre_spmv_*, rcre_linalg_axpy_*,
  *     rcre_linalg_dot_*, rcre_rng_philox4x32_fill), so CPU-backend
- *     results are BIT-IDENTICAL to the CPU reference by construction —
- *     device backends are gated against this with precision bars,
- *     except Philox (bit-identical by construction on every backend).
+ *     results are BIT-IDENTICAL to the CPU reference by construction.
  *
  * Zero-dependency: no vendor headers here.
  */
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -21719,7 +25982,7 @@ RCRE_NODISCARD int rcre_spsa_f64(int n, double (*fun)(const double*, void*),
 static RCRE_GpuBackend* g_backends[RCRE_GPU_MAX_BACKENDS];
 static int g_nbackends = 0;
 
-static RCRE_GpuBackend* backend_find(const char* name) {
+static RCRE_GpuBackend* gpu_ctx_backend_find(const char* name) {
     for (int i = 0; i < g_nbackends; ++i)
         if (strcmp(g_backends[i]->name, name) == 0) return g_backends[i];
     return NULL;
@@ -21727,7 +25990,7 @@ static RCRE_GpuBackend* backend_find(const char* name) {
 
 void rcre_gpu_register_backend(const char* name, RCRE_GpuBackend* be) {
     (void)name;
-    if (g_nbackends < RCRE_GPU_MAX_BACKENDS && !backend_find(be->name))
+    if (g_nbackends < RCRE_GPU_MAX_BACKENDS && !gpu_ctx_backend_find(be->name))
         g_backends[g_nbackends++] = be;
 }
 
@@ -21737,17 +26000,23 @@ void rcre_gpu_register_backend(const char* name, RCRE_GpuBackend* be) {
 
 int rcre_gpu_backend_available(const char* backend) {
     if (!backend) return 0;
-    RCRE_GpuBackend* be = backend_find(backend);
+    RCRE_GpuBackend* be = gpu_ctx_backend_find(backend);
     return (be && be->available()) ? 1 : 0;
 }
 
 RCRE_GpuCtx* rcre_gpu_open_named(const char* backend) {
     if (!backend) return NULL;
-    RCRE_GpuBackend* be = backend_find(backend);
+    RCRE_GpuBackend* be = gpu_ctx_backend_find(backend);
     if (!be || !be->available()) return NULL;
     RCRE_GpuCtx* ctx = (RCRE_GpuCtx*)calloc(1, sizeof(RCRE_GpuCtx));
     if (!ctx) return NULL;
     ctx->be = be;
+    if (be->open_ctx) {
+        if (be->open_ctx(ctx) != RCRE_OK) {
+            free(ctx);
+            return NULL;
+        }
+    }
     return ctx;
 }
 
@@ -21762,6 +26031,15 @@ RCRE_GpuCtx* rcre_gpu_open(void) {
 
 void rcre_gpu_close(RCRE_GpuCtx* ctx) {
     if (!ctx) return;
+    for (int i = 0; i < 3; ++i) {
+        if (ctx->host_scratch[i]) {
+            rcre_gpu_free(ctx->host_scratch[i]);
+            ctx->host_scratch[i] = NULL;
+        }
+    }
+    if (ctx->be && ctx->be->close_ctx) {
+        ctx->be->close_ctx(ctx);
+    }
     free(ctx);
 }
 
@@ -21813,20 +26091,55 @@ int rcre_gpu_d2h(RCRE_GpuCtx* ctx, void* dst, RCRE_GpuBuf* src, size_t bytes) {
     return ctx->be->d2h(ctx, dst, src, bytes);
 }
 
+int rcre_gpu_h2d_async(RCRE_GpuCtx* ctx, RCRE_GpuBuf* dst, const void* src, size_t bytes) {
+    if (!ctx || !dst || (src && !dst->native)) return RCRE_ERR_INVALID_ARG;
+    if (bytes > dst->bytes) return RCRE_ERR_INVALID_ARG;
+    if (ctx->be->h2d_async) return ctx->be->h2d_async(ctx, dst, src, bytes);
+    return ctx->be->h2d(ctx, dst, src, bytes);
+}
+
+int rcre_gpu_d2h_async(RCRE_GpuCtx* ctx, void* dst, RCRE_GpuBuf* src, size_t bytes) {
+    if (!ctx || !src || !dst) return RCRE_ERR_INVALID_ARG;
+    if (bytes > src->bytes) return RCRE_ERR_INVALID_ARG;
+    if (ctx->be->d2h_async) return ctx->be->d2h_async(ctx, dst, src, bytes);
+    return ctx->be->d2h(ctx, dst, src, bytes);
+}
+
+int rcre_gpu_d2d(RCRE_GpuCtx* ctx, RCRE_GpuBuf* dst, RCRE_GpuBuf* src, size_t bytes) {
+    if (!ctx || !dst || !src || dst->ctx != ctx || src->ctx != ctx)
+        return RCRE_ERR_INVALID_ARG;
+    if (bytes > dst->bytes || bytes > src->bytes) return RCRE_ERR_INVALID_ARG;
+    if (!ctx->be->d2d) return RCRE_ERR_INVALID_ARG;
+    return ctx->be->d2d(ctx, dst, src, bytes);
+}
+
 int rcre_gpu_synchronize(RCRE_GpuCtx* ctx) {
     if (!ctx) return RCRE_ERR_INVALID_ARG;
     return ctx->be->sync(ctx);
 }
 
 /* buffer sanity: b must exist, belong to ctx, and hold at least count*es */
-static int buf_ok(const RCRE_GpuCtx* ctx, const RCRE_GpuBuf* b,
-                  size_t count, size_t es) {
+static int gpu_ctx_buf_ok(const RCRE_GpuCtx* ctx, const RCRE_GpuBuf* b,
+                          size_t count, size_t es) {
     if (!b || b->ctx != ctx) return 0;
     return b->bytes >= count * es;
 }
 
+static RCRE_GpuBuf* gpu_ctx_ensure_scratch(RCRE_GpuCtx* ctx, int slot, size_t bytes) {
+    if (slot < 0 || slot >= 3) return NULL;
+    RCRE_GpuBuf* cur = ctx->host_scratch[slot];
+    if (cur && cur->bytes >= bytes) return cur;
+    if (cur) {
+        rcre_gpu_free(cur);
+        ctx->host_scratch[slot] = NULL;
+    }
+    cur = rcre_gpu_alloc(ctx, bytes);
+    ctx->host_scratch[slot] = cur;
+    return cur;
+}
+
 /* ========================================================================= */
-/* op dispatch (gemm/spmv/axpy/dot/philox)                                   */
+/* op dispatch (gemm/spmv/axpy/dot/xpby/mul/cg_update/philox)                */
 /* ========================================================================= */
 
 int rcre_gpu_gemm_f32_ctx(RCRE_GpuCtx* ctx, size_t m, size_t n, size_t k,
@@ -21835,8 +26148,8 @@ int rcre_gpu_gemm_f32_ctx(RCRE_GpuCtx* ctx, size_t m, size_t n, size_t k,
                           RCRE_GpuBuf* C, size_t ldc) {
     if (!ctx || !A || !B || !C || m == 0 || n == 0 || k == 0)
         return RCRE_ERR_INVALID_ARG;
-    if (!buf_ok(ctx, A, m * k, 4) || !buf_ok(ctx, B, k * n, 4) ||
-        !buf_ok(ctx, C, m * n, 4))
+    if (!gpu_ctx_buf_ok(ctx, A, m * k, 4) || !gpu_ctx_buf_ok(ctx, B, k * n, 4) ||
+        !gpu_ctx_buf_ok(ctx, C, m * n, 4))
         return RCRE_ERR_INVALID_ARG;
     return ctx->be->gemm_f32(ctx, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
 }
@@ -21847,8 +26160,8 @@ int rcre_gpu_gemm_f64_ctx(RCRE_GpuCtx* ctx, size_t m, size_t n, size_t k,
                           RCRE_GpuBuf* C, size_t ldc) {
     if (!ctx || !A || !B || !C || m == 0 || n == 0 || k == 0)
         return RCRE_ERR_INVALID_ARG;
-    if (!buf_ok(ctx, A, m * k, 8) || !buf_ok(ctx, B, k * n, 8) ||
-        !buf_ok(ctx, C, m * n, 8))
+    if (!gpu_ctx_buf_ok(ctx, A, m * k, 8) || !gpu_ctx_buf_ok(ctx, B, k * n, 8) ||
+        !gpu_ctx_buf_ok(ctx, C, m * n, 8))
         return RCRE_ERR_INVALID_ARG;
     return ctx->be->gemm_f64(ctx, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
 }
@@ -21857,11 +26170,11 @@ int rcre_gpu_spmv_f32_ctx(RCRE_GpuCtx* ctx, size_t rows, RCRE_GpuBuf* rp,
                           RCRE_GpuBuf* ci, RCRE_GpuBuf* val,
                           RCRE_GpuBuf* x, RCRE_GpuBuf* y) {
     if (!ctx || !rp || !ci || !val || !x || !y) return RCRE_ERR_INVALID_ARG;
-    /* nnz from the values buffer (col_idx same length) */
     size_t nnz = val->bytes / 4;
-    if (!buf_ok(ctx, rp, rows + 1, sizeof(size_t)) ||
-        !buf_ok(ctx, ci, nnz, 4) || !buf_ok(ctx, x, rows, 4) ||
-        !buf_ok(ctx, y, rows, 4))
+    if (!gpu_ctx_buf_ok(ctx, rp, rows + 1, sizeof(size_t)) ||
+        !gpu_ctx_buf_ok(ctx, ci, nnz, sizeof(size_t)) ||
+        !gpu_ctx_buf_ok(ctx, x, rows, 4) ||
+        !gpu_ctx_buf_ok(ctx, y, rows, 4))
         return RCRE_ERR_INVALID_ARG;
     return ctx->be->spmv_f32(ctx, rows, rp, ci, val, x, y);
 }
@@ -21871,9 +26184,10 @@ int rcre_gpu_spmv_f64_ctx(RCRE_GpuCtx* ctx, size_t rows, RCRE_GpuBuf* rp,
                           RCRE_GpuBuf* x, RCRE_GpuBuf* y) {
     if (!ctx || !rp || !ci || !val || !x || !y) return RCRE_ERR_INVALID_ARG;
     size_t nnz = val->bytes / 8;
-    if (!buf_ok(ctx, rp, rows + 1, sizeof(size_t)) ||
-        !buf_ok(ctx, ci, nnz, 8) || !buf_ok(ctx, x, rows, 8) ||
-        !buf_ok(ctx, y, rows, 8))
+    if (!gpu_ctx_buf_ok(ctx, rp, rows + 1, sizeof(size_t)) ||
+        !gpu_ctx_buf_ok(ctx, ci, nnz, sizeof(size_t)) ||
+        !gpu_ctx_buf_ok(ctx, x, rows, 8) ||
+        !gpu_ctx_buf_ok(ctx, y, rows, 8))
         return RCRE_ERR_INVALID_ARG;
     return ctx->be->spmv_f64(ctx, rows, rp, ci, val, x, y);
 }
@@ -21881,7 +26195,7 @@ int rcre_gpu_spmv_f64_ctx(RCRE_GpuCtx* ctx, size_t rows, RCRE_GpuBuf* rp,
 int rcre_gpu_axpy_f32_ctx(RCRE_GpuCtx* ctx, size_t n, float a,
                           RCRE_GpuBuf* x, RCRE_GpuBuf* y) {
     if (!ctx || !x || !y) return RCRE_ERR_INVALID_ARG;
-    if (!buf_ok(ctx, x, n, 4) || !buf_ok(ctx, y, n, 4))
+    if (!gpu_ctx_buf_ok(ctx, x, n, 4) || !gpu_ctx_buf_ok(ctx, y, n, 4))
         return RCRE_ERR_INVALID_ARG;
     return ctx->be->axpy_f32(ctx, n, a, x, y);
 }
@@ -21889,7 +26203,7 @@ int rcre_gpu_axpy_f32_ctx(RCRE_GpuCtx* ctx, size_t n, float a,
 int rcre_gpu_axpy_f64_ctx(RCRE_GpuCtx* ctx, size_t n, double a,
                           RCRE_GpuBuf* x, RCRE_GpuBuf* y) {
     if (!ctx || !x || !y) return RCRE_ERR_INVALID_ARG;
-    if (!buf_ok(ctx, x, n, 8) || !buf_ok(ctx, y, n, 8))
+    if (!gpu_ctx_buf_ok(ctx, x, n, 8) || !gpu_ctx_buf_ok(ctx, y, n, 8))
         return RCRE_ERR_INVALID_ARG;
     return ctx->be->axpy_f64(ctx, n, a, x, y);
 }
@@ -21897,8 +26211,8 @@ int rcre_gpu_axpy_f64_ctx(RCRE_GpuCtx* ctx, size_t n, double a,
 int rcre_gpu_dot_f32_ctx(RCRE_GpuCtx* ctx, size_t n, RCRE_GpuBuf* x,
                          RCRE_GpuBuf* y, RCRE_GpuBuf* out) {
     if (!ctx || !x || !y || !out) return RCRE_ERR_INVALID_ARG;
-    if (!buf_ok(ctx, x, n, 4) || !buf_ok(ctx, y, n, 4) ||
-        !buf_ok(ctx, out, 1, 4))
+    if (!gpu_ctx_buf_ok(ctx, x, n, 4) || !gpu_ctx_buf_ok(ctx, y, n, 4) ||
+        !gpu_ctx_buf_ok(ctx, out, 1, 4))
         return RCRE_ERR_INVALID_ARG;
     return ctx->be->dot_f32(ctx, n, x, y, out);
 }
@@ -21906,45 +26220,506 @@ int rcre_gpu_dot_f32_ctx(RCRE_GpuCtx* ctx, size_t n, RCRE_GpuBuf* x,
 int rcre_gpu_dot_f64_ctx(RCRE_GpuCtx* ctx, size_t n, RCRE_GpuBuf* x,
                          RCRE_GpuBuf* y, RCRE_GpuBuf* out) {
     if (!ctx || !x || !y || !out) return RCRE_ERR_INVALID_ARG;
-    if (!buf_ok(ctx, x, n, 8) || !buf_ok(ctx, y, n, 8) ||
-        !buf_ok(ctx, out, 1, 8))
+    if (!gpu_ctx_buf_ok(ctx, x, n, 8) || !gpu_ctx_buf_ok(ctx, y, n, 8) ||
+        !gpu_ctx_buf_ok(ctx, out, 1, 8))
         return RCRE_ERR_INVALID_ARG;
     return ctx->be->dot_f64(ctx, n, x, y, out);
+}
+
+int rcre_gpu_xpby_f64_ctx(RCRE_GpuCtx* ctx, size_t n, double b,
+                          RCRE_GpuBuf* x, RCRE_GpuBuf* y) {
+    if (!ctx || !x || !y || !ctx->be->xpby_f64) return RCRE_ERR_INVALID_ARG;
+    if (!gpu_ctx_buf_ok(ctx, x, n, 8) || !gpu_ctx_buf_ok(ctx, y, n, 8))
+        return RCRE_ERR_INVALID_ARG;
+    return ctx->be->xpby_f64(ctx, n, b, x, y);
+}
+
+int rcre_gpu_mul_f64_ctx(RCRE_GpuCtx* ctx, size_t n, RCRE_GpuBuf* a,
+                         RCRE_GpuBuf* x, RCRE_GpuBuf* y) {
+    if (!ctx || !a || !x || !y || !ctx->be->mul_f64) return RCRE_ERR_INVALID_ARG;
+    if (!gpu_ctx_buf_ok(ctx, a, n, 8) || !gpu_ctx_buf_ok(ctx, x, n, 8) ||
+        !gpu_ctx_buf_ok(ctx, y, n, 8))
+        return RCRE_ERR_INVALID_ARG;
+    return ctx->be->mul_f64(ctx, n, a, x, y);
+}
+
+int rcre_gpu_cg_update_xr_f64_ctx(RCRE_GpuCtx* ctx, size_t n,
+                                  RCRE_GpuBuf* d_gam, RCRE_GpuBuf* d_den,
+                                  RCRE_GpuBuf* p, RCRE_GpuBuf* w,
+                                  RCRE_GpuBuf* x, RCRE_GpuBuf* r) {
+    if (!ctx || !ctx->be->cg_update_xr_f64) return RCRE_ERR_INVALID_ARG;
+    if (!gpu_ctx_buf_ok(ctx, d_gam, 1, 8) || !gpu_ctx_buf_ok(ctx, d_den, 1, 8) ||
+        !gpu_ctx_buf_ok(ctx, p, n, 8) || !gpu_ctx_buf_ok(ctx, w, n, 8) ||
+        !gpu_ctx_buf_ok(ctx, x, n, 8) || !gpu_ctx_buf_ok(ctx, r, n, 8))
+        return RCRE_ERR_INVALID_ARG;
+    return ctx->be->cg_update_xr_f64(ctx, n, d_gam, d_den, p, w, x, r);
+}
+
+int rcre_gpu_cg_update_p_f64_ctx(RCRE_GpuCtx* ctx, size_t n,
+                                 RCRE_GpuBuf* d_gam, RCRE_GpuBuf* d_gam_new,
+                                 RCRE_GpuBuf* z, RCRE_GpuBuf* p) {
+    if (!ctx || !ctx->be->cg_update_p_f64) return RCRE_ERR_INVALID_ARG;
+    if (!gpu_ctx_buf_ok(ctx, d_gam, 1, 8) || !gpu_ctx_buf_ok(ctx, d_gam_new, 1, 8) ||
+        !gpu_ctx_buf_ok(ctx, z, n, 8) || !gpu_ctx_buf_ok(ctx, p, n, 8))
+        return RCRE_ERR_INVALID_ARG;
+    return ctx->be->cg_update_p_f64(ctx, n, d_gam, d_gam_new, z, p);
 }
 
 int rcre_gpu_philox4x32_fill(RCRE_GpuCtx* ctx, size_t n, uint64_t counter0,
                              uint64_t key, RCRE_GpuBuf* out) {
     if (!ctx || !out) return RCRE_ERR_INVALID_ARG;
-    if (!buf_ok(ctx, out, n, 4)) return RCRE_ERR_INVALID_ARG;
+    if (!gpu_ctx_buf_ok(ctx, out, n, 4)) return RCRE_ERR_INVALID_ARG;
     return ctx->be->philox_fill(ctx, n, counter0, key, out);
 }
 
 /* ========================================================================= */
-/* managed convenience                                                       */
+/* explicit async command batch                                              */
+/* ========================================================================= */
+
+typedef enum {
+    GPU_CMD_H2D = 1,
+    GPU_CMD_D2H,
+    GPU_CMD_D2D,
+    GPU_CMD_GEMM_F32,
+    GPU_CMD_GEMM_F64,
+    GPU_CMD_SPMV_F32,
+    GPU_CMD_SPMV_F64,
+    GPU_CMD_AXPY_F32,
+    GPU_CMD_AXPY_F64,
+    GPU_CMD_DOT_F32,
+    GPU_CMD_DOT_F64,
+    GPU_CMD_XPBY_F64,
+    GPU_CMD_MUL_F64,
+    GPU_CMD_CG_UPDATE_XR_F64,
+    GPU_CMD_CG_UPDATE_P_F64,
+    GPU_CMD_PHILOX
+} RCRE_GpuCmdOp;
+
+typedef struct {
+    RCRE_GpuCmdOp op;
+    size_t a, b, c, lda, ldb, ldc;
+    double dscalar1, dscalar2;
+    float  fscalar1, fscalar2;
+    uint64_t u1, u2;
+    const void* src_ptr;
+    void* dst_ptr;
+    RCRE_GpuBuf* bufs[6];
+} RCRE_GpuCmd;
+
+struct RCRE_GpuBatch {
+    RCRE_GpuCtx* ctx;
+    RCRE_GpuCmd* cmds;
+    size_t count;
+    size_t cap;
+    void* ev;
+    int submitted;
+};
+
+static int gpu_batch_push(RCRE_GpuBatch* batch, const RCRE_GpuCmd* cmd) {
+    if (!batch || !batch->ctx) return RCRE_ERR_INVALID_ARG;
+    if (batch->count == batch->cap) {
+        size_t ncap = batch->cap ? batch->cap * 2 : 32;
+        RCRE_GpuCmd* nc = (RCRE_GpuCmd*)realloc(batch->cmds, ncap * sizeof(RCRE_GpuCmd));
+        if (!nc) return RCRE_ERR_OUT_OF_MEMORY;
+        batch->cmds = nc;
+        batch->cap = ncap;
+    }
+    batch->cmds[batch->count++] = *cmd;
+    return RCRE_OK;
+}
+
+RCRE_GpuBatch* rcre_gpu_batch_begin(RCRE_GpuCtx* ctx) {
+    if (!ctx) return NULL;
+    RCRE_GpuBatch* b = (RCRE_GpuBatch*)calloc(1, sizeof(RCRE_GpuBatch));
+    if (!b) return NULL;
+    b->ctx = ctx;
+    if (ctx->be->event_create) {
+        b->ev = ctx->be->event_create(ctx);
+    }
+    return b;
+}
+
+void rcre_gpu_batch_reset(RCRE_GpuBatch* batch) {
+    if (!batch) return;
+    batch->count = 0;
+    batch->submitted = 0;
+}
+
+size_t rcre_gpu_batch_len(const RCRE_GpuBatch* batch) {
+    return batch ? batch->count : 0;
+}
+
+void rcre_gpu_batch_end(RCRE_GpuBatch* batch) {
+    if (!batch) return;
+    if (batch->ev && batch->ctx && batch->ctx->be->event_destroy) {
+        batch->ctx->be->event_destroy(batch->ctx, batch->ev);
+    }
+    free(batch->cmds);
+    free(batch);
+}
+
+int rcre_gpu_batch_h2d(RCRE_GpuBatch* batch, RCRE_GpuBuf* dst,
+                       const void* src, size_t bytes) {
+    if (!batch || !dst || dst->ctx != batch->ctx || bytes > dst->bytes)
+        return RCRE_ERR_INVALID_ARG;
+    RCRE_GpuCmd cmd = {0};
+    cmd.op = GPU_CMD_H2D;
+    cmd.a = bytes;
+    cmd.bufs[0] = dst;
+    cmd.src_ptr = src;
+    return gpu_batch_push(batch, &cmd);
+}
+
+int rcre_gpu_batch_d2h(RCRE_GpuBatch* batch, void* dst,
+                       RCRE_GpuBuf* src, size_t bytes) {
+    if (!batch || !dst || !src || src->ctx != batch->ctx || bytes > src->bytes)
+        return RCRE_ERR_INVALID_ARG;
+    RCRE_GpuCmd cmd = {0};
+    cmd.op = GPU_CMD_D2H;
+    cmd.a = bytes;
+    cmd.bufs[0] = src;
+    cmd.dst_ptr = dst;
+    return gpu_batch_push(batch, &cmd);
+}
+
+int rcre_gpu_batch_d2d(RCRE_GpuBatch* batch, RCRE_GpuBuf* dst,
+                       RCRE_GpuBuf* src, size_t bytes) {
+    if (!batch || !dst || !src || dst->ctx != batch->ctx || src->ctx != batch->ctx)
+        return RCRE_ERR_INVALID_ARG;
+    if (bytes > dst->bytes || bytes > src->bytes) return RCRE_ERR_INVALID_ARG;
+    RCRE_GpuCmd cmd = {0};
+    cmd.op = GPU_CMD_D2D;
+    cmd.a = bytes;
+    cmd.bufs[0] = dst;
+    cmd.bufs[1] = src;
+    return gpu_batch_push(batch, &cmd);
+}
+
+int rcre_gpu_batch_gemm_f32(RCRE_GpuBatch* batch, size_t m, size_t n, size_t k,
+                            float alpha, RCRE_GpuBuf* A, size_t lda,
+                            RCRE_GpuBuf* B, size_t ldb, float beta,
+                            RCRE_GpuBuf* C, size_t ldc) {
+    if (!batch || m == 0 || n == 0 || k == 0) return RCRE_ERR_INVALID_ARG;
+    if (!gpu_ctx_buf_ok(batch->ctx, A, m * k, 4) ||
+        !gpu_ctx_buf_ok(batch->ctx, B, k * n, 4) ||
+        !gpu_ctx_buf_ok(batch->ctx, C, m * n, 4))
+        return RCRE_ERR_INVALID_ARG;
+    RCRE_GpuCmd cmd = {0};
+    cmd.op = GPU_CMD_GEMM_F32;
+    cmd.a = m; cmd.b = n; cmd.c = k;
+    cmd.lda = lda; cmd.ldb = ldb; cmd.ldc = ldc;
+    cmd.fscalar1 = alpha; cmd.fscalar2 = beta;
+    cmd.bufs[0] = A; cmd.bufs[1] = B; cmd.bufs[2] = C;
+    return gpu_batch_push(batch, &cmd);
+}
+
+int rcre_gpu_batch_gemm_f64(RCRE_GpuBatch* batch, size_t m, size_t n, size_t k,
+                            double alpha, RCRE_GpuBuf* A, size_t lda,
+                            RCRE_GpuBuf* B, size_t ldb, double beta,
+                            RCRE_GpuBuf* C, size_t ldc) {
+    if (!batch || m == 0 || n == 0 || k == 0) return RCRE_ERR_INVALID_ARG;
+    if (!gpu_ctx_buf_ok(batch->ctx, A, m * k, 8) ||
+        !gpu_ctx_buf_ok(batch->ctx, B, k * n, 8) ||
+        !gpu_ctx_buf_ok(batch->ctx, C, m * n, 8))
+        return RCRE_ERR_INVALID_ARG;
+    RCRE_GpuCmd cmd = {0};
+    cmd.op = GPU_CMD_GEMM_F64;
+    cmd.a = m; cmd.b = n; cmd.c = k;
+    cmd.lda = lda; cmd.ldb = ldb; cmd.ldc = ldc;
+    cmd.dscalar1 = alpha; cmd.dscalar2 = beta;
+    cmd.bufs[0] = A; cmd.bufs[1] = B; cmd.bufs[2] = C;
+    return gpu_batch_push(batch, &cmd);
+}
+
+int rcre_gpu_batch_spmv_f32(RCRE_GpuBatch* batch, size_t rows,
+                            RCRE_GpuBuf* rp, RCRE_GpuBuf* ci,
+                            RCRE_GpuBuf* val, RCRE_GpuBuf* x, RCRE_GpuBuf* y) {
+    if (!batch || !rp || !ci || !val || !x || !y) return RCRE_ERR_INVALID_ARG;
+    size_t nnz = val->bytes / 4;
+    if (!gpu_ctx_buf_ok(batch->ctx, rp, rows + 1, sizeof(size_t)) ||
+        !gpu_ctx_buf_ok(batch->ctx, ci, nnz, sizeof(size_t)) ||
+        !gpu_ctx_buf_ok(batch->ctx, x, rows, 4) ||
+        !gpu_ctx_buf_ok(batch->ctx, y, rows, 4))
+        return RCRE_ERR_INVALID_ARG;
+    RCRE_GpuCmd cmd = {0};
+    cmd.op = GPU_CMD_SPMV_F32;
+    cmd.a = rows;
+    cmd.bufs[0] = rp; cmd.bufs[1] = ci; cmd.bufs[2] = val;
+    cmd.bufs[3] = x; cmd.bufs[4] = y;
+    return gpu_batch_push(batch, &cmd);
+}
+
+int rcre_gpu_batch_spmv_f64(RCRE_GpuBatch* batch, size_t rows,
+                            RCRE_GpuBuf* rp, RCRE_GpuBuf* ci,
+                            RCRE_GpuBuf* val, RCRE_GpuBuf* x, RCRE_GpuBuf* y) {
+    if (!batch || !rp || !ci || !val || !x || !y) return RCRE_ERR_INVALID_ARG;
+    size_t nnz = val->bytes / 8;
+    if (!gpu_ctx_buf_ok(batch->ctx, rp, rows + 1, sizeof(size_t)) ||
+        !gpu_ctx_buf_ok(batch->ctx, ci, nnz, sizeof(size_t)) ||
+        !gpu_ctx_buf_ok(batch->ctx, x, rows, 8) ||
+        !gpu_ctx_buf_ok(batch->ctx, y, rows, 8))
+        return RCRE_ERR_INVALID_ARG;
+    RCRE_GpuCmd cmd = {0};
+    cmd.op = GPU_CMD_SPMV_F64;
+    cmd.a = rows;
+    cmd.bufs[0] = rp; cmd.bufs[1] = ci; cmd.bufs[2] = val;
+    cmd.bufs[3] = x; cmd.bufs[4] = y;
+    return gpu_batch_push(batch, &cmd);
+}
+
+int rcre_gpu_batch_axpy_f32(RCRE_GpuBatch* batch, size_t n, float a,
+                            RCRE_GpuBuf* x, RCRE_GpuBuf* y) {
+    if (!batch || !gpu_ctx_buf_ok(batch->ctx, x, n, 4) ||
+        !gpu_ctx_buf_ok(batch->ctx, y, n, 4))
+        return RCRE_ERR_INVALID_ARG;
+    RCRE_GpuCmd cmd = {0};
+    cmd.op = GPU_CMD_AXPY_F32;
+    cmd.a = n; cmd.fscalar1 = a;
+    cmd.bufs[0] = x; cmd.bufs[1] = y;
+    return gpu_batch_push(batch, &cmd);
+}
+
+int rcre_gpu_batch_axpy_f64(RCRE_GpuBatch* batch, size_t n, double a,
+                            RCRE_GpuBuf* x, RCRE_GpuBuf* y) {
+    if (!batch || !gpu_ctx_buf_ok(batch->ctx, x, n, 8) ||
+        !gpu_ctx_buf_ok(batch->ctx, y, n, 8))
+        return RCRE_ERR_INVALID_ARG;
+    RCRE_GpuCmd cmd = {0};
+    cmd.op = GPU_CMD_AXPY_F64;
+    cmd.a = n; cmd.dscalar1 = a;
+    cmd.bufs[0] = x; cmd.bufs[1] = y;
+    return gpu_batch_push(batch, &cmd);
+}
+
+int rcre_gpu_batch_dot_f32(RCRE_GpuBatch* batch, size_t n,
+                           RCRE_GpuBuf* x, RCRE_GpuBuf* y, RCRE_GpuBuf* out) {
+    if (!batch || !gpu_ctx_buf_ok(batch->ctx, x, n, 4) ||
+        !gpu_ctx_buf_ok(batch->ctx, y, n, 4) ||
+        !gpu_ctx_buf_ok(batch->ctx, out, 1, 4))
+        return RCRE_ERR_INVALID_ARG;
+    RCRE_GpuCmd cmd = {0};
+    cmd.op = GPU_CMD_DOT_F32;
+    cmd.a = n;
+    cmd.bufs[0] = x; cmd.bufs[1] = y; cmd.bufs[2] = out;
+    return gpu_batch_push(batch, &cmd);
+}
+
+int rcre_gpu_batch_dot_f64(RCRE_GpuBatch* batch, size_t n,
+                           RCRE_GpuBuf* x, RCRE_GpuBuf* y, RCRE_GpuBuf* out) {
+    if (!batch || !gpu_ctx_buf_ok(batch->ctx, x, n, 8) ||
+        !gpu_ctx_buf_ok(batch->ctx, y, n, 8) ||
+        !gpu_ctx_buf_ok(batch->ctx, out, 1, 8))
+        return RCRE_ERR_INVALID_ARG;
+    RCRE_GpuCmd cmd = {0};
+    cmd.op = GPU_CMD_DOT_F64;
+    cmd.a = n;
+    cmd.bufs[0] = x; cmd.bufs[1] = y; cmd.bufs[2] = out;
+    return gpu_batch_push(batch, &cmd);
+}
+
+int rcre_gpu_batch_xpby_f64(RCRE_GpuBatch* batch, size_t n, double b,
+                            RCRE_GpuBuf* x, RCRE_GpuBuf* y) {
+    if (!batch || !batch->ctx->be->xpby_f64 ||
+        !gpu_ctx_buf_ok(batch->ctx, x, n, 8) ||
+        !gpu_ctx_buf_ok(batch->ctx, y, n, 8))
+        return RCRE_ERR_INVALID_ARG;
+    RCRE_GpuCmd cmd = {0};
+    cmd.op = GPU_CMD_XPBY_F64;
+    cmd.a = n; cmd.dscalar1 = b;
+    cmd.bufs[0] = x; cmd.bufs[1] = y;
+    return gpu_batch_push(batch, &cmd);
+}
+
+int rcre_gpu_batch_mul_f64(RCRE_GpuBatch* batch, size_t n,
+                           RCRE_GpuBuf* a, RCRE_GpuBuf* x, RCRE_GpuBuf* y) {
+    if (!batch || !batch->ctx->be->mul_f64 ||
+        !gpu_ctx_buf_ok(batch->ctx, a, n, 8) ||
+        !gpu_ctx_buf_ok(batch->ctx, x, n, 8) ||
+        !gpu_ctx_buf_ok(batch->ctx, y, n, 8))
+        return RCRE_ERR_INVALID_ARG;
+    RCRE_GpuCmd cmd = {0};
+    cmd.op = GPU_CMD_MUL_F64;
+    cmd.a = n;
+    cmd.bufs[0] = a; cmd.bufs[1] = x; cmd.bufs[2] = y;
+    return gpu_batch_push(batch, &cmd);
+}
+
+int rcre_gpu_batch_cg_update_xr_f64(RCRE_GpuBatch* batch, size_t n,
+                                    RCRE_GpuBuf* d_gam, RCRE_GpuBuf* d_den,
+                                    RCRE_GpuBuf* p, RCRE_GpuBuf* w,
+                                    RCRE_GpuBuf* x, RCRE_GpuBuf* r) {
+    if (!batch || !batch->ctx->be->cg_update_xr_f64 ||
+        !gpu_ctx_buf_ok(batch->ctx, d_gam, 1, 8) ||
+        !gpu_ctx_buf_ok(batch->ctx, d_den, 1, 8) ||
+        !gpu_ctx_buf_ok(batch->ctx, p, n, 8) ||
+        !gpu_ctx_buf_ok(batch->ctx, w, n, 8) ||
+        !gpu_ctx_buf_ok(batch->ctx, x, n, 8) ||
+        !gpu_ctx_buf_ok(batch->ctx, r, n, 8))
+        return RCRE_ERR_INVALID_ARG;
+    RCRE_GpuCmd cmd = {0};
+    cmd.op = GPU_CMD_CG_UPDATE_XR_F64;
+    cmd.a = n;
+    cmd.bufs[0] = d_gam; cmd.bufs[1] = d_den;
+    cmd.bufs[2] = p; cmd.bufs[3] = w;
+    cmd.bufs[4] = x; cmd.bufs[5] = r;
+    return gpu_batch_push(batch, &cmd);
+}
+
+int rcre_gpu_batch_cg_update_p_f64(RCRE_GpuBatch* batch, size_t n,
+                                   RCRE_GpuBuf* d_gam, RCRE_GpuBuf* d_gam_new,
+                                   RCRE_GpuBuf* z, RCRE_GpuBuf* p) {
+    if (!batch || !batch->ctx->be->cg_update_p_f64 ||
+        !gpu_ctx_buf_ok(batch->ctx, d_gam, 1, 8) ||
+        !gpu_ctx_buf_ok(batch->ctx, d_gam_new, 1, 8) ||
+        !gpu_ctx_buf_ok(batch->ctx, z, n, 8) ||
+        !gpu_ctx_buf_ok(batch->ctx, p, n, 8))
+        return RCRE_ERR_INVALID_ARG;
+    RCRE_GpuCmd cmd = {0};
+    cmd.op = GPU_CMD_CG_UPDATE_P_F64;
+    cmd.a = n;
+    cmd.bufs[0] = d_gam; cmd.bufs[1] = d_gam_new;
+    cmd.bufs[2] = z; cmd.bufs[3] = p;
+    return gpu_batch_push(batch, &cmd);
+}
+
+int rcre_gpu_batch_philox4x32_fill(RCRE_GpuBatch* batch, size_t n,
+                                   uint64_t counter0, uint64_t key,
+                                   RCRE_GpuBuf* out) {
+    if (!batch || !gpu_ctx_buf_ok(batch->ctx, out, n, 4))
+        return RCRE_ERR_INVALID_ARG;
+    RCRE_GpuCmd cmd = {0};
+    cmd.op = GPU_CMD_PHILOX;
+    cmd.a = n; cmd.u1 = counter0; cmd.u2 = key;
+    cmd.bufs[0] = out;
+    return gpu_batch_push(batch, &cmd);
+}
+
+int rcre_gpu_batch_submit(RCRE_GpuBatch* batch) {
+    if (!batch || !batch->ctx) return RCRE_ERR_INVALID_ARG;
+    RCRE_GpuCtx* ctx = batch->ctx;
+    int rc = RCRE_OK;
+    for (size_t i = 0; i < batch->count && rc == RCRE_OK; ++i) {
+        const RCRE_GpuCmd* cmd = &batch->cmds[i];
+        switch (cmd->op) {
+            case GPU_CMD_H2D:
+                rc = rcre_gpu_h2d_async(ctx, cmd->bufs[0], cmd->src_ptr, cmd->a);
+                break;
+            case GPU_CMD_D2H:
+                rc = rcre_gpu_d2h_async(ctx, cmd->dst_ptr, cmd->bufs[0], cmd->a);
+                break;
+            case GPU_CMD_D2D:
+                rc = rcre_gpu_d2d(ctx, cmd->bufs[0], cmd->bufs[1], cmd->a);
+                break;
+            case GPU_CMD_GEMM_F32:
+                rc = ctx->be->gemm_f32(ctx, cmd->a, cmd->b, cmd->c,
+                                       cmd->fscalar1, cmd->bufs[0], cmd->lda,
+                                       cmd->bufs[1], cmd->ldb, cmd->fscalar2,
+                                       cmd->bufs[2], cmd->ldc);
+                break;
+            case GPU_CMD_GEMM_F64:
+                rc = ctx->be->gemm_f64(ctx, cmd->a, cmd->b, cmd->c,
+                                       cmd->dscalar1, cmd->bufs[0], cmd->lda,
+                                       cmd->bufs[1], cmd->ldb, cmd->dscalar2,
+                                       cmd->bufs[2], cmd->ldc);
+                break;
+            case GPU_CMD_SPMV_F32:
+                rc = ctx->be->spmv_f32(ctx, cmd->a, cmd->bufs[0], cmd->bufs[1],
+                                       cmd->bufs[2], cmd->bufs[3], cmd->bufs[4]);
+                break;
+            case GPU_CMD_SPMV_F64:
+                rc = ctx->be->spmv_f64(ctx, cmd->a, cmd->bufs[0], cmd->bufs[1],
+                                       cmd->bufs[2], cmd->bufs[3], cmd->bufs[4]);
+                break;
+            case GPU_CMD_AXPY_F32:
+                rc = ctx->be->axpy_f32(ctx, cmd->a, cmd->fscalar1,
+                                       cmd->bufs[0], cmd->bufs[1]);
+                break;
+            case GPU_CMD_AXPY_F64:
+                rc = ctx->be->axpy_f64(ctx, cmd->a, cmd->dscalar1,
+                                       cmd->bufs[0], cmd->bufs[1]);
+                break;
+            case GPU_CMD_DOT_F32:
+                rc = ctx->be->dot_f32(ctx, cmd->a, cmd->bufs[0],
+                                      cmd->bufs[1], cmd->bufs[2]);
+                break;
+            case GPU_CMD_DOT_F64:
+                rc = ctx->be->dot_f64(ctx, cmd->a, cmd->bufs[0],
+                                      cmd->bufs[1], cmd->bufs[2]);
+                break;
+            case GPU_CMD_XPBY_F64:
+                rc = ctx->be->xpby_f64(ctx, cmd->a, cmd->dscalar1,
+                                       cmd->bufs[0], cmd->bufs[1]);
+                break;
+            case GPU_CMD_MUL_F64:
+                rc = ctx->be->mul_f64(ctx, cmd->a, cmd->bufs[0],
+                                      cmd->bufs[1], cmd->bufs[2]);
+                break;
+            case GPU_CMD_CG_UPDATE_XR_F64:
+                rc = ctx->be->cg_update_xr_f64(ctx, cmd->a, cmd->bufs[0],
+                                               cmd->bufs[1], cmd->bufs[2],
+                                               cmd->bufs[3], cmd->bufs[4],
+                                               cmd->bufs[5]);
+                break;
+            case GPU_CMD_CG_UPDATE_P_F64:
+                rc = ctx->be->cg_update_p_f64(ctx, cmd->a, cmd->bufs[0],
+                                              cmd->bufs[1], cmd->bufs[2],
+                                              cmd->bufs[3]);
+                break;
+            case GPU_CMD_PHILOX:
+                rc = ctx->be->philox_fill(ctx, cmd->a, cmd->u1, cmd->u2,
+                                          cmd->bufs[0]);
+                break;
+            default:
+                rc = RCRE_ERR_INVALID_ARG;
+                break;
+        }
+    }
+    if (rc == RCRE_OK && batch->ev && ctx->be->event_record) {
+        rc = ctx->be->event_record(ctx, batch->ev);
+    }
+    if (rc == RCRE_OK) batch->submitted = 1;
+    return rc;
+}
+
+int rcre_gpu_batch_wait(RCRE_GpuBatch* batch) {
+    if (!batch || !batch->ctx) return RCRE_ERR_INVALID_ARG;
+    if (!batch->submitted) return RCRE_OK;
+    int rc = RCRE_OK;
+    if (batch->ev && batch->ctx->be->event_wait) {
+        rc = batch->ctx->be->event_wait(batch->ctx, batch->ev);
+    } else {
+        rc = rcre_gpu_synchronize(batch->ctx);
+    }
+    batch->submitted = 0;
+    return rc;
+}
+
+/* ========================================================================= */
+/* managed convenience (reusable grow-only scratch, async stream, beta=0 opt)*/
 /* ========================================================================= */
 
 int rcre_gpu_gemm_f32_host(RCRE_GpuCtx* ctx, size_t m, size_t n, size_t k,
                            float alpha, const float* A, size_t lda,
                            const float* B, size_t ldb, float beta,
                            float* C, size_t ldc) {
-    if (!ctx || !A || !B || !C) return RCRE_ERR_INVALID_ARG;
-    RCRE_GpuBuf* dA = rcre_gpu_alloc(ctx, m * k * 4);
-    RCRE_GpuBuf* dB = rcre_gpu_alloc(ctx, k * n * 4);
-    RCRE_GpuBuf* dC = rcre_gpu_alloc(ctx, m * n * 4);
-    if (!dA || !dB || !dC) {
-        rcre_gpu_free(dA); rcre_gpu_free(dB); rcre_gpu_free(dC);
-        return RCRE_ERR_OUT_OF_MEMORY;
-    }
-    int rc = rcre_gpu_h2d(ctx, dA, A, m * k * 4);
-    rc = (rc == RCRE_OK) ? rcre_gpu_h2d(ctx, dB, B, k * n * 4) : rc;
-    rc = (rc == RCRE_OK) ? rcre_gpu_h2d(ctx, dC, C, m * n * 4) : rc;
-    rc = (rc == RCRE_OK)
-             ? rcre_gpu_gemm_f32_ctx(ctx, m, n, k, alpha, dA, lda, dB, ldb,
-                                     beta, dC, ldc)
-             : rc;
-    rc = (rc == RCRE_OK) ? rcre_gpu_d2h(ctx, C, dC, m * n * 4) : rc;
-    rc = (rc == RCRE_OK) ? rcre_gpu_synchronize(ctx) : rc;
-    rcre_gpu_free(dA); rcre_gpu_free(dB); rcre_gpu_free(dC);
+    if (!ctx || !A || !B || !C || m == 0 || n == 0 || k == 0)
+        return RCRE_ERR_INVALID_ARG;
+    size_t a_bytes = ((lda > k) ? m * lda : m * k) * 4u;
+    size_t b_bytes = ((ldb > n) ? k * ldb : k * n) * 4u;
+    size_t c_bytes = ((ldc > n) ? m * ldc : m * n) * 4u;
+    RCRE_GpuBuf* dA = gpu_ctx_ensure_scratch(ctx, 0, a_bytes);
+    RCRE_GpuBuf* dB = gpu_ctx_ensure_scratch(ctx, 1, b_bytes);
+    RCRE_GpuBuf* dC = gpu_ctx_ensure_scratch(ctx, 2, c_bytes);
+    if (!dA || !dB || !dC) return RCRE_ERR_OUT_OF_MEMORY;
+
+    int rc = rcre_gpu_h2d_async(ctx, dA, A, a_bytes);
+    if (rc == RCRE_OK) rc = rcre_gpu_h2d_async(ctx, dB, B, b_bytes);
+    if (rc == RCRE_OK && beta != 0.0f) rc = rcre_gpu_h2d_async(ctx, dC, C, c_bytes);
+    if (rc == RCRE_OK)
+        rc = rcre_gpu_gemm_f32_ctx(ctx, m, n, k, alpha, dA, lda, dB, ldb,
+                                   beta, dC, ldc);
+    if (rc == RCRE_OK) rc = rcre_gpu_d2h_async(ctx, C, dC, c_bytes);
+    if (rc == RCRE_OK) rc = rcre_gpu_synchronize(ctx);
     return rc;
 }
 
@@ -21952,40 +26727,30 @@ int rcre_gpu_gemm_f64_host(RCRE_GpuCtx* ctx, size_t m, size_t n, size_t k,
                            double alpha, const double* A, size_t lda,
                            const double* B, size_t ldb, double beta,
                            double* C, size_t ldc) {
-    if (!ctx || !A || !B || !C) return RCRE_ERR_INVALID_ARG;
-    RCRE_GpuBuf* dA = rcre_gpu_alloc(ctx, m * k * 8);
-    RCRE_GpuBuf* dB = rcre_gpu_alloc(ctx, k * n * 8);
-    RCRE_GpuBuf* dC = rcre_gpu_alloc(ctx, m * n * 8);
-    if (!dA || !dB || !dC) {
-        rcre_gpu_free(dA); rcre_gpu_free(dB); rcre_gpu_free(dC);
-        return RCRE_ERR_OUT_OF_MEMORY;
-    }
-    int rc = rcre_gpu_h2d(ctx, dA, A, m * k * 8);
-    rc = (rc == RCRE_OK) ? rcre_gpu_h2d(ctx, dB, B, k * n * 8) : rc;
-    rc = (rc == RCRE_OK) ? rcre_gpu_h2d(ctx, dC, C, m * n * 8) : rc;
-    rc = (rc == RCRE_OK)
-             ? rcre_gpu_gemm_f64_ctx(ctx, m, n, k, alpha, dA, lda, dB, ldb,
-                                     beta, dC, ldc)
-             : rc;
-    rc = (rc == RCRE_OK) ? rcre_gpu_d2h(ctx, C, dC, m * n * 8) : rc;
-    rc = (rc == RCRE_OK) ? rcre_gpu_synchronize(ctx) : rc;
-    rcre_gpu_free(dA); rcre_gpu_free(dB); rcre_gpu_free(dC);
+    if (!ctx || !A || !B || !C || m == 0 || n == 0 || k == 0)
+        return RCRE_ERR_INVALID_ARG;
+    size_t a_bytes = ((lda > k) ? m * lda : m * k) * 8u;
+    size_t b_bytes = ((ldb > n) ? k * ldb : k * n) * 8u;
+    size_t c_bytes = ((ldc > n) ? m * ldc : m * n) * 8u;
+    RCRE_GpuBuf* dA = gpu_ctx_ensure_scratch(ctx, 0, a_bytes);
+    RCRE_GpuBuf* dB = gpu_ctx_ensure_scratch(ctx, 1, b_bytes);
+    RCRE_GpuBuf* dC = gpu_ctx_ensure_scratch(ctx, 2, c_bytes);
+    if (!dA || !dB || !dC) return RCRE_ERR_OUT_OF_MEMORY;
+
+    int rc = rcre_gpu_h2d_async(ctx, dA, A, a_bytes);
+    if (rc == RCRE_OK) rc = rcre_gpu_h2d_async(ctx, dB, B, b_bytes);
+    if (rc == RCRE_OK && beta != 0.0) rc = rcre_gpu_h2d_async(ctx, dC, C, c_bytes);
+    if (rc == RCRE_OK)
+        rc = rcre_gpu_gemm_f64_ctx(ctx, m, n, k, alpha, dA, lda, dB, ldb,
+                                   beta, dC, ldc);
+    if (rc == RCRE_OK) rc = rcre_gpu_d2h_async(ctx, C, dC, c_bytes);
+    if (rc == RCRE_OK) rc = rcre_gpu_synchronize(ctx);
     return rc;
 }
 
 /* ========================================================================= */
 /* CPU reference backend (the conformance oracle)                            */
 /* ========================================================================= */
-/*
- * Every op delegates to the core/HAL function the CPU solver paths use,
- * so this backend is bit-identical to the CPU reference BY CONSTRUCTION:
- *
- *   gemm  -> rcre_linalg_gemm_f32/f64 (HAL-dispatched, H0/H2)
- *   spmv  -> rcre_spmv_f32/f64        (H4)
- *   axpy  -> rcre_linalg_axpy_f32/f64 (H0)
- *   dot   -> rcre_linalg_dot_f32/f64  (H0)
- *   philox-> rcre_rng_philox4x32_fill (H6 core)
- */
 
 static int cpu_available(void) { return 1; }
 
@@ -22010,6 +26775,13 @@ static int cpu_h2d(RCRE_GpuCtx* ctx, RCRE_GpuBuf* dst, const void* src,
 static int cpu_d2h(RCRE_GpuCtx* ctx, void* dst, RCRE_GpuBuf* src, size_t bytes) {
     (void)ctx;
     if (bytes) memcpy(dst, src->native, bytes);
+    return RCRE_OK;
+}
+
+static int cpu_d2d(RCRE_GpuCtx* ctx, RCRE_GpuBuf* dst, RCRE_GpuBuf* src,
+                   size_t bytes) {
+    (void)ctx;
+    if (bytes) memmove(dst->native, src->native, bytes);
     return RCRE_OK;
 }
 
@@ -22082,18 +26854,69 @@ static int cpu_axpy_f64(RCRE_GpuCtx* ctx, size_t n, double a,
 static int cpu_dot_f32(RCRE_GpuCtx* ctx, size_t n, RCRE_GpuBuf* x,
                        RCRE_GpuBuf* y, RCRE_GpuBuf* out) {
     (void)ctx;
-    float d = rcre_linalg_dot_f32((const float*)x->native,
-                                  (const float*)y->native, n);
-    *(float*)out->native = d;
+    *(float*)out->native = rcre_linalg_dot_f32((const float*)x->native,
+                                               (const float*)y->native, n);
     return RCRE_OK;
 }
 
 static int cpu_dot_f64(RCRE_GpuCtx* ctx, size_t n, RCRE_GpuBuf* x,
                        RCRE_GpuBuf* y, RCRE_GpuBuf* out) {
     (void)ctx;
-    double d = rcre_linalg_dot_f64((const double*)x->native,
-                                   (const double*)y->native, n);
-    *(double*)out->native = d;
+    *(double*)out->native = rcre_linalg_dot_f64((const double*)x->native,
+                                                (const double*)y->native, n);
+    return RCRE_OK;
+}
+
+static int cpu_xpby_f64(RCRE_GpuCtx* ctx, size_t n, double b,
+                        RCRE_GpuBuf* x, RCRE_GpuBuf* y) {
+    (void)ctx;
+    const double* xp = (const double*)x->native;
+    double* yp = (double*)y->native;
+    for (size_t i = 0; i < n; ++i) yp[i] = xp[i] + b * yp[i];
+    return RCRE_OK;
+}
+
+static int cpu_mul_f64(RCRE_GpuCtx* ctx, size_t n, RCRE_GpuBuf* a,
+                       RCRE_GpuBuf* x, RCRE_GpuBuf* y) {
+    (void)ctx;
+    const double* ap = (const double*)a->native;
+    const double* xp = (const double*)x->native;
+    double* yp = (double*)y->native;
+    for (size_t i = 0; i < n; ++i) yp[i] = ap[i] * xp[i];
+    return RCRE_OK;
+}
+
+static int cpu_cg_update_xr_f64(RCRE_GpuCtx* ctx, size_t n,
+                                RCRE_GpuBuf* d_gam, RCRE_GpuBuf* d_den,
+                                RCRE_GpuBuf* p, RCRE_GpuBuf* w,
+                                RCRE_GpuBuf* x, RCRE_GpuBuf* r) {
+    (void)ctx;
+    double gam = *(const double*)d_gam->native;
+    double den = *(const double*)d_den->native;
+    double alpha = (fabs(den) > 1e-300 && gam > 0.0) ? (gam / den) : 0.0;
+    const double* pp = (const double*)p->native;
+    const double* wp = (const double*)w->native;
+    double* xp = (double*)x->native;
+    double* rp = (double*)r->native;
+    for (size_t i = 0; i < n; ++i) {
+        xp[i] += alpha * pp[i];
+        rp[i] -= alpha * wp[i];
+    }
+    return RCRE_OK;
+}
+
+static int cpu_cg_update_p_f64(RCRE_GpuCtx* ctx, size_t n,
+                               RCRE_GpuBuf* d_gam, RCRE_GpuBuf* d_gam_new,
+                               RCRE_GpuBuf* z, RCRE_GpuBuf* p) {
+    (void)ctx;
+    double gam = *(const double*)d_gam->native;
+    double gam_new = *(const double*)d_gam_new->native;
+    double beta = (fabs(gam) > 1e-300) ? (gam_new / gam) : 0.0;
+    const double* zp = (const double*)z->native;
+    double* pp = (double*)p->native;
+    for (size_t i = 0; i < n; ++i) {
+        pp[i] = zp[i] + beta * pp[i];
+    }
     return RCRE_OK;
 }
 
@@ -22103,6 +26926,11 @@ static int cpu_philox_fill(RCRE_GpuCtx* ctx, size_t n, uint64_t c0,
     return rcre_rng_philox4x32_fill((uint32_t*)out->native, n, c0, key);
 }
 
+static void* cpu_event_create(RCRE_GpuCtx* ctx) { (void)ctx; return NULL; }
+static void  cpu_event_destroy(RCRE_GpuCtx* ctx, void* ev) { (void)ctx; (void)ev; }
+static int   cpu_event_record(RCRE_GpuCtx* ctx, void* ev) { (void)ctx; (void)ev; return RCRE_OK; }
+static int   cpu_event_wait(RCRE_GpuCtx* ctx, void* ev) { (void)ctx; (void)ev; return RCRE_OK; }
+
 static RCRE_GpuBackend g_cpu_be = {
     "cpu", cpu_available, cpu_desc,
     cpu_alloc, cpu_free_buf, cpu_h2d, cpu_d2h, cpu_sync,
@@ -22111,11 +26939,14 @@ static RCRE_GpuBackend g_cpu_be = {
     cpu_axpy_f32, cpu_axpy_f64,
     cpu_dot_f32, cpu_dot_f64,
     cpu_philox_fill,
+    NULL, NULL,
+    cpu_h2d, cpu_d2h, cpu_d2d,
+    cpu_xpby_f64, cpu_mul_f64,
+    cpu_cg_update_xr_f64, cpu_cg_update_p_f64,
+    cpu_event_create, cpu_event_destroy,
+    cpu_event_record, cpu_event_wait
 };
 
-/* Register before main() runs (see the H5 hook lesson: this TU is
- * always compiled into the binaries that use the bridge, so its
- * constructor is guaranteed to run; no weak symbols involved). */
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((constructor))
 #endif
@@ -22234,6 +27065,8 @@ RCRE_NODISCARD int rcre_dist_gather_rows_f64(RCRE_MpiCtx* ctx, int n, int r0,
     const int size = rcre_mpi_size(ctx);
     const int rank = rcre_mpi_rank(ctx);
     if (size - 1 > RCRE_DIST_MAX_PEERS) return -1;
+    /* Copy our own owned block into y_full before exchanging with peers. */
+    memcpy(&y_full[r0], y_local, (size_t)(r1 - r0) * sizeof(double));
     /* non-blocking, all-to-all: send my block to every other rank,
      * receive each sender's block at its deterministic partition
      * offset (the partition is a pure function of (n, size, rank)) */
@@ -22364,8 +27197,6 @@ RCRE_NODISCARD int rcre_dist_stencil5_f64(RCRE_MpiCtx* ctx, size_t nx,
         free(halo_dn);
         return -2;
     }
-    free(halo_up);
-    free(halo_dn);
 
     /* compute the owned rows with the CORE expression (same operation
      * order; the halo values are the true neighbor rows, so the
@@ -22389,6 +27220,8 @@ RCRE_NODISCARD int rcre_dist_stencil5_f64(RCRE_MpiCtx* ctx, size_t nx,
             vrow[i] = acc;
         }
     }
+    free(halo_up);
+    free(halo_dn);
     return 0;
 }
 
@@ -22674,6 +27507,10 @@ __attribute__((constructor)) static void mpi_ctx_register_loopback(void) {
 
 #include <mpi.h>
 
+struct RCRE_MpiCtx {
+    RCRE_MpiBackend* be;
+};
+
 #define RCRE_MPI_MAX_REQ 64
 
 typedef struct {
@@ -22691,11 +27528,19 @@ static int req_alloc(void) {
     return -1;
 }
 
+static void mpi_real_atexit(void) {
+    int init = 0, fin = 0;
+    MPI_Initialized(&init);
+    MPI_Finalized(&fin);
+    if (init && !fin) MPI_Finalize();
+}
+
 static RCRE_MpiCtx* mpi_open(void) {
     int init = 0;
     MPI_Initialized(&init);
     if (!init) {
         if (MPI_Init(NULL, NULL) != MPI_SUCCESS) return NULL;
+        atexit(mpi_real_atexit);
     }
     return (RCRE_MpiCtx*)calloc(1, sizeof(RCRE_MpiCtx));
 }
@@ -23089,6 +27934,7 @@ RCRE_NODISCARD int rcre_tensor_adapt(const RCRE_Tensor* src,
  * outer loops, multi-camera capture streams, or high-level spatial tile decomposition.
  */
 
+#include <stddef.h>
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <unistd.h>
@@ -23101,12 +27947,13 @@ RCRE_NODISCARD int rcre_tensor_adapt(const RCRE_Tensor* src,
 #endif
 
 typedef struct RCRE_WorkBatch {
-    rcre_task_fn         task_fn;
-    rcre_task_indexed_fn task_indexed_fn;
-    void*                arg;
-    size_t               total_tasks;
-    atomic_size_t        next_task;
-    atomic_size_t        completed_tasks;
+    _Alignas(64) rcre_task_fn         task_fn;
+    rcre_task_indexed_fn              task_indexed_fn;
+    void*                             arg;
+    size_t                            total_tasks;
+    _Alignas(64) atomic_size_t        next_task;
+    _Alignas(64) atomic_size_t        completed_tasks;
+    char                              _pad_end[64 - sizeof(atomic_size_t)];
 } RCRE_WorkBatch;
 
 typedef struct RCRE_WorkerSlotArg {
@@ -23127,6 +27974,16 @@ struct RCRE_ThreadPool {
     bool                has_batch;
     bool                stop;
 };
+
+_Static_assert(offsetof(RCRE_WorkBatch, next_task) >= 64,
+               "RCRE_WorkBatch.next_task must sit on its own cache line");
+_Static_assert(offsetof(RCRE_WorkBatch, completed_tasks) - offsetof(RCRE_WorkBatch, next_task) >= 64,
+               "RCRE_WorkBatch.completed_tasks must not share a cache line with next_task");
+_Static_assert(_Alignof(struct RCRE_ThreadPool) >= 64,
+               "RCRE_ThreadPool must be at least 64-byte aligned");
+
+/* Per-thread nesting depth guard: degrades nested parallel_for calls to serial. */
+static _Thread_local unsigned int s_rcre_tp_nest_depth = 0;
 
 static void tp_apply_worker_qos(RCRE_QoSClass qos) {
 #if defined(__APPLE__)
@@ -23169,7 +28026,7 @@ static void* worker_routine(void* arg) {
     while (true) {
         pthread_mutex_lock(&pool->lock);
         while (!pool->stop && (!pool->has_batch ||
-               atomic_load(&pool->batch.next_task) >= pool->batch.total_tasks)) {
+               atomic_load_explicit(&pool->batch.next_task, memory_order_relaxed) >= pool->batch.total_tasks)) {
             pthread_cond_wait(&pool->work_cond, &pool->lock);
         }
 
@@ -23185,9 +28042,11 @@ static void* worker_routine(void* arg) {
         void* fn_arg = pool->batch.arg;
         pthread_mutex_unlock(&pool->lock);
 
-        /* Work-stealing atomic loop */
+        /* Work-stealing atomic loop with aggregated per-drain completion */
+        size_t local_done = 0;
+        s_rcre_tp_nest_depth++;
         while (true) {
-            size_t task_id = atomic_fetch_add(&pool->batch.next_task, 1);
+            size_t task_id = atomic_fetch_add_explicit(&pool->batch.next_task, 1, memory_order_relaxed);
             if (task_id >= total) {
                 break;
             }
@@ -23197,13 +28056,18 @@ static void* worker_routine(void* arg) {
             } else if (fn) {
                 fn(fn_arg, task_id);
             }
-            atomic_fetch_add(&pool->batch.completed_tasks, 1);
+            local_done++;
+        }
+        s_rcre_tp_nest_depth--;
+
+        if (local_done > 0) {
+            atomic_fetch_add_explicit(&pool->batch.completed_tasks, local_done, memory_order_release);
         }
 
         pthread_mutex_lock(&pool->lock);
         pool->active_workers--;
         if (pool->active_workers == 0 &&
-            atomic_load(&pool->batch.completed_tasks) >= pool->batch.total_tasks) {
+            atomic_load_explicit(&pool->batch.completed_tasks, memory_order_acquire) >= pool->batch.total_tasks) {
             pthread_cond_broadcast(&pool->done_cond);
         }
         pthread_mutex_unlock(&pool->lock);
@@ -23225,11 +28089,25 @@ RCRE_NODISCARD RCRE_ThreadPool* rcre_threadpool_create_ex(size_t num_threads, RC
         }
     }
 
-    RCRE_ThreadPool* pool = (RCRE_ThreadPool*)malloc(sizeof(RCRE_ThreadPool));
+    RCRE_ThreadPool* pool = NULL;
+#if defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200112L
+    if (posix_memalign((void**)&pool, 64, sizeof(RCRE_ThreadPool)) != 0) {
+        return NULL;
+    }
+#else
+    size_t aligned_sz = (sizeof(RCRE_ThreadPool) + 63U) & ~((size_t)63U);
+    pool = (RCRE_ThreadPool*)aligned_alloc(64, aligned_sz);
     if (!pool) return NULL;
+#endif
 
     pool->num_threads = num_threads;
     pool->qos = qos;
+    pool->batch.task_fn = nullptr;
+    pool->batch.task_indexed_fn = nullptr;
+    pool->batch.arg = nullptr;
+    pool->batch.total_tasks = 0;
+    atomic_init(&pool->batch.next_task, 0);
+    atomic_init(&pool->batch.completed_tasks, 0);
     pool->active_workers = 0;
     pool->has_batch = false;
     pool->stop = false;
@@ -23243,6 +28121,9 @@ RCRE_NODISCARD RCRE_ThreadPool* rcre_threadpool_create_ex(size_t num_threads, RC
     if (!pool->threads || !pool->worker_args) {
         free(pool->threads);
         free(pool->worker_args);
+        pthread_mutex_destroy(&pool->lock);
+        pthread_cond_destroy(&pool->work_cond);
+        pthread_cond_destroy(&pool->done_cond);
         free(pool);
         return NULL;
     }
@@ -23280,7 +28161,7 @@ static void rcre_tp__dispatch_batch(
 ) {
     if (count == 0 || (!task && !task_indexed)) return;
 
-    if (!pool || pool->num_threads <= 1) {
+    if (!pool || pool->num_threads <= 1 || s_rcre_tp_nest_depth > 0) {
         for (size_t i = 0; i < count; ++i) {
             if (task_indexed) {
                 task_indexed(arg, i, 0);
@@ -23292,12 +28173,15 @@ static void rcre_tp__dispatch_batch(
     }
 
     pthread_mutex_lock(&pool->lock);
+    while (pool->has_batch) {
+        pthread_cond_wait(&pool->done_cond, &pool->lock);
+    }
     pool->batch.task_fn = task;
     pool->batch.task_indexed_fn = task_indexed;
     pool->batch.arg = arg;
     pool->batch.total_tasks = count;
-    atomic_init(&pool->batch.next_task, 0);
-    atomic_init(&pool->batch.completed_tasks, 0);
+    atomic_store_explicit(&pool->batch.next_task, 0, memory_order_relaxed);
+    atomic_store_explicit(&pool->batch.completed_tasks, 0, memory_order_relaxed);
     pool->has_batch = true;
     pthread_cond_broadcast(&pool->work_cond);
 
@@ -23305,8 +28189,10 @@ static void rcre_tp__dispatch_batch(
     size_t main_worker_id = pool->num_threads;
     pthread_mutex_unlock(&pool->lock);
 
+    size_t local_done = 0;
+    s_rcre_tp_nest_depth++;
     while (true) {
-        size_t task_id = atomic_fetch_add(&pool->batch.next_task, 1);
+        size_t task_id = atomic_fetch_add_explicit(&pool->batch.next_task, 1, memory_order_relaxed);
         if (task_id >= count) {
             break;
         }
@@ -23315,15 +28201,22 @@ static void rcre_tp__dispatch_batch(
         } else {
             task(arg, task_id);
         }
-        atomic_fetch_add(&pool->batch.completed_tasks, 1);
+        local_done++;
+    }
+    s_rcre_tp_nest_depth--;
+
+    if (local_done > 0) {
+        atomic_fetch_add_explicit(&pool->batch.completed_tasks, local_done, memory_order_release);
     }
 
     /* Wait for all tasks AND all in-flight worker drains to finish */
     pthread_mutex_lock(&pool->lock);
-    while (atomic_load(&pool->batch.completed_tasks) < count || pool->active_workers > 0) {
+    while (atomic_load_explicit(&pool->batch.completed_tasks, memory_order_acquire) < count ||
+           pool->active_workers > 0) {
         pthread_cond_wait(&pool->done_cond, &pool->lock);
     }
     pool->has_batch = false;
+    pthread_cond_broadcast(&pool->done_cond);
     pthread_mutex_unlock(&pool->lock);
 }
 
@@ -23590,10 +28483,15 @@ static uint64_t os_rss_bytes(void) {
 uint64_t rcre_prof_rss_bytes(void) { return os_rss_bytes(); }
 
 void rcre_prof_cpu_time_ns(uint64_t* user_ns, uint64_t* sys_ns) {
+#if defined(__APPLE__) || defined(__linux__)
     struct rusage ru;
     getrusage(RUSAGE_SELF, &ru);
     *user_ns = (uint64_t)ru.ru_utime.tv_sec * 1000000000ULL + (uint64_t)ru.ru_utime.tv_usec * 1000ULL;
     *sys_ns  = (uint64_t)ru.ru_stime.tv_sec * 1000000000ULL + (uint64_t)ru.ru_stime.tv_usec * 1000ULL;
+#else
+    *user_ns = 0;
+    *sys_ns  = 0;
+#endif
 }
 
 int rcre_prof_disk_io_bytes(uint64_t* read_bytes, uint64_t* write_bytes) {
@@ -29410,10 +34308,16 @@ static int rcre_io_safetensors_parse_archive(RCRE_SafeTensorsArchive* arch) {
             } else if (rcre_slice_eq_cstr(field_name, "shape")) {
                 size_t dim_count = 0;
                 if (!rcre_io_json_parse_u64_array(json, &pos, entry.shape, RCRE_MAX_DIMS, &dim_count) ||
-                    dim_count == 0 || dim_count > RCRE_MAX_DIMS) {
+                    dim_count > RCRE_MAX_DIMS) {
                     return RCRE_ERR_IO;
                 }
-                entry.ndim = (uint8_t)dim_count;
+                if (dim_count == 0) {
+                    /* 0-D scalar tensor (e.g., PyTorch BatchNorm2d.num_batches_tracked) */
+                    entry.ndim = 1;
+                    entry.shape[0] = 1;
+                } else {
+                    entry.ndim = (uint8_t)dim_count;
+                }
                 has_shape = true;
             } else if (rcre_slice_eq_cstr(field_name, "data_offsets")) {
                 size_t offs[2] = {0, 0};
@@ -34051,6 +38955,1129 @@ RCRE_NODISCARD int rcre_cv_resize_gm(const RCRE_Tensor* src, RCRE_Tensor* dst,
     return RCRE_OK;
 }
 
+/* --- Source: strip_pipeline.c --- */
+/**
+ * @file strip_pipeline.c
+ * @brief Bounded Strip-Streaming CV DAG Pipeline Executor over RCRE_Tensor.
+ *
+ * Fuses contiguous point and local-stencil stages into horizontal strips inside
+ * bounded per-worker RCRE_Arena ping-pong buffers with exact cumulative halo
+ * padding and top/bottom edge re-clamping after each stage.
+ */
+
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#define RCRE_CV_STRIP_SIMD_NEON 1
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#define RCRE_CV_STRIP_SIMD_WASM 1
+#elif defined(__AVX2__)
+#include <immintrin.h>
+#define RCRE_CV_STRIP_SIMD_AVX2 1
+#endif
+
+static double cv_strip_now_ms(void) {
+#if defined(CLOCK_MONOTONIC)
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
+#else
+    return (double)clock() * 1e3 / (double)CLOCKS_PER_SEC;
+#endif
+}
+
+static inline float cv_strip_clamp01(float v) {
+    if (v < 0.0f) return 0.0f;
+    if (v > 1.0f) return 1.0f;
+    return v;
+}
+
+static inline size_t cv_strip_clamp_idx(int idx, size_t len) {
+    if (idx < 0) return 0;
+    if ((size_t)idx >= len) return len - 1U;
+    return (size_t)idx;
+}
+
+static int cv_strip_stage_halo(const RCRE_CV_StripStage* st) {
+    switch (st->type) {
+    case RCRE_CV_STAGE_CONVOLVE_2D:
+        return st->p.convolve.ksize / 2;
+    case RCRE_CV_STAGE_GAUSSIAN_BLUR: {
+        int r = (int)ceilf(3.0f * st->p.blur.sigma);
+        if (r < 1) r = 1;
+        if (r > 64) r = 64;
+        return r;
+    }
+    case RCRE_CV_STAGE_SHARPEN: {
+        int r = (int)ceilf(3.0f * st->p.sharpen.sigma);
+        if (r < 1) r = 1;
+        if (r > 64) r = 64;
+        return r;
+    }
+    case RCRE_CV_STAGE_SOBEL_MAG:
+        return 1;
+    case RCRE_CV_STAGE_MORPHOLOGY:
+        return (st->p.morph.op == RCRE_CV_MORPH_OPEN || st->p.morph.op == RCRE_CV_MORPH_CLOSE)
+               ? (2 * st->p.morph.radius)
+               : st->p.morph.radius;
+    case RCRE_CV_STAGE_CUSTOM:
+        return st->p.custom.halo_radius;
+    default:
+        return 0;
+    }
+}
+
+static int cv_strip_build_gauss1d(float sigma, float* out_k, int max_radius) {
+    int r = (int)ceilf(3.0f * sigma);
+    if (r < 1) r = 1;
+    if (r > max_radius) r = max_radius;
+    int ksize = 2 * r + 1;
+    double sum = 0.0;
+    double inv_2s2 = 1.0 / (2.0 * (double)sigma * (double)sigma);
+    for (int i = 0; i < ksize; ++i) {
+        double d = (double)(i - r);
+        double w = exp(-(d * d) * inv_2s2);
+        out_k[i] = (float)w;
+        sum += w;
+    }
+    if (sum > 0.0) {
+        for (int i = 0; i < ksize; ++i) {
+            out_k[i] = (float)((double)out_k[i] / sum);
+        }
+    }
+    return r;
+}
+
+static void cv_strip_blur_h(float* dst, const float* src, size_t w, size_t h,
+                            size_t c, const float* k, int r, bool preserve_alpha) {
+    size_t alpha_ch = (preserve_alpha && c == 4U) ? 3U : c;
+#if defined(RCRE_CV_STRIP_SIMD_NEON)
+    if (c == 4U && w >= 2U) {
+        for (size_t y = 0; y < h; ++y) {
+            const float* srow = src + y * w * 4U;
+            float* drow = dst + y * w * 4U;
+            for (size_t x = 0; x < w; ++x) {
+                float32x4_t acc = vdupq_n_f32(0.0f);
+                for (int dx = -r; dx <= r; ++dx) {
+                    size_t sx = cv_strip_clamp_idx((int)x + dx, w);
+                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(srow + sx * 4U),
+                                                   vdupq_n_f32(k[dx + r])));
+                }
+                if (preserve_alpha) {
+                    acc = vsetq_lane_f32(srow[x * 4U + 3U], acc, 3);
+                }
+                vst1q_f32(drow + x * 4U, acc);
+            }
+        }
+        return;
+    }
+#elif defined(RCRE_CV_STRIP_SIMD_WASM)
+    if (c == 4U && w >= 2U) {
+        for (size_t y = 0; y < h; ++y) {
+            const float* srow = src + y * w * 4U;
+            float* drow = dst + y * w * 4U;
+            for (size_t x = 0; x < w; ++x) {
+                v128_t acc = wasm_f32x4_splat(0.0f);
+                for (int dx = -r; dx <= r; ++dx) {
+                    size_t sx = cv_strip_clamp_idx((int)x + dx, w);
+                    acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(srow + sx * 4U),
+                                                             wasm_f32x4_splat(k[dx + r])));
+                }
+                if (preserve_alpha) {
+                    acc = wasm_f32x4_replace_lane(acc, 3, srow[x * 4U + 3U]);
+                }
+                wasm_v128_store(drow + x * 4U, acc);
+            }
+        }
+        return;
+    }
+#elif defined(RCRE_CV_STRIP_SIMD_AVX2)
+    if (c == 4U && w >= 2U) {
+        for (size_t y = 0; y < h; ++y) {
+            const float* srow = src + y * w * 4U;
+            float* drow = dst + y * w * 4U;
+            size_t x = 0;
+            size_t x_hi = (w > (size_t)r) ? (w - (size_t)r) : 0U;
+            for (; x < (size_t)r && x < w; ++x) {
+                __m128 acc = _mm_setzero_ps();
+                for (int dx = -r; dx <= r; ++dx) {
+                    size_t sx = cv_strip_clamp_idx((int)x + dx, w);
+                    acc = _mm_add_ps(acc, _mm_mul_ps(_mm_loadu_ps(srow + sx * 4U),
+                                                     _mm_set1_ps(k[dx + r])));
+                }
+                _mm_storeu_ps(drow + x * 4U, acc);
+                if (preserve_alpha) drow[x * 4U + 3U] = srow[x * 4U + 3U];
+            }
+            for (; x + 1U < x_hi; x += 2U) {
+                __m256 acc = _mm256_setzero_ps();
+                for (int dx = -r; dx <= r; ++dx) {
+                    size_t sx = (size_t)((int)x + dx);
+                    acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(srow + sx * 4U),
+                                                           _mm256_set1_ps(k[dx + r])));
+                }
+                _mm256_storeu_ps(drow + x * 4U, acc);
+                if (preserve_alpha) {
+                    drow[x * 4U + 3U] = srow[x * 4U + 3U];
+                    drow[(x + 1U) * 4U + 3U] = srow[(x + 1U) * 4U + 3U];
+                }
+            }
+            for (; x < w; ++x) {
+                __m128 acc = _mm_setzero_ps();
+                for (int dx = -r; dx <= r; ++dx) {
+                    size_t sx = cv_strip_clamp_idx((int)x + dx, w);
+                    acc = _mm_add_ps(acc, _mm_mul_ps(_mm_loadu_ps(srow + sx * 4U),
+                                                     _mm_set1_ps(k[dx + r])));
+                }
+                _mm_storeu_ps(drow + x * 4U, acc);
+                if (preserve_alpha) drow[x * 4U + 3U] = srow[x * 4U + 3U];
+            }
+        }
+        return;
+    }
+#endif
+    for (size_t y = 0; y < h; ++y) {
+        const float* srow = src + y * w * c;
+        float* drow = dst + y * w * c;
+        for (size_t x = 0; x < w; ++x) {
+            for (size_t ch = 0; ch < alpha_ch; ++ch) {
+                float acc = 0.0f;
+                for (int dx = -r; dx <= r; ++dx) {
+                    size_t sx = cv_strip_clamp_idx((int)x + dx, w);
+                    acc += srow[sx * c + ch] * k[dx + r];
+                }
+                drow[x * c + ch] = acc;
+            }
+            if (alpha_ch < c) drow[x * c + 3U] = srow[x * c + 3U];
+        }
+    }
+}
+
+static void cv_strip_blur_v(float* dst, const float* src, size_t w, size_t h,
+                            size_t c, const float* k, int r, bool preserve_alpha) {
+    size_t alpha_ch = (preserve_alpha && c == 4U) ? 3U : c;
+#if defined(RCRE_CV_STRIP_SIMD_NEON)
+    if (c == 4U) {
+        for (size_t y = 0; y < h; ++y) {
+            float* drow = dst + y * w * 4U;
+            const float* orig_row = src + y * w * 4U;
+            for (size_t x = 0; x < w; ++x) {
+                float32x4_t acc = vdupq_n_f32(0.0f);
+                for (int dy = -r; dy <= r; ++dy) {
+                    size_t sy = cv_strip_clamp_idx((int)y + dy, h);
+                    acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(src + (sy * w + x) * 4U),
+                                                   vdupq_n_f32(k[dy + r])));
+                }
+                if (preserve_alpha) {
+                    acc = vsetq_lane_f32(orig_row[x * 4U + 3U], acc, 3);
+                }
+                vst1q_f32(drow + x * 4U, acc);
+            }
+        }
+        return;
+    }
+#elif defined(RCRE_CV_STRIP_SIMD_WASM)
+    if (c == 4U) {
+        for (size_t y = 0; y < h; ++y) {
+            float* drow = dst + y * w * 4U;
+            const float* orig_row = src + y * w * 4U;
+            for (size_t x = 0; x < w; ++x) {
+                v128_t acc = wasm_f32x4_splat(0.0f);
+                for (int dy = -r; dy <= r; ++dy) {
+                    size_t sy = cv_strip_clamp_idx((int)y + dy, h);
+                    acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_v128_load(src + (sy * w + x) * 4U),
+                                                             wasm_f32x4_splat(k[dy + r])));
+                }
+                if (preserve_alpha) {
+                    acc = wasm_f32x4_replace_lane(acc, 3, orig_row[x * 4U + 3U]);
+                }
+                wasm_v128_store(drow + x * 4U, acc);
+            }
+        }
+        return;
+    }
+#elif defined(RCRE_CV_STRIP_SIMD_AVX2)
+    if (c == 4U) {
+        for (size_t y = 0; y < h; ++y) {
+            float* drow = dst + y * w * 4U;
+            const float* orig_row = src + y * w * 4U;
+            size_t x = 0;
+            for (; x + 1U < w; x += 2U) {
+                __m256 acc = _mm256_setzero_ps();
+                for (int dy = -r; dy <= r; ++dy) {
+                    size_t sy = cv_strip_clamp_idx((int)y + dy, h);
+                    acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(src + (sy * w + x) * 4U),
+                                                           _mm256_set1_ps(k[dy + r])));
+                }
+                _mm256_storeu_ps(drow + x * 4U, acc);
+                if (preserve_alpha) {
+                    drow[x * 4U + 3U] = orig_row[x * 4U + 3U];
+                    drow[(x + 1U) * 4U + 3U] = orig_row[(x + 1U) * 4U + 3U];
+                }
+            }
+            for (; x < w; ++x) {
+                __m128 acc = _mm_setzero_ps();
+                for (int dy = -r; dy <= r; ++dy) {
+                    size_t sy = cv_strip_clamp_idx((int)y + dy, h);
+                    acc = _mm_add_ps(acc, _mm_mul_ps(_mm_loadu_ps(src + (sy * w + x) * 4U),
+                                                     _mm_set1_ps(k[dy + r])));
+                }
+                _mm_storeu_ps(drow + x * 4U, acc);
+                if (preserve_alpha) drow[x * 4U + 3U] = orig_row[x * 4U + 3U];
+            }
+        }
+        return;
+    }
+#endif
+    for (size_t y = 0; y < h; ++y) {
+        float* drow = dst + y * w * c;
+        const float* orig_row = src + y * w * c;
+        for (size_t x = 0; x < w; ++x) {
+            for (size_t ch = 0; ch < alpha_ch; ++ch) {
+                float acc = 0.0f;
+                for (int dy = -r; dy <= r; ++dy) {
+                    size_t sy = cv_strip_clamp_idx((int)y + dy, h);
+                    acc += src[(sy * w + x) * c + ch] * k[dy + r];
+                }
+                drow[x * c + ch] = acc;
+            }
+            if (alpha_ch < c) drow[x * c + 3U] = orig_row[x * c + 3U];
+        }
+    }
+}
+
+static void cv_strip_morph_h(float* dst, const float* src, size_t w, size_t h,
+                             size_t c, int r, bool is_dilate, bool preserve_alpha) {
+    size_t alpha_ch = (preserve_alpha && c == 4U) ? 3U : c;
+    for (size_t y = 0; y < h; ++y) {
+        const float* srow = src + y * w * c;
+        float* drow = dst + y * w * c;
+        for (size_t x = 0; x < w; ++x) {
+            for (size_t ch = 0; ch < alpha_ch; ++ch) {
+                float best = srow[x * c + ch];
+                for (int dx = -r; dx <= r; ++dx) {
+                    size_t sx = cv_strip_clamp_idx((int)x + dx, w);
+                    float v = srow[sx * c + ch];
+                    if (is_dilate ? (v > best) : (v < best)) best = v;
+                }
+                drow[x * c + ch] = best;
+            }
+            if (alpha_ch < c) drow[x * c + 3U] = srow[x * c + 3U];
+        }
+    }
+}
+
+static void cv_strip_morph_v(float* dst, const float* src, size_t w, size_t h,
+                             size_t c, int r, bool is_dilate, bool preserve_alpha) {
+    size_t alpha_ch = (preserve_alpha && c == 4U) ? 3U : c;
+    for (size_t y = 0; y < h; ++y) {
+        float* drow = dst + y * w * c;
+        const float* orig_row = src + y * w * c;
+        for (size_t x = 0; x < w; ++x) {
+            for (size_t ch = 0; ch < alpha_ch; ++ch) {
+                float best = orig_row[x * c + ch];
+                for (int dy = -r; dy <= r; ++dy) {
+                    size_t sy = cv_strip_clamp_idx((int)y + dy, h);
+                    float v = src[(sy * w + x) * c + ch];
+                    if (is_dilate ? (v > best) : (v < best)) best = v;
+                }
+                drow[x * c + ch] = best;
+            }
+            if (alpha_ch < c) drow[x * c + 3U] = orig_row[x * c + 3U];
+        }
+    }
+}
+
+static void cv_strip_conv3x3(float* dst, const float* src, size_t w, size_t h,
+                             size_t c, const float k[9], bool clamp01,
+                             bool preserve_alpha) {
+    size_t alpha_ch = (preserve_alpha && c == 4U) ? 3U : c;
+#if defined(RCRE_CV_STRIP_SIMD_NEON)
+    if (c == 4U && w >= 4U) {
+        const float32x4_t zero = vdupq_n_f32(0.0f);
+        const float32x4_t one  = vdupq_n_f32(1.0f);
+        const float32x4_t k0 = vdupq_n_f32(k[0]), k1 = vdupq_n_f32(k[1]), k2 = vdupq_n_f32(k[2]);
+        const float32x4_t k3 = vdupq_n_f32(k[3]), k4 = vdupq_n_f32(k[4]), k5 = vdupq_n_f32(k[5]);
+        const float32x4_t k6 = vdupq_n_f32(k[6]), k7 = vdupq_n_f32(k[7]), k8 = vdupq_n_f32(k[8]);
+        for (size_t y = 0; y < h; ++y) {
+            const float* r0 = src + cv_strip_clamp_idx((int)y - 1, h) * w * 4U;
+            const float* r1 = src + y * w * 4U;
+            const float* r2 = src + cv_strip_clamp_idx((int)y + 1, h) * w * 4U;
+            float* drow = dst + y * w * 4U;
+
+            float32x4_t a0 = vld1q_f32(r0), b0 = a0, c0 = vld1q_f32(r0 + 4U);
+            float32x4_t a1 = vld1q_f32(r1), b1 = a1, c1 = vld1q_f32(r1 + 4U);
+            float32x4_t a2 = vld1q_f32(r2), b2 = a2, c2 = vld1q_f32(r2 + 4U);
+            for (size_t x = 0; x < w; ++x) {
+                float32x4_t acc = vmulq_f32(a0, k0);
+                acc = vaddq_f32(acc, vmulq_f32(b0, k1));
+                acc = vaddq_f32(acc, vmulq_f32(c0, k2));
+                acc = vaddq_f32(acc, vmulq_f32(a1, k3));
+                acc = vaddq_f32(acc, vmulq_f32(b1, k4));
+                acc = vaddq_f32(acc, vmulq_f32(c1, k5));
+                acc = vaddq_f32(acc, vmulq_f32(a2, k6));
+                acc = vaddq_f32(acc, vmulq_f32(b2, k7));
+                acc = vaddq_f32(acc, vmulq_f32(c2, k8));
+                if (clamp01) acc = vminq_f32(vmaxq_f32(acc, zero), one);
+                if (preserve_alpha) acc = vsetq_lane_f32(vgetq_lane_f32(b1, 3), acc, 3);
+                vst1q_f32(drow + x * 4U, acc);
+
+                a0 = b0; b0 = c0;
+                a1 = b1; b1 = c1;
+                a2 = b2; b2 = c2;
+                size_t nx = x + 2U;
+                if (nx < w) {
+                    c0 = vld1q_f32(r0 + nx * 4U);
+                    c1 = vld1q_f32(r1 + nx * 4U);
+                    c2 = vld1q_f32(r2 + nx * 4U);
+                }
+            }
+        }
+        return;
+    }
+#elif defined(RCRE_CV_STRIP_SIMD_WASM)
+    if (c == 4U && w >= 4U) {
+        const v128_t zero = wasm_f32x4_splat(0.0f);
+        const v128_t one  = wasm_f32x4_splat(1.0f);
+        const v128_t k0 = wasm_f32x4_splat(k[0]), k1 = wasm_f32x4_splat(k[1]), k2 = wasm_f32x4_splat(k[2]);
+        const v128_t k3 = wasm_f32x4_splat(k[3]), k4 = wasm_f32x4_splat(k[4]), k5 = wasm_f32x4_splat(k[5]);
+        const v128_t k6 = wasm_f32x4_splat(k[6]), k7 = wasm_f32x4_splat(k[7]), k8 = wasm_f32x4_splat(k[8]);
+        for (size_t y = 0; y < h; ++y) {
+            const float* r0 = src + cv_strip_clamp_idx((int)y - 1, h) * w * 4U;
+            const float* r1 = src + y * w * 4U;
+            const float* r2 = src + cv_strip_clamp_idx((int)y + 1, h) * w * 4U;
+            float* drow = dst + y * w * 4U;
+
+            v128_t a0 = wasm_v128_load(r0), b0 = a0, c0 = wasm_v128_load(r0 + 4U);
+            v128_t a1 = wasm_v128_load(r1), b1 = a1, c1 = wasm_v128_load(r1 + 4U);
+            v128_t a2 = wasm_v128_load(r2), b2 = a2, c2 = wasm_v128_load(r2 + 4U);
+            for (size_t x = 0; x < w; ++x) {
+                v128_t acc = wasm_f32x4_mul(a0, k0);
+                acc = wasm_f32x4_add(acc, wasm_f32x4_mul(b0, k1));
+                acc = wasm_f32x4_add(acc, wasm_f32x4_mul(c0, k2));
+                acc = wasm_f32x4_add(acc, wasm_f32x4_mul(a1, k3));
+                acc = wasm_f32x4_add(acc, wasm_f32x4_mul(b1, k4));
+                acc = wasm_f32x4_add(acc, wasm_f32x4_mul(c1, k5));
+                acc = wasm_f32x4_add(acc, wasm_f32x4_mul(a2, k6));
+                acc = wasm_f32x4_add(acc, wasm_f32x4_mul(b2, k7));
+                acc = wasm_f32x4_add(acc, wasm_f32x4_mul(c2, k8));
+                if (clamp01) acc = wasm_f32x4_min(wasm_f32x4_max(acc, zero), one);
+                if (preserve_alpha) acc = wasm_f32x4_replace_lane(acc, 3, wasm_f32x4_extract_lane(b1, 3));
+                wasm_v128_store(drow + x * 4U, acc);
+
+                a0 = b0; b0 = c0;
+                a1 = b1; b1 = c1;
+                a2 = b2; b2 = c2;
+                size_t nx = x + 2U;
+                if (nx < w) {
+                    c0 = wasm_v128_load(r0 + nx * 4U);
+                    c1 = wasm_v128_load(r1 + nx * 4U);
+                    c2 = wasm_v128_load(r2 + nx * 4U);
+                }
+            }
+        }
+        return;
+    }
+#elif defined(RCRE_CV_STRIP_SIMD_AVX2)
+    if (c == 4U && w >= 4U) {
+        const __m256 zero = _mm256_setzero_ps();
+        const __m256 one  = _mm256_set1_ps(1.0f);
+        const __m256 k0 = _mm256_set1_ps(k[0]), k1 = _mm256_set1_ps(k[1]), k2 = _mm256_set1_ps(k[2]);
+        const __m256 k3 = _mm256_set1_ps(k[3]), k4 = _mm256_set1_ps(k[4]), k5 = _mm256_set1_ps(k[5]);
+        const __m256 k6 = _mm256_set1_ps(k[6]), k7 = _mm256_set1_ps(k[7]), k8 = _mm256_set1_ps(k[8]);
+        for (size_t y = 0; y < h; ++y) {
+            const float* r0 = src + cv_strip_clamp_idx((int)y - 1, h) * w * 4U;
+            const float* r1 = src + y * w * 4U;
+            const float* r2 = src + cv_strip_clamp_idx((int)y + 1, h) * w * 4U;
+            float* drow = dst + y * w * 4U;
+
+            /* Left border pixel x = 0 */
+            {
+                float* dp = drow;
+                for (size_t ch = 0; ch < alpha_ch; ++ch) {
+                    float acc = r0[ch] * k[0] + r0[ch] * k[1] + r0[4U + ch] * k[2]
+                              + r1[ch] * k[3] + r1[ch] * k[4] + r1[4U + ch] * k[5]
+                              + r2[ch] * k[6] + r2[ch] * k[7] + r2[4U + ch] * k[8];
+                    dp[ch] = clamp01 ? cv_strip_clamp01(acc) : acc;
+                }
+                if (preserve_alpha) dp[3U] = r1[3U];
+            }
+
+            size_t x = 1U;
+            for (; x + 2U < w; x += 2U) {
+                __m256 b1 = _mm256_loadu_ps(r1 + x * 4U);
+                __m256 acc = _mm256_mul_ps(_mm256_loadu_ps(r0 + (x - 1U) * 4U), k0);
+                acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(r0 + x * 4U), k1));
+                acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(r0 + (x + 1U) * 4U), k2));
+                acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(r1 + (x - 1U) * 4U), k3));
+                acc = _mm256_add_ps(acc, _mm256_mul_ps(b1, k4));
+                acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(r1 + (x + 1U) * 4U), k5));
+                acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(r2 + (x - 1U) * 4U), k6));
+                acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(r2 + x * 4U), k7));
+                acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(r2 + (x + 1U) * 4U), k8));
+                if (clamp01) acc = _mm256_min_ps(_mm256_max_ps(acc, zero), one);
+                _mm256_storeu_ps(drow + x * 4U, acc);
+                if (preserve_alpha) {
+                    drow[x * 4U + 3U] = r1[x * 4U + 3U];
+                    drow[(x + 1U) * 4U + 3U] = r1[(x + 1U) * 4U + 3U];
+                }
+            }
+            for (; x < w; ++x) {
+                size_t xm1 = cv_strip_clamp_idx((int)x - 1, w);
+                size_t xp1 = cv_strip_clamp_idx((int)x + 1, w);
+                float* dp = drow + x * 4U;
+                for (size_t ch = 0; ch < alpha_ch; ++ch) {
+                    float acc = r0[xm1 * 4U + ch] * k[0] + r0[x * 4U + ch] * k[1] + r0[xp1 * 4U + ch] * k[2]
+                              + r1[xm1 * 4U + ch] * k[3] + r1[x * 4U + ch] * k[4] + r1[xp1 * 4U + ch] * k[5]
+                              + r2[xm1 * 4U + ch] * k[6] + r2[x * 4U + ch] * k[7] + r2[xp1 * 4U + ch] * k[8];
+                    dp[ch] = clamp01 ? cv_strip_clamp01(acc) : acc;
+                }
+                if (preserve_alpha) dp[3U] = r1[x * 4U + 3U];
+            }
+        }
+        return;
+    }
+#endif
+    for (size_t y = 0; y < h; ++y) {
+        size_t ym1 = cv_strip_clamp_idx((int)y - 1, h);
+        size_t yp1 = cv_strip_clamp_idx((int)y + 1, h);
+        for (size_t x = 0; x < w; ++x) {
+            size_t xm1 = cv_strip_clamp_idx((int)x - 1, w);
+            size_t xp1 = cv_strip_clamp_idx((int)x + 1, w);
+            const float* r00 = src + (ym1 * w + xm1) * c;
+            const float* r01 = src + (ym1 * w + x)   * c;
+            const float* r02 = src + (ym1 * w + xp1) * c;
+            const float* r10 = src + (y   * w + xm1) * c;
+            const float* r11 = src + (y   * w + x)   * c;
+            const float* r12 = src + (y   * w + xp1) * c;
+            const float* r20 = src + (yp1 * w + xm1) * c;
+            const float* r21 = src + (yp1 * w + x)   * c;
+            const float* r22 = src + (yp1 * w + xp1) * c;
+            float* dp = dst + (y * w + x) * c;
+            for (size_t ch = 0; ch < alpha_ch; ++ch) {
+                float acc = r00[ch] * k[0] + r01[ch] * k[1] + r02[ch] * k[2]
+                          + r10[ch] * k[3] + r11[ch] * k[4] + r12[ch] * k[5]
+                          + r20[ch] * k[6] + r21[ch] * k[7] + r22[ch] * k[8];
+                dp[ch] = clamp01 ? cv_strip_clamp01(acc) : acc;
+            }
+            if (alpha_ch < c) dp[3U] = r11[3U];
+        }
+    }
+}
+
+static void cv_strip_apply_stage(const RCRE_CV_StripStage* st, const float* src,
+                                 float* dst, float* aux,
+                                 size_t w, size_t buf_h, size_t c) {
+    size_t npx = w * buf_h;
+    size_t total = npx * c;
+    switch (st->type) {
+    case RCRE_CV_STAGE_SCALE_SHIFT: {
+        int ch_sel = st->p.scale_shift.channel;
+        float sc = st->p.scale_shift.scale;
+        float sh = st->p.scale_shift.shift;
+        if (ch_sel < 0) {
+            for (size_t i = 0; i < total; ++i) dst[i] = src[i] * sc + sh;
+        } else if ((size_t)ch_sel < c) {
+            size_t target = (size_t)ch_sel;
+            for (size_t i = 0; i < npx; ++i) {
+                for (size_t ch = 0; ch < c; ++ch) {
+                    float v = src[i * c + ch];
+                    dst[i * c + ch] = (ch == target) ? (v * sc + sh) : v;
+                }
+            }
+        } else {
+            memcpy(dst, src, total * sizeof(float));
+        }
+        break;
+    }
+    case RCRE_CV_STAGE_CLAMP: {
+        float lo = st->p.clamp.min_val;
+        float hi = st->p.clamp.max_val;
+        for (size_t i = 0; i < total; ++i) {
+            float v = src[i];
+            if (v < lo) v = lo;
+            if (v > hi) v = hi;
+            dst[i] = v;
+        }
+        break;
+    }
+    case RCRE_CV_STAGE_GAMMA: {
+        float inv_g = 1.0f / st->p.gamma.gamma;
+        size_t active = (st->p.gamma.preserve_alpha && c == 4U) ? 3U : c;
+        for (size_t i = 0; i < npx; ++i) {
+            for (size_t ch = 0; ch < active; ++ch) {
+                float v = cv_strip_clamp01(src[i * c + ch]);
+                dst[i * c + ch] = powf(v, inv_g);
+            }
+            if (active < c) dst[i * c + 3U] = src[i * c + 3U];
+        }
+        break;
+    }
+    case RCRE_CV_STAGE_CONTRAST: {
+        float amt = st->p.contrast.amount;
+        size_t active = (st->p.contrast.preserve_alpha && c == 4U) ? 3U : c;
+        for (size_t i = 0; i < npx; ++i) {
+            for (size_t ch = 0; ch < active; ++ch) {
+                float v = src[i * c + ch];
+                dst[i * c + ch] = cv_strip_clamp01((v - 0.5f) * amt + 0.5f);
+            }
+            if (active < c) dst[i * c + 3U] = src[i * c + 3U];
+        }
+        break;
+    }
+    case RCRE_CV_STAGE_NEGATE: {
+        size_t active = (st->p.negate.preserve_alpha && c == 4U) ? 3U : c;
+        for (size_t i = 0; i < npx; ++i) {
+            for (size_t ch = 0; ch < active; ++ch) {
+                dst[i * c + ch] = 1.0f - src[i * c + ch];
+            }
+            if (active < c) dst[i * c + 3U] = src[i * c + 3U];
+        }
+        break;
+    }
+    case RCRE_CV_STAGE_THRESHOLD: {
+        float t = st->p.threshold.thresh;
+        size_t active = (st->p.threshold.preserve_alpha && c == 4U) ? 3U : c;
+        for (size_t i = 0; i < npx; ++i) {
+            if (c >= 3U) {
+                float lum = 0.299f * src[i * c] + 0.587f * src[i * c + 1U] + 0.114f * src[i * c + 2U];
+                float bw = (lum >= t) ? 1.0f : 0.0f;
+                for (size_t ch = 0; ch < active; ++ch) dst[i * c + ch] = bw;
+            } else {
+                for (size_t ch = 0; ch < active; ++ch) {
+                    dst[i * c + ch] = (src[i * c + ch] >= t) ? 1.0f : 0.0f;
+                }
+            }
+            if (active < c) dst[i * c + 3U] = src[i * c + 3U];
+        }
+        break;
+    }
+    case RCRE_CV_STAGE_RGB_TO_GRAY: {
+        size_t active = (st->p.rgb_to_gray.preserve_alpha && c == 4U) ? 3U : c;
+        for (size_t i = 0; i < npx; ++i) {
+            if (c >= 3U) {
+                float lum = 0.299f * src[i * c] + 0.587f * src[i * c + 1U] + 0.114f * src[i * c + 2U];
+                for (size_t ch = 0; ch < active; ++ch) dst[i * c + ch] = lum;
+            } else {
+                for (size_t ch = 0; ch < active; ++ch) dst[i * c + ch] = src[i * c + ch];
+            }
+            if (active < c) dst[i * c + 3U] = src[i * c + 3U];
+        }
+        break;
+    }
+    case RCRE_CV_STAGE_CONVOLVE_2D: {
+        int ks = st->p.convolve.ksize;
+        int n = ks * ks;
+        float knorm[49];
+        double sum = 0.0;
+        for (int i = 0; i < n; ++i) {
+            knorm[i] = st->p.convolve.k[i];
+            sum += (double)knorm[i];
+        }
+        if (st->p.convolve.auto_norm && fabs(sum) > 1e-8) {
+            for (int i = 0; i < n; ++i) knorm[i] = (float)((double)knorm[i] / sum);
+        }
+        if (ks == 3) {
+            cv_strip_conv3x3(dst, src, w, buf_h, c, knorm,
+                             st->p.convolve.clamp_01, st->p.convolve.preserve_alpha);
+        } else {
+            int r = ks / 2;
+            size_t active = (st->p.convolve.preserve_alpha && c == 4U) ? 3U : c;
+            for (size_t y = 0; y < buf_h; ++y) {
+                for (size_t x = 0; x < w; ++x) {
+                    float* dp = dst + (y * w + x) * c;
+                    for (size_t ch = 0; ch < active; ++ch) {
+                        float acc = 0.0f;
+                        for (int ky = -r; ky <= r; ++ky) {
+                            size_t sy = cv_strip_clamp_idx((int)y + ky, buf_h);
+                            for (int kx = -r; kx <= r; ++kx) {
+                                size_t sx = cv_strip_clamp_idx((int)x + kx, w);
+                                float kv = knorm[(ky + r) * ks + (kx + r)];
+                                acc += src[(sy * w + sx) * c + ch] * kv;
+                            }
+                        }
+                        dp[ch] = st->p.convolve.clamp_01 ? cv_strip_clamp01(acc) : acc;
+                    }
+                    if (active < c) dp[3U] = src[(y * w + x) * c + 3U];
+                }
+            }
+        }
+        break;
+    }
+    case RCRE_CV_STAGE_GAUSSIAN_BLUR: {
+        float k[129];
+        int r = cv_strip_build_gauss1d(st->p.blur.sigma, k, 64);
+        cv_strip_blur_h(aux, src, w, buf_h, c, k, r, st->p.blur.preserve_alpha);
+        cv_strip_blur_v(dst, aux, w, buf_h, c, k, r, st->p.blur.preserve_alpha);
+        break;
+    }
+    case RCRE_CV_STAGE_SHARPEN: {
+        float k[129];
+        int r = cv_strip_build_gauss1d(st->p.sharpen.sigma, k, 64);
+        cv_strip_blur_h(aux, src, w, buf_h, c, k, r, st->p.sharpen.preserve_alpha);
+        cv_strip_blur_v(dst, aux, w, buf_h, c, k, r, st->p.sharpen.preserve_alpha);
+        float amt = st->p.sharpen.amount;
+        bool clamp01 = st->p.sharpen.clamp_01;
+        size_t active = (st->p.sharpen.preserve_alpha && c == 4U) ? 3U : c;
+        for (size_t i = 0; i < npx; ++i) {
+            for (size_t ch = 0; ch < active; ++ch) {
+                float o = src[i * c + ch];
+                float v = o + amt * (o - dst[i * c + ch]);
+                dst[i * c + ch] = clamp01 ? cv_strip_clamp01(v) : v;
+            }
+            if (active < c) dst[i * c + 3U] = src[i * c + 3U];
+        }
+        break;
+    }
+    case RCRE_CV_STAGE_SOBEL_MAG: {
+        size_t active = (st->p.sobel.preserve_alpha && c == 4U) ? 3U : c;
+        for (size_t y = 0; y < buf_h; ++y) {
+            size_t ym1 = cv_strip_clamp_idx((int)y - 1, buf_h);
+            size_t yp1 = cv_strip_clamp_idx((int)y + 1, buf_h);
+            for (size_t x = 0; x < w; ++x) {
+                size_t xm1 = cv_strip_clamp_idx((int)x - 1, w);
+                size_t xp1 = cv_strip_clamp_idx((int)x + 1, w);
+                const float* r00 = src + (ym1 * w + xm1) * c;
+                const float* r01 = src + (ym1 * w + x)   * c;
+                const float* r02 = src + (ym1 * w + xp1) * c;
+                const float* r10 = src + (y   * w + xm1) * c;
+                const float* r11 = src + (y   * w + x)   * c;
+                const float* r12 = src + (y   * w + xp1) * c;
+                const float* r20 = src + (yp1 * w + xm1) * c;
+                const float* r21 = src + (yp1 * w + x)   * c;
+                const float* r22 = src + (yp1 * w + xp1) * c;
+                float* dp = dst + (y * w + x) * c;
+                for (size_t ch = 0; ch < active; ++ch) {
+                    float gx = (r02[ch] - r00[ch]) + 2.0f * (r12[ch] - r10[ch]) + (r22[ch] - r20[ch]);
+                    float gy = (r20[ch] - r00[ch]) + 2.0f * (r21[ch] - r01[ch]) + (r22[ch] - r02[ch]);
+                    dp[ch] = sqrtf(gx * gx + gy * gy);
+                }
+                if (active < c) dp[3U] = r11[3U];
+            }
+        }
+        break;
+    }
+    case RCRE_CV_STAGE_MORPHOLOGY: {
+        int rad = st->p.morph.radius;
+        bool pa = st->p.morph.preserve_alpha;
+        if (st->p.morph.op == RCRE_CV_MORPH_ERODE || st->p.morph.op == RCRE_CV_MORPH_DILATE) {
+            bool dil = (st->p.morph.op == RCRE_CV_MORPH_DILATE);
+            cv_strip_morph_h(aux, src, w, buf_h, c, rad, dil, pa);
+            cv_strip_morph_v(dst, aux, w, buf_h, c, rad, dil, pa);
+        } else {
+            bool first_dil = (st->p.morph.op == RCRE_CV_MORPH_CLOSE);
+            cv_strip_morph_h(aux, src, w, buf_h, c, rad, first_dil, pa);
+            cv_strip_morph_v(dst, aux, w, buf_h, c, rad, first_dil, pa);
+            cv_strip_morph_h(aux, dst, w, buf_h, c, rad, !first_dil, pa);
+            cv_strip_morph_v(dst, aux, w, buf_h, c, rad, !first_dil, pa);
+        }
+        break;
+    }
+    case RCRE_CV_STAGE_CUSTOM:
+        st->p.custom.fn(dst, src, aux, w, buf_h, c, st->p.custom.user_data);
+        break;
+    default:
+        memcpy(dst, src, total * sizeof(float));
+        break;
+    }
+}
+
+static bool cv_strip_validate_tensor(const RCRE_Tensor* t, size_t* out_h, size_t* out_w, size_t* out_c) {
+    if (!t || !t->data || t->dtype != RCRE_DTYPE_F32) return false;
+    if (t->ndim == 2) {
+        size_t h = t->shape[0], w = t->shape[1];
+        if (h == 0 || w == 0) return false;
+        if (t->strides[1] != 1 || t->strides[0] != (int64_t)w) return false;
+        *out_h = h; *out_w = w; *out_c = 1U;
+        return true;
+    }
+    if (t->ndim == 3) {
+        size_t h = t->shape[0], w = t->shape[1], c = t->shape[2];
+        if (h == 0 || w == 0 || c == 0) return false;
+        if (t->strides[2] != 1 || t->strides[1] != (int64_t)c || t->strides[0] != (int64_t)(w * c)) {
+            return false;
+        }
+        *out_h = h; *out_w = w; *out_c = c;
+        return true;
+    }
+    return false;
+}
+
+void rcre_cv_strip_pipeline_init(RCRE_CV_StripPipeline* p) {
+    if (!p) return;
+    memset(p, 0, sizeof(*p));
+    p->strip_height = 64U;
+}
+
+RCRE_NODISCARD int rcre_cv_strip_pipeline_add(RCRE_CV_StripPipeline* p, RCRE_CV_StripStage stage) {
+    if (!p || p->count >= RCRE_CV_STRIP_MAX_STAGES) return RCRE_ERR_INVALID_ARG;
+    switch (stage.type) {
+    case RCRE_CV_STAGE_SCALE_SHIFT:
+    case RCRE_CV_STAGE_CLAMP:
+    case RCRE_CV_STAGE_CONTRAST:
+    case RCRE_CV_STAGE_NEGATE:
+    case RCRE_CV_STAGE_THRESHOLD:
+    case RCRE_CV_STAGE_RGB_TO_GRAY:
+    case RCRE_CV_STAGE_SOBEL_MAG:
+        break;
+    case RCRE_CV_STAGE_GAMMA:
+        if (stage.p.gamma.gamma <= 0.0f) return RCRE_ERR_INVALID_ARG;
+        break;
+    case RCRE_CV_STAGE_CONVOLVE_2D:
+        if (stage.p.convolve.ksize < 1 || stage.p.convolve.ksize > 7 ||
+            (stage.p.convolve.ksize % 2) == 0) {
+            return RCRE_ERR_INVALID_ARG;
+        }
+        break;
+    case RCRE_CV_STAGE_GAUSSIAN_BLUR:
+        if (stage.p.blur.sigma <= 0.0f) return RCRE_ERR_INVALID_ARG;
+        break;
+    case RCRE_CV_STAGE_SHARPEN:
+        if (stage.p.sharpen.sigma <= 0.0f) return RCRE_ERR_INVALID_ARG;
+        break;
+    case RCRE_CV_STAGE_MORPHOLOGY:
+        if (stage.p.morph.radius < 1 || stage.p.morph.radius > 64) return RCRE_ERR_INVALID_ARG;
+        break;
+    case RCRE_CV_STAGE_CUSTOM:
+        if (!stage.p.custom.fn || stage.p.custom.halo_radius < 0 || stage.p.custom.halo_radius > 128) {
+            return RCRE_ERR_INVALID_ARG;
+        }
+        break;
+    default:
+        return RCRE_ERR_INVALID_ARG;
+    }
+    p->stages[p->count++] = stage;
+    return RCRE_OK;
+}
+
+RCRE_NODISCARD int rcre_cv_strip_pipeline_halo(const RCRE_CV_StripPipeline* p) {
+    if (!p) return 0;
+    int halo = 0;
+    for (size_t i = 0; i < p->count; ++i) {
+        halo += cv_strip_stage_halo(&p->stages[i]);
+    }
+    return halo;
+}
+
+RCRE_NODISCARD size_t rcre_cv_strip_pipeline_scratch_bytes(const RCRE_CV_StripPipeline* p,
+                                                           size_t width, size_t channels,
+                                                           size_t num_workers) {
+    if (!p || width == 0 || channels == 0) return 0;
+    size_t strip_h = p->strip_height ? p->strip_height : 64U;
+    int halo = rcre_cv_strip_pipeline_halo(p);
+    size_t buf_h = strip_h + 2U * (size_t)halo;
+    size_t per_worker = width * buf_h * channels * sizeof(float) * 3U + 4096U;
+    if (num_workers == 0) num_workers = 1U;
+    return per_worker * num_workers;
+}
+
+typedef struct {
+    const RCRE_CV_StripPipeline* pipe;
+    const float* src;
+    float*       dst;
+    size_t       w, h, c;
+    size_t       strip_h;
+    int          halo;
+    uint8_t**    worker_arenas;
+    size_t       arena_bytes;
+} CVStripCtx;
+
+static void cv_strip_reclamp_edges(float* buf, size_t w, size_t buf_h, size_t c,
+                                   size_t y0, size_t h, size_t halo) {
+    if (halo == 0 || buf_h == 0) return;
+    size_t row_elems = w * c;
+    size_t row_bytes = row_elems * sizeof(float);
+    if (y0 < halo) {
+        size_t top_idx = halo - y0;
+        if (top_idx < buf_h) {
+            const float* src_row = buf + top_idx * row_elems;
+            for (size_t by = 0; by < top_idx; ++by) {
+                memcpy(buf + by * row_elems, src_row, row_bytes);
+            }
+        }
+    }
+    size_t max_sy = y0 + buf_h - 1U;
+    if (max_sy >= halo + h) {
+        size_t bot_idx = halo + (h - 1U) - y0;
+        if (bot_idx + 1U < buf_h) {
+            const float* src_row = buf + bot_idx * row_elems;
+            for (size_t by = bot_idx + 1U; by < buf_h; ++by) {
+                memcpy(buf + by * row_elems, src_row, row_bytes);
+            }
+        }
+    }
+}
+
+static void cv_strip_worker_task(void* arg, size_t task_id, size_t worker_id) {
+    CVStripCtx* ctx = (CVStripCtx*)arg;
+    size_t y0 = task_id * ctx->strip_h;
+    size_t y1 = y0 + ctx->strip_h;
+    if (y1 > ctx->h) y1 = ctx->h;
+    if (y0 >= y1) return;
+
+    size_t out_h = y1 - y0;
+    size_t halo = (size_t)ctx->halo;
+    size_t buf_h = out_h + 2U * halo;
+    size_t row_elems = ctx->w * ctx->c;
+    size_t row_bytes = row_elems * sizeof(float);
+    size_t buf_bytes = buf_h * row_bytes;
+
+    RCRE_Arena local;
+    if (rcre_arena_from_buffer(&local, ctx->worker_arenas[worker_id], ctx->arena_bytes) != RCRE_OK) {
+        return;
+    }
+    float* a   = (float*)rcre_arena_alloc(&local, buf_bytes, 64);
+    float* b   = (float*)rcre_arena_alloc(&local, buf_bytes, 64);
+    float* aux = (float*)rcre_arena_alloc(&local, buf_bytes, 64);
+    if (!a || !b || !aux) return;
+
+    for (size_t by = 0; by < buf_h; ++by) {
+        int sy_raw = (int)y0 + (int)by - ctx->halo;
+        size_t sy = cv_strip_clamp_idx(sy_raw, ctx->h);
+        memcpy(a + by * row_elems, ctx->src + sy * row_elems, row_bytes);
+    }
+
+    float* cur = a;
+    float* nxt = b;
+    for (size_t i = 0; i < ctx->pipe->count; ++i) {
+        const RCRE_CV_StripStage* st = &ctx->pipe->stages[i];
+        if (st->type == RCRE_CV_STAGE_MORPHOLOGY &&
+            (st->p.morph.op == RCRE_CV_MORPH_OPEN || st->p.morph.op == RCRE_CV_MORPH_CLOSE)) {
+            int rad = st->p.morph.radius;
+            bool pa = st->p.morph.preserve_alpha;
+            bool first_dil = (st->p.morph.op == RCRE_CV_MORPH_CLOSE);
+            cv_strip_morph_h(aux, cur, ctx->w, buf_h, ctx->c, rad, first_dil, pa);
+            cv_strip_morph_v(nxt, aux, ctx->w, buf_h, ctx->c, rad, first_dil, pa);
+            cv_strip_reclamp_edges(nxt, ctx->w, buf_h, ctx->c, y0, ctx->h, halo);
+            float* tmp0 = cur; cur = nxt; nxt = tmp0;
+            cv_strip_morph_h(aux, cur, ctx->w, buf_h, ctx->c, rad, !first_dil, pa);
+            cv_strip_morph_v(nxt, aux, ctx->w, buf_h, ctx->c, rad, !first_dil, pa);
+        } else {
+            cv_strip_apply_stage(st, cur, nxt, aux, ctx->w, buf_h, ctx->c);
+        }
+        float* tmp = cur;
+        cur = nxt;
+        nxt = tmp;
+
+        /* Re-clamp all out-of-image rows (even for strips near, not touching, edges) */
+        cv_strip_reclamp_edges(cur, ctx->w, buf_h, ctx->c, y0, ctx->h, halo);
+    }
+
+    memcpy(ctx->dst + y0 * row_elems, cur + halo * row_elems, out_h * row_bytes);
+}
+
+RCRE_NODISCARD int rcre_cv_strip_pipeline_run(const RCRE_CV_StripPipeline* p,
+                                              const RCRE_Tensor* src, RCRE_Tensor* dst,
+                                              RCRE_ThreadPool* pool, RCRE_Arena* scratch,
+                                              RCRE_CV_StripStats* stats) {
+    size_t sh = 0, sw = 0, sc = 0;
+    size_t dh = 0, dw = 0, dc = 0;
+    if (!p || !cv_strip_validate_tensor(src, &sh, &sw, &sc) ||
+        !cv_strip_validate_tensor(dst, &dh, &dw, &dc)) {
+        return RCRE_ERR_INVALID_ARG;
+    }
+    if (sh != dh || sw != dw || sc != dc) {
+        return RCRE_ERR_SHAPE_MISMATCH;
+    }
+
+    double t0 = cv_strip_now_ms();
+    RCRE_CV_StripStats st_out;
+    memset(&st_out, 0, sizeof(st_out));
+
+    int halo = rcre_cv_strip_pipeline_halo(p);
+    if (p->count == 0) {
+        if (dst->data != src->data) {
+            memcpy(dst->data, src->data, sh * sw * sc * sizeof(float));
+        }
+        st_out.elapsed_ms = cv_strip_now_ms() - t0;
+        if (stats) *stats = st_out;
+        return RCRE_OK;
+    }
+    if (src->data == dst->data && halo > 0) {
+        return RCRE_ERR_INVALID_ARG;
+    }
+
+    size_t strip_h = p->strip_height ? p->strip_height : 64U;
+    size_t n_strips = (sh + strip_h - 1U) / strip_h;
+    size_t n_workers = 1U;
+#ifndef __EMSCRIPTEN__
+    if (pool && n_strips >= 2U) {
+        n_workers = rcre_threadpool_worker_count(pool);
+    }
+#endif
+    size_t buf_h = strip_h + 2U * (size_t)halo;
+    size_t per_worker_arena = sw * buf_h * sc * sizeof(float) * 3U + 4096U;
+    size_t total_needed = n_workers * (per_worker_arena + 64U);
+
+    bool used_arena = false;
+    RCRE_ArenaTemp arena_tmp = {0};
+    uint8_t** arenas = NULL;
+
+    if (scratch && scratch->buffer && scratch->capacity >= scratch->offset) {
+        size_t rem = scratch->capacity - scratch->offset;
+        size_t hdr_bytes = n_workers * sizeof(uint8_t*) + 64U;
+        if (rem >= hdr_bytes + total_needed) {
+            arena_tmp = rcre_arena_temp_begin(scratch);
+            arenas = (uint8_t**)rcre_arena_alloc(scratch, n_workers * sizeof(uint8_t*), 64);
+            if (arenas) {
+                bool ok = true;
+                for (size_t w = 0; w < n_workers; ++w) {
+                    arenas[w] = (uint8_t*)rcre_arena_alloc(scratch, per_worker_arena, 64);
+                    if (!arenas[w]) { ok = false; break; }
+                }
+                if (ok) {
+                    used_arena = true;
+                } else {
+                    rcre_arena_temp_end(arena_tmp);
+                    arenas = NULL;
+                }
+            } else {
+                rcre_arena_temp_end(arena_tmp);
+            }
+        }
+    }
+
+    if (!used_arena) {
+        arenas = (uint8_t**)calloc(n_workers, sizeof(uint8_t*));
+        if (!arenas) return RCRE_ERR_OUT_OF_MEMORY;
+        for (size_t w = 0; w < n_workers; ++w) {
+            arenas[w] = (uint8_t*)malloc(per_worker_arena);
+            if (!arenas[w]) {
+                for (size_t j = 0; j < w; ++j) free(arenas[j]);
+                free(arenas);
+                return RCRE_ERR_OUT_OF_MEMORY;
+            }
+        }
+    }
+
+    CVStripCtx ctx = {
+        .pipe          = p,
+        .src           = (const float*)src->data,
+        .dst           = (float*)dst->data,
+        .w             = sw,
+        .h             = sh,
+        .c             = sc,
+        .strip_h       = strip_h,
+        .halo          = halo,
+        .worker_arenas = arenas,
+        .arena_bytes   = per_worker_arena
+    };
+
+#ifdef __EMSCRIPTEN__
+    for (size_t s = 0; s < n_strips; ++s) cv_strip_worker_task(&ctx, s, 0);
+#else
+    if (!pool || n_strips < 2U) {
+        for (size_t s = 0; s < n_strips; ++s) cv_strip_worker_task(&ctx, s, 0);
+    } else {
+        rcre_threadpool_parallel_for_indexed(pool, n_strips, cv_strip_worker_task, &ctx);
+    }
+#endif
+
+    if (used_arena) {
+        rcre_arena_temp_end(arena_tmp);
+    } else {
+        for (size_t w = 0; w < n_workers; ++w) free(arenas[w]);
+        free(arenas);
+    }
+
+    st_out.peak_scratch_bytes = per_worker_arena;
+    st_out.total_scratch_bytes = per_worker_arena * n_workers;
+    st_out.eager_equiv_bytes = p->count * sh * sw * sc * sizeof(float);
+    st_out.strips_processed = n_strips;
+    st_out.cumulative_halo = halo;
+    st_out.elapsed_ms = cv_strip_now_ms() - t0;
+    if (stats) *stats = st_out;
+    return RCRE_OK;
+}
+
+RCRE_NODISCARD int rcre_cv_strip_pipeline_run_eager(const RCRE_CV_StripPipeline* p,
+                                                    const RCRE_Tensor* src, RCRE_Tensor* dst,
+                                                    RCRE_Arena* scratch,
+                                                    RCRE_CV_StripStats* stats) {
+    size_t sh = 0, sw = 0, sc = 0;
+    size_t dh = 0, dw = 0, dc = 0;
+    if (!p || !cv_strip_validate_tensor(src, &sh, &sw, &sc) ||
+        !cv_strip_validate_tensor(dst, &dh, &dw, &dc)) {
+        return RCRE_ERR_INVALID_ARG;
+    }
+    if (sh != dh || sw != dw || sc != dc) {
+        return RCRE_ERR_SHAPE_MISMATCH;
+    }
+
+    double t0 = cv_strip_now_ms();
+    RCRE_CV_StripStats st_out;
+    memset(&st_out, 0, sizeof(st_out));
+
+    size_t plane_bytes = sh * sw * sc * sizeof(float);
+    int halo = rcre_cv_strip_pipeline_halo(p);
+    if (p->count == 0) {
+        if (dst->data != src->data) memcpy(dst->data, src->data, plane_bytes);
+        st_out.elapsed_ms = cv_strip_now_ms() - t0;
+        if (stats) *stats = st_out;
+        return RCRE_OK;
+    }
+
+    bool used_arena = false;
+    RCRE_ArenaTemp arena_tmp = {0};
+    float* a = NULL;
+    float* b = NULL;
+    float* aux = NULL;
+
+    if (scratch && scratch->buffer && scratch->capacity >= scratch->offset &&
+        (scratch->capacity - scratch->offset) >= (plane_bytes * 3U + 192U)) {
+        arena_tmp = rcre_arena_temp_begin(scratch);
+        a   = (float*)rcre_arena_alloc(scratch, plane_bytes, 64);
+        b   = (float*)rcre_arena_alloc(scratch, plane_bytes, 64);
+        aux = (float*)rcre_arena_alloc(scratch, plane_bytes, 64);
+        if (a && b && aux) {
+            used_arena = true;
+        } else {
+            rcre_arena_temp_end(arena_tmp);
+            a = b = aux = NULL;
+        }
+    }
+    if (!used_arena) {
+        a   = (float*)malloc(plane_bytes);
+        b   = (float*)malloc(plane_bytes);
+        aux = (float*)malloc(plane_bytes);
+        if (!a || !b || !aux) {
+            free(a); free(b); free(aux);
+            return RCRE_ERR_OUT_OF_MEMORY;
+        }
+    }
+
+    memcpy(a, src->data, plane_bytes);
+    float* cur = a;
+    float* nxt = b;
+    for (size_t i = 0; i < p->count; ++i) {
+        cv_strip_apply_stage(&p->stages[i], cur, nxt, aux, sw, sh, sc);
+        float* tmp = cur;
+        cur = nxt;
+        nxt = tmp;
+    }
+    memcpy(dst->data, cur, plane_bytes);
+
+    if (used_arena) {
+        rcre_arena_temp_end(arena_tmp);
+    } else {
+        free(a); free(b); free(aux);
+    }
+
+    st_out.peak_scratch_bytes = plane_bytes * 3U;
+    st_out.total_scratch_bytes = plane_bytes * 3U;
+    st_out.eager_equiv_bytes = p->count * plane_bytes;
+    st_out.strips_processed = 1U;
+    st_out.cumulative_halo = halo;
+    st_out.elapsed_ms = cv_strip_now_ms() - t0;
+    if (stats) *stats = st_out;
+    return RCRE_OK;
+}
+
 /* --- Source: filter.c --- */
 /**
  * @file filter.c
@@ -36329,6 +42356,85 @@ RCRE_NODISCARD int rcre_nn_conv2d(const RCRE_Tensor* input,
     size_t kernel_spatial = k_h * k_w;
     size_t filter_stride = in_c * kernel_spatial;
 
+    /* Fast path: 1x1 stride=1 pad=0 via direct BLIS GEMM (zero im2col buffer) */
+    if (k_h == 1 && k_w == 1 && stride_h == 1 && stride_w == 1 && pad_h == 0 && pad_w == 0) {
+        for (size_t b = 0; b < batch_size; ++b) {
+            const float* cur_in = in_ptr + b * in_batch_stride;
+            float* cur_out = out_ptr + b * out_batch_stride;
+            rcre_hal.gemm_f32(out_c, in_channel_stride, in_c, 1.0f,
+                              w_ptr, in_c, cur_in, in_channel_stride,
+                              0.0f, cur_out, in_channel_stride);
+            if (b_ptr) {
+                for (size_t oc = 0; oc < out_c; ++oc) {
+                    float bv = b_ptr[oc];
+                    float* row = cur_out + oc * out_channel_stride;
+                    for (size_t i = 0; i < out_channel_stride; ++i) row[i] += bv;
+                }
+            }
+        }
+        return RCRE_OK;
+    }
+
+    /* Strip-chunked im2col + BLIS GEMM inside RCRE_ArenaTemp (zero heap allocs) */
+    if (arena != nullptr && filter_stride > 0 && out_w > 0 && out_h > 0 &&
+        arena->capacity > arena->offset + 4096U) {
+        size_t budget = (arena->capacity - arena->offset - 4096U) / 2U;
+        size_t chunk_h = (out_h <= 64U) ? out_h : 64U;
+        while (chunk_h >= 1U) {
+            if (filter_stride * (chunk_h * out_w) * sizeof(float) + 64U <= budget) break;
+            if (chunk_h == 1U) { chunk_h = 0; break; }
+            chunk_h = (chunk_h + 1U) / 2U;
+        }
+        if (chunk_h > 0) {
+            RCRE_ArenaTemp tmp = rcre_arena_temp_begin(arena);
+            float* col = (float*)rcre_arena_alloc(arena, filter_stride * chunk_h * out_w * sizeof(float), 64);
+            if (col) {
+                for (size_t b = 0; b < batch_size; ++b) {
+                    const float* cur_in = in_ptr + b * in_batch_stride;
+                    float* cur_out = out_ptr + b * out_batch_stride;
+                    for (size_t y0 = 0; y0 < out_h; y0 += chunk_h) {
+                        size_t bh = (y0 + chunk_h <= out_h) ? chunk_h : (out_h - y0);
+                        size_t P = bh * out_w;
+                        for (size_t ic = 0; ic < in_c; ++ic) {
+                            const float* ic_in = cur_in + ic * in_channel_stride;
+                            for (size_t kh = 0; kh < k_h; ++kh) {
+                                for (size_t kw = 0; kw < k_w; ++kw) {
+                                    float* dst_row = col + ((ic * k_h + kh) * k_w + kw) * P;
+                                    for (size_t dy = 0; dy < bh; ++dy) {
+                                        int64_t ih = (int64_t)((y0 + dy) * stride_h + kh) - (int64_t)pad_h;
+                                        float* dst_line = dst_row + dy * out_w;
+                                        if (ih < 0 || ih >= (int64_t)in_h) {
+                                            memset(dst_line, 0, out_w * sizeof(float));
+                                            continue;
+                                        }
+                                        const float* src_row = ic_in + (size_t)ih * in_w;
+                                        for (size_t ow = 0; ow < out_w; ++ow) {
+                                            int64_t iw = (int64_t)(ow * stride_w + kw) - (int64_t)pad_w;
+                                            dst_line[ow] = (iw >= 0 && iw < (int64_t)in_w) ? src_row[(size_t)iw] : 0.0f;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        rcre_hal.gemm_f32(out_c, P, filter_stride, 1.0f,
+                                          w_ptr, filter_stride, col, P,
+                                          0.0f, cur_out + y0 * out_w, out_channel_stride);
+                        if (b_ptr) {
+                            for (size_t oc = 0; oc < out_c; ++oc) {
+                                float bv = b_ptr[oc];
+                                float* row = cur_out + oc * out_channel_stride + y0 * out_w;
+                                for (size_t i = 0; i < P; ++i) row[i] += bv;
+                            }
+                        }
+                    }
+                }
+                rcre_arena_temp_end(tmp);
+                return RCRE_OK;
+            }
+            rcre_arena_temp_end(tmp);
+        }
+    }
+
     for (size_t b = 0; b < batch_size; ++b) {
         const float* cur_in = in_ptr + b * in_batch_stride;
         float* cur_out = out_ptr + b * out_batch_stride;
@@ -37966,19 +44072,52 @@ RCRE_NODISCARD int rcre_codec_save_jpeg(const RCRE_Tensor* img, const char* file
 /* --- Source: onnx_subset.c --- */
 /**
  * @file onnx_subset.c
- * @brief Minimal Zero-Dependency ONNX Protobuf Parser & Graph Inference Engine (ISO C23)
+ * @brief Zero-Dependency ONNX Protobuf Parser & Graph Inference Engine (ISO C23)
+ *
+ * Supports MLP, CNN, and full U-Net / segmentation / restoration graphs:
+ *   Conv, ConvTranspose, MaxPool, AveragePool, GlobalAveragePool,
+ *   Resize (nearest/linear, half_pixel/align_corners/asymmetric), Upsample,
+ *   Concat, GroupNormalization (opset-18 [G] & opset-21/PyTorch [C]),
+ *   BatchNormalization, InstanceNormalization, Relu, LeakyRelu, Sigmoid, Silu,
+ *   Tanh, Clip, Add, Sub, Mul, Div, Softmax, Gemm, MatMul, Slice, Pad,
+ *   Constant, Identity, Cast.
  */
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <float.h>
 
 typedef struct {
     const uint8_t* p;
     size_t         len;
     size_t         pos;
 } RCRE_PBCursor;
+
+static float onnx_f16_to_f32(uint16_t h) {
+    uint32_t sign = (uint32_t)(h >> 15) & 1U;
+    uint32_t exp  = (uint32_t)(h >> 10) & 0x1FU;
+    uint32_t mant = (uint32_t)(h & 0x3FFU);
+    uint32_t f;
+    if (exp == 0) {
+        if (mant == 0) {
+            f = sign << 31;
+        } else {
+            exp = 1;
+            while ((mant & 0x400U) == 0) { mant <<= 1; exp--; }
+            mant &= 0x3FFU;
+            f = (sign << 31) | ((exp + 112U) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        f = (sign << 31) | 0x7F800000U | (mant << 13);
+    } else {
+        f = (sign << 31) | ((exp + 112U) << 23) | (mant << 13);
+    }
+    float out;
+    memcpy(&out, &f, sizeof(out));
+    return out;
+}
 
 static bool onnx_read_varint(RCRE_PBCursor* c, uint64_t* out) {
     uint64_t v = 0;
@@ -38009,45 +44148,83 @@ static bool onnx_skip_field(RCRE_PBCursor* c, uint32_t wire_type) {
     }
 }
 
+static bool onnx_op_eq(const char* s, size_t len, const char* lit) {
+    size_t l = strlen(lit);
+    return (len == l && memcmp(s, lit, l) == 0);
+}
+
 static RCRE_ONNXOpType onnx_parse_op(const char* s, size_t len) {
-    if (len == 4 && memcmp(s, "Relu", 4) == 0) return RCRE_ONNX_OP_RELU;
-    if (len == 4 && memcmp(s, "Gemm", 4) == 0) return RCRE_ONNX_OP_GEMM;
-    if (len == 6 && memcmp(s, "MatMul", 6) == 0) return RCRE_ONNX_OP_MATMUL;
-    if (len == 3 && memcmp(s, "Add", 3) == 0) return RCRE_ONNX_OP_ADD;
-    if (len == 7 && memcmp(s, "Softmax", 7) == 0) return RCRE_ONNX_OP_SOFTMAX;
-    if (len == 4 && memcmp(s, "Conv", 4) == 0) return RCRE_ONNX_OP_CONV;
-    if (len == 7 && memcmp(s, "MaxPool", 7) == 0) return RCRE_ONNX_OP_MAXPOOL;
-    if (len == 17 && memcmp(s, "GlobalAveragePool", 17) == 0) return RCRE_ONNX_OP_GLOBAL_AVG_POOL;
+    if (onnx_op_eq(s, len, "Relu"))                   return RCRE_ONNX_OP_RELU;
+    if (onnx_op_eq(s, len, "Gemm"))                   return RCRE_ONNX_OP_GEMM;
+    if (onnx_op_eq(s, len, "MatMul"))                 return RCRE_ONNX_OP_MATMUL;
+    if (onnx_op_eq(s, len, "Add"))                    return RCRE_ONNX_OP_ADD;
+    if (onnx_op_eq(s, len, "Sub"))                    return RCRE_ONNX_OP_SUB;
+    if (onnx_op_eq(s, len, "Mul"))                    return RCRE_ONNX_OP_MUL;
+    if (onnx_op_eq(s, len, "Div"))                    return RCRE_ONNX_OP_DIV;
+    if (onnx_op_eq(s, len, "Softmax"))                return RCRE_ONNX_OP_SOFTMAX;
+    if (onnx_op_eq(s, len, "Conv"))                   return RCRE_ONNX_OP_CONV;
+    if (onnx_op_eq(s, len, "ConvTranspose"))          return RCRE_ONNX_OP_CONV_TRANSPOSE;
+    if (onnx_op_eq(s, len, "MaxPool"))                return RCRE_ONNX_OP_MAXPOOL;
+    if (onnx_op_eq(s, len, "AveragePool"))            return RCRE_ONNX_OP_AVGPOOL;
+    if (onnx_op_eq(s, len, "GlobalAveragePool"))      return RCRE_ONNX_OP_GLOBAL_AVG_POOL;
+    if (onnx_op_eq(s, len, "Resize"))                 return RCRE_ONNX_OP_RESIZE;
+    if (onnx_op_eq(s, len, "Upsample"))               return RCRE_ONNX_OP_RESIZE;
+    if (onnx_op_eq(s, len, "Concat"))                 return RCRE_ONNX_OP_CONCAT;
+    if (onnx_op_eq(s, len, "GroupNormalization"))     return RCRE_ONNX_OP_GROUP_NORM;
+    if (onnx_op_eq(s, len, "BatchNormalization"))     return RCRE_ONNX_OP_BATCH_NORM;
+    if (onnx_op_eq(s, len, "InstanceNormalization"))  return RCRE_ONNX_OP_INSTANCE_NORM;
+    if (onnx_op_eq(s, len, "Sigmoid"))                return RCRE_ONNX_OP_SIGMOID;
+    if (onnx_op_eq(s, len, "LeakyRelu"))              return RCRE_ONNX_OP_LEAKY_RELU;
+    if (onnx_op_eq(s, len, "Silu"))                   return RCRE_ONNX_OP_SILU;
+    if (onnx_op_eq(s, len, "Tanh"))                   return RCRE_ONNX_OP_TANH;
+    if (onnx_op_eq(s, len, "Clip"))                   return RCRE_ONNX_OP_CLIP;
+    if (onnx_op_eq(s, len, "Slice"))                  return RCRE_ONNX_OP_SLICE;
+    if (onnx_op_eq(s, len, "Pad"))                    return RCRE_ONNX_OP_PAD;
+    if (onnx_op_eq(s, len, "Constant"))               return RCRE_ONNX_OP_CONSTANT;
+    if (onnx_op_eq(s, len, "Identity"))               return RCRE_ONNX_OP_IDENTITY;
+    if (onnx_op_eq(s, len, "Cast"))                   return RCRE_ONNX_OP_CAST;
     return RCRE_ONNX_OP_UNKNOWN;
 }
 
 static void onnx_copy_str(char* dst, size_t cap, const uint8_t* s, size_t len) {
+    if (cap == 0) return;
     size_t n = (len < cap - 1U) ? len : (cap - 1U);
     if (n > 0) memcpy(dst, s, n);
     dst[n] = '\0';
 }
 
+static void onnx_free_tensor(RCRE_ONNXTensor* t) {
+    if (!t) return;
+    free(t->name);
+    free(t->data);
+    free(t->i64_data);
+    memset(t, 0, sizeof(*t));
+}
+
 static bool onnx_parse_tensor_proto(const uint8_t* buf, size_t len, RCRE_ONNXTensor* out) {
     memset(out, 0, sizeof(*out));
+    out->data_type = 1; /* FLOAT default if unspecified */
     RCRE_PBCursor c = { buf, len, 0 };
     const uint8_t* raw_data = nullptr;
     size_t raw_len = 0;
     size_t float_cap = 0, float_n = 0;
     float* float_arr = nullptr;
+    size_t i64_cap = 0, i64_n = 0;
+    int64_t* i64_arr = nullptr;
 
     while (c.pos < c.len) {
         uint64_t tag = 0;
-        if (!onnx_read_varint(&c, &tag)) { free(float_arr); return false; }
+        if (!onnx_read_varint(&c, &tag)) { free(float_arr); free(i64_arr); free(out->name); out->name = nullptr; return false; }
         uint32_t field = (uint32_t)(tag >> 3);
         uint32_t wire  = (uint32_t)(tag & 7U);
 
-        if (field == 1 && wire == 0) { /* dims repeated int64 */
+        if (field == 1 && wire == 0) { /* dims */
             uint64_t d = 0;
-            if (!onnx_read_varint(&c, &d)) { free(float_arr); return false; }
+            if (!onnx_read_varint(&c, &d)) { goto fail; }
             if (out->ndim < 4) out->dims[out->ndim++] = (size_t)d;
         } else if (field == 1 && wire == 2) { /* packed dims */
             uint64_t blen = 0;
-            if (!onnx_read_varint(&c, &blen) || blen > c.len - c.pos) { free(float_arr); return false; }
+            if (!onnx_read_varint(&c, &blen) || blen > c.len - c.pos) { goto fail; }
             RCRE_PBCursor sub = { c.p + c.pos, (size_t)blen, 0 };
             c.pos += (size_t)blen;
             while (sub.pos < sub.len) {
@@ -38055,76 +44232,164 @@ static bool onnx_parse_tensor_proto(const uint8_t* buf, size_t len, RCRE_ONNXTen
                 if (!onnx_read_varint(&sub, &d)) break;
                 if (out->ndim < 4) out->dims[out->ndim++] = (size_t)d;
             }
+        } else if (field == 2 && wire == 0) { /* data_type */
+            uint64_t dt = 0;
+            if (!onnx_read_varint(&c, &dt)) { goto fail; }
+            out->data_type = (int)dt;
         } else if (field == 4 && wire == 5) { /* float_data single */
-            if (c.len - c.pos < 4) { free(float_arr); return false; }
+            if (c.len - c.pos < 4) { goto fail; }
             float v = 0.0f;
             memcpy(&v, c.p + c.pos, 4);
             c.pos += 4;
             if (float_n >= float_cap) {
                 float_cap = float_cap ? float_cap * 2U : 16U;
                 float* nb = (float*)realloc(float_arr, float_cap * sizeof(float));
-                if (!nb) { free(float_arr); return false; }
+                if (!nb) { goto fail; }
                 float_arr = nb;
             }
             float_arr[float_n++] = v;
         } else if (field == 4 && wire == 2) { /* packed float_data */
             uint64_t blen = 0;
-            if (!onnx_read_varint(&c, &blen) || blen > c.len - c.pos) { free(float_arr); return false; }
+            if (!onnx_read_varint(&c, &blen) || blen > c.len - c.pos) { goto fail; }
             size_t cnt = (size_t)blen / 4U;
-            float* nb = (float*)realloc(float_arr, (float_n + cnt) * sizeof(float));
-            if (!nb) { free(float_arr); return false; }
-            float_arr = nb;
-            memcpy(float_arr + float_n, c.p + c.pos, cnt * 4U);
-            float_n += cnt;
+            if (cnt > 0) {
+                float* nb = (float*)realloc(float_arr, (float_n + cnt) * sizeof(float));
+                if (!nb) { goto fail; }
+                float_arr = nb;
+                memcpy(float_arr + float_n, c.p + c.pos, cnt * 4U);
+                float_n += cnt;
+            }
             c.pos += (size_t)blen;
+        } else if (field == 7 && wire == 0) { /* int64_data single */
+            uint64_t v = 0;
+            if (!onnx_read_varint(&c, &v)) { goto fail; }
+            if (i64_n >= i64_cap) {
+                i64_cap = i64_cap ? i64_cap * 2U : 8U;
+                int64_t* nb = (int64_t*)realloc(i64_arr, i64_cap * sizeof(int64_t));
+                if (!nb) { goto fail; }
+                i64_arr = nb;
+            }
+            i64_arr[i64_n++] = (int64_t)v;
+        } else if (field == 7 && wire == 2) { /* packed int64_data */
+            uint64_t blen = 0;
+            if (!onnx_read_varint(&c, &blen) || blen > c.len - c.pos) { goto fail; }
+            RCRE_PBCursor sub = { c.p + c.pos, (size_t)blen, 0 };
+            c.pos += (size_t)blen;
+            while (sub.pos < sub.len) {
+                uint64_t v = 0;
+                if (!onnx_read_varint(&sub, &v)) break;
+                if (i64_n >= i64_cap) {
+                    i64_cap = i64_cap ? i64_cap * 2U : 8U;
+                    int64_t* nb = (int64_t*)realloc(i64_arr, i64_cap * sizeof(int64_t));
+                    if (!nb) { goto fail; }
+                    i64_arr = nb;
+                }
+                i64_arr[i64_n++] = (int64_t)v;
+            }
         } else if (field == 8 && wire == 2) { /* name */
             uint64_t blen = 0;
-            if (!onnx_read_varint(&c, &blen) || blen > c.len - c.pos) { free(float_arr); return false; }
+            if (!onnx_read_varint(&c, &blen) || blen > c.len - c.pos) { goto fail; }
             free(out->name);
             out->name = (char*)malloc((size_t)blen + 1U);
-            if (!out->name) { free(float_arr); return false; }
+            if (!out->name) { goto fail; }
             onnx_copy_str(out->name, (size_t)blen + 1U, c.p + c.pos, (size_t)blen);
             c.pos += (size_t)blen;
-        } else if (field == 9 && wire == 2) { /* raw_data float bytes */
+        } else if (field == 9 && wire == 2) { /* raw_data */
             uint64_t blen = 0;
-            if (!onnx_read_varint(&c, &blen) || blen > c.len - c.pos) { free(float_arr); return false; }
+            if (!onnx_read_varint(&c, &blen) || blen > c.len - c.pos) { goto fail; }
             raw_data = c.p + c.pos;
             raw_len  = (size_t)blen;
             c.pos   += (size_t)blen;
         } else {
-            if (!onnx_skip_field(&c, wire)) { free(float_arr); return false; }
+            if (!onnx_skip_field(&c, wire)) { goto fail; }
         }
     }
 
     size_t numel = (out->ndim > 0) ? 1 : 0;
-    for (uint8_t d = 0; d < out->ndim; ++d) numel *= out->dims[d];
+    for (uint8_t d = 0; d < out->ndim; ++d) {
+        if (out->dims[d] > 0 && numel > SIZE_MAX / out->dims[d]) { goto fail; }
+        numel *= out->dims[d];
+    }
+    /* Scalar tensor (ndim == 0) has 1 element if raw/float/i64 payload exists */
+    if (out->ndim == 0) {
+        if ((out->data_type == 1 && (raw_len >= 4 || float_n == 1)) ||
+            (out->data_type == 7 && (raw_len >= 8 || i64_n == 1)) ||
+            (out->data_type == 10 && raw_len >= 2)) {
+            numel = 1;
+        }
+    }
     out->numel = numel;
 
-    if (raw_data && raw_len >= numel * 4U && numel > 0) {
+    if (out->data_type == 7) { /* INT64 */
         free(float_arr);
-        out->data = (float*)malloc(numel * sizeof(float));
-        if (!out->data) return false;
-        memcpy(out->data, raw_data, numel * 4U);
-    } else if (float_arr && float_n > 0) {
-        out->data = float_arr;
-        if (out->numel == 0) {
-            out->numel = float_n;
-            out->ndim = 1;
-            out->dims[0] = float_n;
+        if (raw_data && raw_len >= numel * 8U && numel > 0) {
+            free(i64_arr);
+            out->i64_data = (int64_t*)malloc(numel * sizeof(int64_t));
+            if (!out->i64_data) { free(out->name); out->name = nullptr; return false; }
+            memcpy(out->i64_data, raw_data, numel * 8U);
+        } else if (i64_arr && i64_n > 0) {
+            out->i64_data = i64_arr;
+            if (out->numel == 0) {
+                out->numel = i64_n;
+                out->ndim = 1;
+                out->dims[0] = i64_n;
+            }
+        } else {
+            free(i64_arr);
         }
-    } else {
+    } else if (out->data_type == 10) { /* FLOAT16 -> F32 */
         free(float_arr);
+        free(i64_arr);
+        if (raw_data && raw_len >= numel * 2U && numel > 0) {
+            out->data = (float*)malloc(numel * sizeof(float));
+            if (!out->data) { free(out->name); out->name = nullptr; return false; }
+            for (size_t i = 0; i < numel; ++i) {
+                uint16_t h;
+                memcpy(&h, raw_data + i * 2U, 2U);
+                out->data[i] = onnx_f16_to_f32(h);
+            }
+        }
+    } else { /* FLOAT (1) or fallback */
+        free(i64_arr);
+        if (raw_data && raw_len >= numel * 4U && numel > 0) {
+            free(float_arr);
+            out->data = (float*)malloc(numel * sizeof(float));
+            if (!out->data) { free(out->name); out->name = nullptr; return false; }
+            memcpy(out->data, raw_data, numel * 4U);
+        } else if (float_arr && float_n > 0) {
+            out->data = float_arr;
+            if (out->numel == 0) {
+                out->numel = float_n;
+                out->ndim = 1;
+                out->dims[0] = float_n;
+            }
+        } else {
+            free(float_arr);
+        }
     }
     return true;
+
+fail:
+    free(float_arr);
+    free(i64_arr);
+    free(out->name);
+    out->name = nullptr;
+    return false;
 }
 
 static bool onnx_parse_node_proto(const uint8_t* buf, size_t len, RCRE_ONNXNode* out) {
     memset(out, 0, sizeof(*out));
-    out->stride = 1;
-    out->kernel = 1;
-    out->trans_b = 1; /* common ONNX Gemm default when set */
-    RCRE_PBCursor c = { buf, len, 0 };
+    out->stride = 1; out->stride_h = 1; out->stride_w = 1;
+    out->kernel = 1; out->kernel_h = 1; out->kernel_w = 1;
+    out->trans_b = 0;
+    out->axis = 1;
+    out->num_groups = 1;
+    out->eps = 1e-5f;
+    out->alpha = 0.01f;
+    snprintf(out->mode, sizeof(out->mode), "nearest");
+    snprintf(out->coord_mode, sizeof(out->coord_mode), "half_pixel");
 
+    RCRE_PBCursor c = { buf, len, 0 };
     while (c.pos < c.len) {
         uint64_t tag = 0;
         if (!onnx_read_varint(&c, &tag)) return false;
@@ -38134,12 +44399,16 @@ static bool onnx_parse_node_proto(const uint8_t* buf, size_t len, RCRE_ONNXNode*
         if (field == 1 && wire == 2) { /* input repeated string */
             uint64_t blen = 0;
             if (!onnx_read_varint(&c, &blen) || blen > c.len - c.pos) return false;
-            if (out->n_inputs < 4) onnx_copy_str(out->inputs[out->n_inputs++], 64, c.p + c.pos, (size_t)blen);
+            if (out->n_inputs < RCRE_ONNX_MAX_INPUTS) {
+                onnx_copy_str(out->inputs[out->n_inputs++], RCRE_ONNX_MAX_NAME, c.p + c.pos, (size_t)blen);
+            }
             c.pos += (size_t)blen;
         } else if (field == 2 && wire == 2) { /* output repeated string */
             uint64_t blen = 0;
             if (!onnx_read_varint(&c, &blen) || blen > c.len - c.pos) return false;
-            if (out->output[0] == '\0') onnx_copy_str(out->output, 64, c.p + c.pos, (size_t)blen);
+            if (out->output[0] == '\0') {
+                onnx_copy_str(out->output, RCRE_ONNX_MAX_NAME, c.p + c.pos, (size_t)blen);
+            }
             c.pos += (size_t)blen;
         } else if (field == 4 && wire == 2) { /* op_type */
             uint64_t blen = 0;
@@ -38151,35 +44420,137 @@ static bool onnx_parse_node_proto(const uint8_t* buf, size_t len, RCRE_ONNXNode*
             if (!onnx_read_varint(&c, &blen) || blen > c.len - c.pos) return false;
             RCRE_PBCursor ac = { c.p + c.pos, (size_t)blen, 0 };
             c.pos += (size_t)blen;
-            char aname[32] = {0};
+            char aname[64] = {0};
+            char sval[64] = {0};
             int64_t ival = 0;
-            int64_t first_int = 0;
+            float fval = 0.0f;
+            bool has_f = false;
+            int64_t ints[8] = {0};
+            size_t n_ints = 0;
             while (ac.pos < ac.len) {
                 uint64_t atag = 0;
                 if (!onnx_read_varint(&ac, &atag)) break;
                 uint32_t af = (uint32_t)(atag >> 3), aw = (uint32_t)(atag & 7U);
-                if (af == 1 && aw == 2) {
+                if (af == 1 && aw == 2) { /* name */
                     uint64_t sl = 0;
                     if (onnx_read_varint(&ac, &sl) && sl <= ac.len - ac.pos) {
                         onnx_copy_str(aname, sizeof(aname), ac.p + ac.pos, (size_t)sl);
                         ac.pos += (size_t)sl;
                     }
-                } else if (af == 3 && aw == 0) {
-                    uint64_t u = 0; (void)onnx_read_varint(&ac, &u); ival = (int64_t)u;
-                } else if (af == 7 && aw == 0) {
-                    uint64_t u = 0; (void)onnx_read_varint(&ac, &u); if (first_int == 0) first_int = (int64_t)u;
+                } else if (af == 2 && aw == 5) { /* f */
+                    if (ac.len - ac.pos >= 4) {
+                        memcpy(&fval, ac.p + ac.pos, 4);
+                        has_f = true;
+                        ac.pos += 4;
+                    }
+                } else if (af == 3 && aw == 0) { /* i */
+                    uint64_t u = 0;
+                    (void)onnx_read_varint(&ac, &u);
+                    ival = (int64_t)u;
+                } else if (af == 4 && aw == 2) { /* s */
+                    uint64_t sl = 0;
+                    if (onnx_read_varint(&ac, &sl) && sl <= ac.len - ac.pos) {
+                        onnx_copy_str(sval, sizeof(sval), ac.p + ac.pos, (size_t)sl);
+                        ac.pos += (size_t)sl;
+                    }
+                } else if (af == 5 && aw == 2) { /* t (TensorProto for Constant) */
+                    uint64_t tl = 0;
+                    if (onnx_read_varint(&ac, &tl) && tl <= ac.len - ac.pos) {
+                        if (onnx_parse_tensor_proto(ac.p + ac.pos, (size_t)tl, &out->const_val)) {
+                            out->has_const_val = true;
+                        }
+                        ac.pos += (size_t)tl;
+                    }
+                } else if (af == 8 && aw == 0) { /* ints single (AttributeProto.ints = field 8) */
+                    uint64_t u = 0;
+                    (void)onnx_read_varint(&ac, &u);
+                    if (n_ints < 8) ints[n_ints++] = (int64_t)u;
+                } else if (af == 8 && aw == 2) { /* ints packed */
+                    uint64_t tl = 0;
+                    if (onnx_read_varint(&ac, &tl) && tl <= ac.len - ac.pos) {
+                        RCRE_PBCursor sub = { ac.p + ac.pos, (size_t)tl, 0 };
+                        ac.pos += (size_t)tl;
+                        while (sub.pos < sub.len && n_ints < 8) {
+                            uint64_t u = 0;
+                            if (!onnx_read_varint(&sub, &u)) break;
+                            ints[n_ints++] = (int64_t)u;
+                        }
+                    }
                 } else {
                     if (!onnx_skip_field(&ac, aw)) break;
                 }
             }
-            if (strcmp(aname, "transB") == 0) out->trans_b = (int)ival;
-            else if (strcmp(aname, "strides") == 0 && first_int > 0) out->stride = (int)first_int;
-            else if (strcmp(aname, "pads") == 0) out->pad = (int)first_int;
-            else if (strcmp(aname, "kernel_shape") == 0 && first_int > 0) out->kernel = (int)first_int;
+            if (strcmp(aname, "transB") == 0) {
+                out->trans_b = (int)ival;
+            } else if (strcmp(aname, "axis") == 0) {
+                out->axis = (int)ival;
+            } else if (strcmp(aname, "num_groups") == 0) {
+                out->num_groups = (int)ival;
+            } else if (strcmp(aname, "epsilon") == 0 && has_f) {
+                out->eps = fval;
+            } else if (strcmp(aname, "alpha") == 0 && has_f) {
+                out->alpha = fval;
+            } else if (strcmp(aname, "mode") == 0 && sval[0]) {
+                snprintf(out->mode, sizeof(out->mode), "%s", sval);
+            } else if (strcmp(aname, "coordinate_transformation_mode") == 0 && sval[0]) {
+                snprintf(out->coord_mode, sizeof(out->coord_mode), "%s", sval);
+            } else if (strcmp(aname, "strides") == 0 && n_ints >= 1) {
+                out->stride_h = (int)ints[0];
+                out->stride_w = (n_ints >= 2) ? (int)ints[1] : (int)ints[0];
+                out->stride = out->stride_h;
+            } else if (strcmp(aname, "kernel_shape") == 0 && n_ints >= 1) {
+                out->kernel_h = (int)ints[0];
+                out->kernel_w = (n_ints >= 2) ? (int)ints[1] : (int)ints[0];
+                out->kernel = out->kernel_h;
+            } else if (strcmp(aname, "pads") == 0 && n_ints >= 1) {
+                if (n_ints >= 4) {
+                    out->pad_top    = (int)ints[0];
+                    out->pad_left   = (int)ints[1];
+                    out->pad_bottom = (int)ints[2];
+                    out->pad_right  = (int)ints[3];
+                } else if (n_ints == 2) {
+                    out->pad_top = out->pad_bottom = (int)ints[0];
+                    out->pad_left = out->pad_right = (int)ints[1];
+                } else {
+                    out->pad_top = out->pad_bottom = out->pad_left = out->pad_right = (int)ints[0];
+                }
+                out->pad = out->pad_top;
+            } else if (strcmp(aname, "output_padding") == 0 && n_ints >= 1) {
+                out->out_pad_h = (int)ints[0];
+                out->out_pad_w = (n_ints >= 2) ? (int)ints[1] : (int)ints[0];
+            }
         } else {
             if (!onnx_skip_field(&c, wire)) return false;
         }
     }
+    return true;
+}
+
+static bool onnx_push_node(RCRE_ONNXModel* m, const RCRE_ONNXNode* nd) {
+    if (m->n_nodes >= RCRE_ONNX_MAX_NODES) return true;
+    if (m->n_nodes >= m->node_cap) {
+        size_t ncap = m->node_cap ? m->node_cap * 2U : 32U;
+        if (ncap > RCRE_ONNX_MAX_NODES) ncap = RCRE_ONNX_MAX_NODES;
+        RCRE_ONNXNode* nb = (RCRE_ONNXNode*)realloc(m->nodes, ncap * sizeof(RCRE_ONNXNode));
+        if (!nb) return false;
+        m->nodes = nb;
+        m->node_cap = ncap;
+    }
+    m->nodes[m->n_nodes++] = *nd;
+    return true;
+}
+
+static bool onnx_push_init(RCRE_ONNXModel* m, const RCRE_ONNXTensor* t) {
+    if (m->n_init >= RCRE_ONNX_MAX_TENSORS) return true;
+    if (m->n_init >= m->init_cap) {
+        size_t ncap = m->init_cap ? m->init_cap * 2U : 32U;
+        if (ncap > RCRE_ONNX_MAX_TENSORS) ncap = RCRE_ONNX_MAX_TENSORS;
+        RCRE_ONNXTensor* nb = (RCRE_ONNXTensor*)realloc(m->initializers, ncap * sizeof(RCRE_ONNXTensor));
+        if (!nb) return false;
+        m->initializers = nb;
+        m->init_cap = ncap;
+    }
+    m->initializers[m->n_init++] = *t;
     return true;
 }
 
@@ -38192,15 +44563,24 @@ static bool onnx_parse_graph_proto(const uint8_t* buf, size_t len, RCRE_ONNXMode
         if (field == 1 && wire == 2) { /* node */
             uint64_t blen = 0;
             if (!onnx_read_varint(&c, &blen) || blen > c.len - c.pos) return false;
-            if (m->n_nodes < RCRE_ONNX_MAX_NODES) {
-                if (!onnx_parse_node_proto(c.p + c.pos, (size_t)blen, &m->nodes[m->n_nodes++])) return false;
+            RCRE_ONNXNode nd;
+            if (!onnx_parse_node_proto(c.p + c.pos, (size_t)blen, &nd)) {
+                onnx_free_tensor(&nd.const_val);
+                return false;
+            }
+            if (!onnx_push_node(m, &nd)) {
+                onnx_free_tensor(&nd.const_val);
+                return false;
             }
             c.pos += (size_t)blen;
-        } else if (field == 5 && wire == 2) { /* initializer TensorProto */
+        } else if (field == 5 && wire == 2) { /* initializer */
             uint64_t blen = 0;
             if (!onnx_read_varint(&c, &blen) || blen > c.len - c.pos) return false;
-            if (m->n_init < RCRE_ONNX_MAX_TENSORS) {
-                if (!onnx_parse_tensor_proto(c.p + c.pos, (size_t)blen, &m->initializers[m->n_init++])) return false;
+            RCRE_ONNXTensor t;
+            if (!onnx_parse_tensor_proto(c.p + c.pos, (size_t)blen, &t)) return false;
+            if (!onnx_push_init(m, &t)) {
+                onnx_free_tensor(&t);
+                return false;
             }
             c.pos += (size_t)blen;
         } else if (field == 11 && wire == 2) { /* input ValueInfoProto */
@@ -38210,8 +44590,9 @@ static bool onnx_parse_graph_proto(const uint8_t* buf, size_t len, RCRE_ONNXMode
             uint64_t vtag = 0;
             if (onnx_read_varint(&vc, &vtag) && (vtag >> 3) == 1 && (vtag & 7U) == 2) {
                 uint64_t sl = 0;
-                if (onnx_read_varint(&vc, &sl) && sl <= vc.len - vc.pos && m->input_name[0] == '\0') {
-                    onnx_copy_str(m->input_name, sizeof(m->input_name), vc.p + vc.pos, (size_t)sl);
+                if (onnx_read_varint(&vc, &sl) && sl <= vc.len - vc.pos && m->n_graph_inputs < 8) {
+                    onnx_copy_str(m->graph_inputs[m->n_graph_inputs++], RCRE_ONNX_MAX_NAME,
+                                  vc.p + vc.pos, (size_t)sl);
                 }
             }
             c.pos += (size_t)blen;
@@ -38223,7 +44604,7 @@ static bool onnx_parse_graph_proto(const uint8_t* buf, size_t len, RCRE_ONNXMode
             if (onnx_read_varint(&vc, &vtag) && (vtag >> 3) == 1 && (vtag & 7U) == 2) {
                 uint64_t sl = 0;
                 if (onnx_read_varint(&vc, &sl) && sl <= vc.len - vc.pos && m->output_name[0] == '\0') {
-                    onnx_copy_str(m->output_name, sizeof(m->output_name), vc.p + vc.pos, (size_t)sl);
+                    onnx_copy_str(m->output_name, RCRE_ONNX_MAX_NAME, vc.p + vc.pos, (size_t)sl);
                 }
             }
             c.pos += (size_t)blen;
@@ -38232,6 +44613,13 @@ static bool onnx_parse_graph_proto(const uint8_t* buf, size_t len, RCRE_ONNXMode
         }
     }
     return true;
+}
+
+static bool onnx_is_initializer(const RCRE_ONNXModel* m, const char* name) {
+    for (size_t i = 0; i < m->n_init; ++i) {
+        if (m->initializers[i].name && strcmp(m->initializers[i].name, name) == 0) return true;
+    }
+    return false;
 }
 
 RCRE_NODISCARD int rcre_onnx_load_buffer(const void* buf, size_t size, RCRE_ONNXModel* out_model) {
@@ -38261,31 +44649,113 @@ RCRE_NODISCARD int rcre_onnx_load_buffer(const void* buf, size_t size, RCRE_ONNX
         rcre_onnx_free(out_model);
         return RCRE_ERR_IO;
     }
+    /* Pick first graph.input that is NOT an initializer (handles opset <= 17 PyTorch exports) */
+    for (size_t i = 0; i < out_model->n_graph_inputs; ++i) {
+        if (!onnx_is_initializer(out_model, out_model->graph_inputs[i])) {
+            snprintf(out_model->input_name, RCRE_ONNX_MAX_NAME, "%s", out_model->graph_inputs[i]);
+            break;
+        }
+    }
+    if (out_model->input_name[0] == '\0' && out_model->n_graph_inputs > 0) {
+        snprintf(out_model->input_name, RCRE_ONNX_MAX_NAME, "%s", out_model->graph_inputs[0]);
+    }
     if (out_model->output_name[0] == '\0') {
-        snprintf(out_model->output_name, 64, "%s", out_model->nodes[out_model->n_nodes - 1U].output);
+        snprintf(out_model->output_name, RCRE_ONNX_MAX_NAME, "%s", out_model->nodes[out_model->n_nodes - 1U].output);
     }
     return RCRE_OK;
+}
+
+RCRE_NODISCARD int rcre_onnx_load_file(const char* filepath, RCRE_ONNXModel* out_model) {
+    if (!filepath || !out_model) return RCRE_ERR_INVALID_ARG;
+    RCRE_MappedFile mf;
+    int rc = rcre_io_mmap_open(filepath, RCRE_IO_HINT_SEQUENTIAL, &mf);
+    if (rc != RCRE_OK) return rc;
+    rc = rcre_onnx_load_buffer(mf.data, mf.size, out_model);
+    rcre_io_mmap_close(&mf);
+    return rc;
 }
 
 void rcre_onnx_free(RCRE_ONNXModel* model) {
     if (!model) return;
     for (size_t i = 0; i < model->n_init; ++i) {
-        free(model->initializers[i].name);
-        free(model->initializers[i].data);
+        onnx_free_tensor(&model->initializers[i]);
     }
+    for (size_t i = 0; i < model->n_nodes; ++i) {
+        if (model->nodes[i].has_const_val) {
+            onnx_free_tensor(&model->nodes[i].const_val);
+        }
+    }
+    free(model->initializers);
+    free(model->nodes);
     memset(model, 0, sizeof(*model));
 }
+
+/* ========================================================================= */
+/* Runtime Execution Helpers                                                 */
+/* ========================================================================= */
 
 typedef struct {
     const char* name;
     RCRE_Tensor tensor;
+    const int64_t* i64_data;
+    size_t i64_len;
 } RCRE_ONNXSlot;
 
-static const RCRE_Tensor* onnx_find_slot(const RCRE_ONNXSlot* slots, size_t n, const char* name) {
-    for (size_t i = 0; i < n; ++i) {
-        if (slots[i].name && strcmp(slots[i].name, name) == 0) return &slots[i].tensor;
+static const RCRE_ONNXSlot* onnx_find_slot(const RCRE_ONNXSlot* slots, size_t n, const char* name) {
+    if (!name || !name[0]) return nullptr;
+    for (size_t i = n; i > 0; --i) {
+        if (slots[i - 1].name && strcmp(slots[i - 1].name, name) == 0) return &slots[i - 1];
     }
     return nullptr;
+}
+
+static int onnx_binop_broadcast(const RCRE_Tensor* A, const RCRE_Tensor* B, int op_kind,
+                                RCRE_Arena* arena, RCRE_Tensor* out) {
+    if (!A || !B || !A->data || !B->data) return RCRE_ERR_INVALID_ARG;
+    size_t out_shape[RCRE_MAX_DIMS];
+    uint8_t out_ndim = 0;
+    if (rcre_tensor_broadcast_shape(A->shape, A->ndim, B->shape, B->ndim, out_shape, &out_ndim) != RCRE_OK) {
+        return RCRE_ERR_SHAPE_MISMATCH;
+    }
+    if (op_kind == 0) return rcre_tensor_add_broadcast(A, B, arena, out);
+    if (op_kind == 2) return rcre_tensor_mul_broadcast(A, B, arena, out);
+
+    *out = rcre_tensor_create(out_shape, out_ndim, RCRE_DTYPE_F32, A->layout, arena);
+    if (!out->data) return RCRE_ERR_OUT_OF_MEMORY;
+
+    RCRE_Tensor bv_a = rcre_tensor_broadcast_to(A, out_shape, out_ndim);
+    RCRE_Tensor bv_b = rcre_tensor_broadcast_to(B, out_shape, out_ndim);
+    const float* ad = (const float*)bv_a.data;
+    const float* bd = (const float*)bv_b.data;
+    float* od = (float*)out->data;
+
+    size_t numel = out->numel;
+    size_t coords[RCRE_MAX_DIMS] = {0};
+    for (size_t idx = 0; idx < numel; ++idx) {
+        ptrdiff_t oa = 0, ob = 0;
+        for (uint8_t d = 0; d < out_ndim; ++d) {
+            oa += (ptrdiff_t)coords[d] * bv_a.strides[d];
+            ob += (ptrdiff_t)coords[d] * bv_b.strides[d];
+        }
+        float va = ad[oa], vb = bd[ob];
+        od[idx] = (op_kind == 1) ? (va - vb) : (va / vb);
+        for (int d = (int)out_ndim - 1; d >= 0; --d) {
+            if (++coords[d] < out_shape[d]) break;
+            coords[d] = 0;
+        }
+    }
+    return RCRE_OK;
+}
+
+static float onnx_resize_coord(size_t out_i, size_t in_sz, size_t out_sz, const char* coord_mode) {
+    if (strcmp(coord_mode, "align_corners") == 0) {
+        return (out_sz > 1) ? ((float)out_i * (float)(in_sz - 1U) / (float)(out_sz - 1U)) : 0.0f;
+    }
+    if (strcmp(coord_mode, "asymmetric") == 0) {
+        return (float)out_i * ((float)in_sz / (float)out_sz);
+    }
+    /* half_pixel default */
+    return ((float)out_i + 0.5f) * ((float)in_sz / (float)out_sz) - 0.5f;
 }
 
 RCRE_NODISCARD int rcre_onnx_run(const RCRE_ONNXModel* model, const RCRE_Tensor* input,
@@ -38294,7 +44764,10 @@ RCRE_NODISCARD int rcre_onnx_run(const RCRE_ONNXModel* model, const RCRE_Tensor*
         return RCRE_ERR_INVALID_ARG;
     }
 
-    RCRE_ONNXSlot slots[RCRE_ONNX_MAX_TENSORS + RCRE_ONNX_MAX_NODES + 2];
+    size_t max_slots = model->n_init + model->n_nodes + 8U;
+    RCRE_ONNXSlot* slots = (RCRE_ONNXSlot*)rcre_arena_alloc(arena, max_slots * sizeof(RCRE_ONNXSlot), alignof(RCRE_ONNXSlot));
+    if (!slots) return RCRE_ERR_OUT_OF_MEMORY;
+    memset(slots, 0, max_slots * sizeof(RCRE_ONNXSlot));
     size_t n_slots = 0;
 
     const char* in_name = model->input_name[0] ? model->input_name : model->nodes[0].inputs[0];
@@ -38302,31 +44775,117 @@ RCRE_NODISCARD int rcre_onnx_run(const RCRE_ONNXModel* model, const RCRE_Tensor*
 
     for (size_t i = 0; i < model->n_init; ++i) {
         const RCRE_ONNXTensor* it = &model->initializers[i];
-        if (!it->name || !it->data || it->ndim == 0) continue;
-        slots[n_slots++] = (RCRE_ONNXSlot){
-            .name   = it->name,
-            .tensor = rcre_tensor_from_buffer(it->data, it->dims, it->ndim, RCRE_DTYPE_F32, RCRE_LAYOUT_TABULAR)
-        };
+        if (!it->name) continue;
+        RCRE_ONNXSlot sl = { .name = it->name, .i64_data = it->i64_data, .i64_len = it->numel };
+        if (it->data && (it->ndim > 0 || it->numel == 1)) {
+            size_t fallback_dim[1] = { it->numel };
+            const size_t* dims = (it->ndim > 0) ? it->dims : fallback_dim;
+            uint8_t ndim = (it->ndim > 0) ? it->ndim : 1;
+            sl.tensor = rcre_tensor_from_buffer(it->data, dims, ndim, RCRE_DTYPE_F32, RCRE_LAYOUT_CHW);
+        }
+        slots[n_slots++] = sl;
     }
 
     for (size_t n = 0; n < model->n_nodes; ++n) {
         const RCRE_ONNXNode* nd = &model->nodes[n];
-        const RCRE_Tensor* A = onnx_find_slot(slots, n_slots, nd->inputs[0]);
-        if (!A) return RCRE_ERR_IO;
+        RCRE_ONNXSlot out_sl = { .name = nd->output };
+
+        if (nd->op == RCRE_ONNX_OP_CONSTANT) {
+            if (nd->has_const_val) {
+                const RCRE_ONNXTensor* cv = &nd->const_val;
+                out_sl.i64_data = cv->i64_data;
+                out_sl.i64_len = cv->numel;
+                if (cv->data && (cv->ndim > 0 || cv->numel == 1)) {
+                    size_t fallback_dim[1] = { cv->numel };
+                    out_sl.tensor = rcre_tensor_from_buffer(
+                        cv->data, cv->ndim ? cv->dims : fallback_dim,
+                        cv->ndim ? cv->ndim : 1, RCRE_DTYPE_F32, RCRE_LAYOUT_CHW);
+                }
+            }
+            slots[n_slots++] = out_sl;
+            continue;
+        }
+
+        const RCRE_ONNXSlot* sA = onnx_find_slot(slots, n_slots, nd->inputs[0]);
+        if (!sA || !sA->tensor.data) {
+            if ((nd->op == RCRE_ONNX_OP_IDENTITY || nd->op == RCRE_ONNX_OP_CAST) && sA) {
+                out_sl = *sA;
+                out_sl.name = nd->output;
+                slots[n_slots++] = out_sl;
+                continue;
+            }
+            return RCRE_ERR_IO;
+        }
+        const RCRE_Tensor* A = &sA->tensor;
         RCRE_Tensor res = {0};
 
-        if (nd->op == RCRE_ONNX_OP_RELU) {
+        if (nd->op == RCRE_ONNX_OP_IDENTITY || nd->op == RCRE_ONNX_OP_CAST) {
+            out_sl = *sA;
+            out_sl.name = nd->output;
+            slots[n_slots++] = out_sl;
+            continue;
+        } else if (nd->op == RCRE_ONNX_OP_RELU) {
             res = rcre_tensor_create(A->shape, A->ndim, RCRE_DTYPE_F32, A->layout, arena);
             if (!res.data) return RCRE_ERR_OUT_OF_MEMORY;
             const float* src = (const float*)A->data;
             float* dst = (float*)res.data;
-            size_t num = rcre_tensor_numel(A);
+            size_t num = A->numel;
             for (size_t i = 0; i < num; ++i) dst[i] = (src[i] > 0.0f) ? src[i] : 0.0f;
+        } else if (nd->op == RCRE_ONNX_OP_LEAKY_RELU) {
+            res = rcre_tensor_create(A->shape, A->ndim, RCRE_DTYPE_F32, A->layout, arena);
+            if (!res.data) return RCRE_ERR_OUT_OF_MEMORY;
+            const float* src = (const float*)A->data;
+            float* dst = (float*)res.data;
+            float a = nd->alpha;
+            for (size_t i = 0; i < A->numel; ++i) dst[i] = (src[i] > 0.0f) ? src[i] : (a * src[i]);
+        } else if (nd->op == RCRE_ONNX_OP_SIGMOID) {
+            res = rcre_tensor_create(A->shape, A->ndim, RCRE_DTYPE_F32, A->layout, arena);
+            if (!res.data) return RCRE_ERR_OUT_OF_MEMORY;
+            const float* src = (const float*)A->data;
+            float* dst = (float*)res.data;
+            for (size_t i = 0; i < A->numel; ++i) {
+                float v = src[i];
+                dst[i] = (v >= 0.0f) ? (1.0f / (1.0f + expf(-v))) : (expf(v) / (1.0f + expf(v)));
+            }
+        } else if (nd->op == RCRE_ONNX_OP_SILU) {
+            res = rcre_tensor_create(A->shape, A->ndim, RCRE_DTYPE_F32, A->layout, arena);
+            if (!res.data) return RCRE_ERR_OUT_OF_MEMORY;
+            const float* src = (const float*)A->data;
+            float* dst = (float*)res.data;
+            for (size_t i = 0; i < A->numel; ++i) {
+                float v = src[i];
+                float sig = (v >= 0.0f) ? (1.0f / (1.0f + expf(-v))) : (expf(v) / (1.0f + expf(v)));
+                dst[i] = v * sig;
+            }
+        } else if (nd->op == RCRE_ONNX_OP_TANH) {
+            res = rcre_tensor_create(A->shape, A->ndim, RCRE_DTYPE_F32, A->layout, arena);
+            if (!res.data) return RCRE_ERR_OUT_OF_MEMORY;
+            const float* src = (const float*)A->data;
+            float* dst = (float*)res.data;
+            for (size_t i = 0; i < A->numel; ++i) dst[i] = tanhf(src[i]);
+        } else if (nd->op == RCRE_ONNX_OP_CLIP) {
+            float lo = -FLT_MAX, hi = FLT_MAX;
+            if (nd->n_inputs >= 2 && nd->inputs[1][0]) {
+                const RCRE_ONNXSlot* smin = onnx_find_slot(slots, n_slots, nd->inputs[1]);
+                if (smin && smin->tensor.data) lo = ((const float*)smin->tensor.data)[0];
+            }
+            if (nd->n_inputs >= 3 && nd->inputs[2][0]) {
+                const RCRE_ONNXSlot* smax = onnx_find_slot(slots, n_slots, nd->inputs[2]);
+                if (smax && smax->tensor.data) hi = ((const float*)smax->tensor.data)[0];
+            }
+            res = rcre_tensor_create(A->shape, A->ndim, RCRE_DTYPE_F32, A->layout, arena);
+            if (!res.data) return RCRE_ERR_OUT_OF_MEMORY;
+            const float* src = (const float*)A->data;
+            float* dst = (float*)res.data;
+            for (size_t i = 0; i < A->numel; ++i) {
+                float v = src[i];
+                dst[i] = (v < lo) ? lo : ((v > hi) ? hi : v);
+            }
         } else if (nd->op == RCRE_ONNX_OP_SOFTMAX) {
             res = rcre_tensor_create(A->shape, A->ndim, RCRE_DTYPE_F32, A->layout, arena);
             if (!res.data) return RCRE_ERR_OUT_OF_MEMORY;
             size_t cols = A->shape[A->ndim - 1U];
-            size_t rows = rcre_tensor_numel(A) / cols;
+            size_t rows = A->numel / cols;
             const float* src = (const float*)A->data;
             float* dst = (float*)res.data;
             for (size_t r = 0; r < rows; ++r) {
@@ -38339,16 +44898,24 @@ RCRE_NODISCARD int rcre_onnx_run(const RCRE_ONNXModel* model, const RCRE_Tensor*
                 }
                 for (size_t c = 0; c < cols; ++c) dst[r * cols + c] /= s;
             }
-        } else if (nd->op == RCRE_ONNX_OP_ADD) {
-            const RCRE_Tensor* B = (nd->n_inputs >= 2) ? onnx_find_slot(slots, n_slots, nd->inputs[1]) : nullptr;
-            if (!B) return RCRE_ERR_IO;
-            if (rcre_tensor_add_broadcast(A, B, arena, &res) != RCRE_OK) return RCRE_ERR_SHAPE_MISMATCH;
+        } else if (nd->op == RCRE_ONNX_OP_ADD || nd->op == RCRE_ONNX_OP_SUB ||
+                   nd->op == RCRE_ONNX_OP_MUL || nd->op == RCRE_ONNX_OP_DIV) {
+            const RCRE_ONNXSlot* sB = (nd->n_inputs >= 2) ? onnx_find_slot(slots, n_slots, nd->inputs[1]) : nullptr;
+            if (!sB || !sB->tensor.data) return RCRE_ERR_IO;
+            int kind = (nd->op == RCRE_ONNX_OP_ADD) ? 0 :
+                       (nd->op == RCRE_ONNX_OP_SUB) ? 1 :
+                       (nd->op == RCRE_ONNX_OP_MUL) ? 2 : 3;
+            if (onnx_binop_broadcast(A, &sB->tensor, kind, arena, &res) != RCRE_OK) {
+                return RCRE_ERR_SHAPE_MISMATCH;
+            }
         } else if (nd->op == RCRE_ONNX_OP_MATMUL || nd->op == RCRE_ONNX_OP_GEMM) {
-            const RCRE_Tensor* B = (nd->n_inputs >= 2) ? onnx_find_slot(slots, n_slots, nd->inputs[1]) : nullptr;
-            const RCRE_Tensor* C = (nd->op == RCRE_ONNX_OP_GEMM && nd->n_inputs >= 3)
-                                       ? onnx_find_slot(slots, n_slots, nd->inputs[2])
-                                       : nullptr;
-            if (!B || A->ndim != 2 || B->ndim != 2) return RCRE_ERR_SHAPE_MISMATCH;
+            const RCRE_ONNXSlot* sB = (nd->n_inputs >= 2) ? onnx_find_slot(slots, n_slots, nd->inputs[1]) : nullptr;
+            const RCRE_ONNXSlot* sC = (nd->op == RCRE_ONNX_OP_GEMM && nd->n_inputs >= 3)
+                                          ? onnx_find_slot(slots, n_slots, nd->inputs[2])
+                                          : nullptr;
+            if (!sB || !sB->tensor.data || A->ndim != 2 || sB->tensor.ndim != 2) return RCRE_ERR_SHAPE_MISMATCH;
+            const RCRE_Tensor* B = &sB->tensor;
+            const RCRE_Tensor* C = (sC && sC->tensor.data) ? &sC->tensor : nullptr;
             size_t M = A->shape[0], K = A->shape[1];
             size_t N = (nd->op == RCRE_ONNX_OP_GEMM && nd->trans_b) ? B->shape[0] : B->shape[1];
             size_t B_k = (nd->op == RCRE_ONNX_OP_GEMM && nd->trans_b) ? B->shape[1] : B->shape[0];
@@ -38370,7 +44937,7 @@ RCRE_NODISCARD int rcre_onnx_run(const RCRE_ONNXModel* model, const RCRE_Tensor*
             }
             if (C && C->data) {
                 const float* cd = (const float*)C->data;
-                size_t c_num = rcre_tensor_numel(C);
+                size_t c_num = C->numel;
                 for (size_t i = 0; i < M; ++i) {
                     for (size_t j = 0; j < N; ++j) {
                         od[i * N + j] += cd[(c_num == N) ? j : ((i * N + j) % c_num)];
@@ -38378,11 +44945,138 @@ RCRE_NODISCARD int rcre_onnx_run(const RCRE_ONNXModel* model, const RCRE_Tensor*
                 }
             }
         } else if (nd->op == RCRE_ONNX_OP_CONV) {
-            const RCRE_Tensor* W = (nd->n_inputs >= 2) ? onnx_find_slot(slots, n_slots, nd->inputs[1]) : nullptr;
-            const RCRE_Tensor* Bias = (nd->n_inputs >= 3) ? onnx_find_slot(slots, n_slots, nd->inputs[2]) : nullptr;
-            if (!W || A->ndim != 3 || W->ndim != 4) return RCRE_ERR_SHAPE_MISMATCH;
-            RCRE_Conv2DParams p = { (size_t)nd->stride, (size_t)nd->stride, (size_t)nd->pad, (size_t)nd->pad };
-            if (rcre_nn_conv2d(A, W, Bias, &p, &res, arena) != RCRE_OK) return RCRE_ERR_IO;
+            const RCRE_ONNXSlot* sW = (nd->n_inputs >= 2) ? onnx_find_slot(slots, n_slots, nd->inputs[1]) : nullptr;
+            const RCRE_ONNXSlot* sBias = (nd->n_inputs >= 3 && nd->inputs[2][0]) ? onnx_find_slot(slots, n_slots, nd->inputs[2]) : nullptr;
+            if (!sW || !sW->tensor.data || (A->ndim != 3 && A->ndim != 4) || sW->tensor.ndim != 4) {
+                return RCRE_ERR_SHAPE_MISMATCH;
+            }
+            const RCRE_Tensor* W_t = &sW->tensor;
+            const RCRE_Tensor* Bias = (sBias && sBias->tensor.data) ? &sBias->tensor : nullptr;
+            if (nd->pad_top == nd->pad_bottom && nd->pad_left == nd->pad_right) {
+                RCRE_Conv2DParams p = { (size_t)nd->stride_h, (size_t)nd->stride_w, (size_t)nd->pad_top, (size_t)nd->pad_left };
+                if (rcre_nn_conv2d(A, W_t, Bias, &p, &res, arena) != RCRE_OK) return RCRE_ERR_IO;
+            } else {
+                /* Asymmetric pad fallback: pad input first, then pad=0 conv */
+                bool is4 = (A->ndim == 4);
+                size_t N = is4 ? A->shape[0] : 1;
+                size_t C = is4 ? A->shape[1] : A->shape[0];
+                size_t H = is4 ? A->shape[2] : A->shape[1];
+                size_t W = is4 ? A->shape[3] : A->shape[2];
+                size_t Hp = H + (size_t)nd->pad_top + (size_t)nd->pad_bottom;
+                size_t Wp = W + (size_t)nd->pad_left + (size_t)nd->pad_right;
+                size_t psh[4] = { N, C, Hp, Wp };
+                RCRE_Tensor padded = rcre_tensor_create(is4 ? psh : psh + 1, A->ndim, RCRE_DTYPE_F32, RCRE_LAYOUT_CHW, arena);
+                if (!padded.data) return RCRE_ERR_OUT_OF_MEMORY;
+                const float* ad = (const float*)A->data;
+                float* pd = (float*)padded.data;
+                memset(pd, 0, padded.numel * sizeof(float));
+                for (size_t nc = 0; nc < N * C; ++nc) {
+                    for (size_t y = 0; y < H; ++y) {
+                        memcpy(pd + nc * Hp * Wp + (y + (size_t)nd->pad_top) * Wp + (size_t)nd->pad_left,
+                               ad + nc * H * W + y * W, W * sizeof(float));
+                    }
+                }
+                RCRE_Conv2DParams p = { (size_t)nd->stride_h, (size_t)nd->stride_w, 0, 0 };
+                if (rcre_nn_conv2d(&padded, W_t, Bias, &p, &res, arena) != RCRE_OK) return RCRE_ERR_IO;
+            }
+        } else if (nd->op == RCRE_ONNX_OP_CONV_TRANSPOSE) {
+            const RCRE_ONNXSlot* sW = (nd->n_inputs >= 2) ? onnx_find_slot(slots, n_slots, nd->inputs[1]) : nullptr;
+            const RCRE_ONNXSlot* sBias = (nd->n_inputs >= 3 && nd->inputs[2][0]) ? onnx_find_slot(slots, n_slots, nd->inputs[2]) : nullptr;
+            if (!sW || !sW->tensor.data || A->ndim != 4 || sW->tensor.ndim != 4) return RCRE_ERR_SHAPE_MISMATCH;
+            size_t N = A->shape[0], Ci = A->shape[1], H = A->shape[2], W = A->shape[3];
+            size_t Co = sW->tensor.shape[1], kH = sW->tensor.shape[2], kW = sW->tensor.shape[3];
+            if (sW->tensor.shape[0] != Ci) return RCRE_ERR_SHAPE_MISMATCH;
+            ptrdiff_t ho_s = (ptrdiff_t)((H - 1U) * (size_t)nd->stride_h + kH + (size_t)nd->out_pad_h) -
+                             (ptrdiff_t)(nd->pad_top + nd->pad_bottom);
+            ptrdiff_t wo_s = (ptrdiff_t)((W - 1U) * (size_t)nd->stride_w + kW + (size_t)nd->out_pad_w) -
+                             (ptrdiff_t)(nd->pad_left + nd->pad_right);
+            if (ho_s <= 0 || wo_s <= 0) return RCRE_ERR_SHAPE_MISMATCH;
+            size_t Ho = (size_t)ho_s, Wo = (size_t)wo_s;
+            size_t sh[4] = { N, Co, Ho, Wo };
+            res = rcre_tensor_create(sh, 4, RCRE_DTYPE_F32, RCRE_LAYOUT_CHW, arena);
+            if (!res.data) return RCRE_ERR_OUT_OF_MEMORY;
+            const float* xd = (const float*)A->data;
+            const float* wd = (const float*)sW->tensor.data;
+            const float* bd = (sBias && sBias->tensor.data) ? (const float*)sBias->tensor.data : nullptr;
+            float* od = (float*)res.data;
+            memset(od, 0, res.numel * sizeof(float));
+            for (size_t bi = 0; bi < N; ++bi) {
+                for (size_t ci = 0; ci < Ci; ++ci) {
+                    for (size_t hi = 0; hi < H; ++hi) {
+                        for (size_t wi = 0; wi < W; ++wi) {
+                            float xv = xd[((bi * Ci + ci) * H + hi) * W + wi];
+                            if (xv == 0.0f) continue;
+                            for (size_t co = 0; co < Co; ++co) {
+                                for (size_t kh = 0; kh < kH; ++kh) {
+                                    ptrdiff_t ho = (ptrdiff_t)(hi * (size_t)nd->stride_h + kh) - (ptrdiff_t)nd->pad_top;
+                                    if (ho < 0 || ho >= (ptrdiff_t)Ho) continue;
+                                    for (size_t kw = 0; kw < kW; ++kw) {
+                                        ptrdiff_t wo = (ptrdiff_t)(wi * (size_t)nd->stride_w + kw) - (ptrdiff_t)nd->pad_left;
+                                        if (wo < 0 || wo >= (ptrdiff_t)Wo) continue;
+                                        od[((bi * Co + co) * Ho + (size_t)ho) * Wo + (size_t)wo] +=
+                                            xv * wd[((ci * Co + co) * kH + kh) * kW + kw];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (bd) {
+                    for (size_t co = 0; co < Co; ++co) {
+                        float bv = bd[co];
+                        float* row = od + (bi * Co + co) * Ho * Wo;
+                        for (size_t i = 0; i < Ho * Wo; ++i) row[i] += bv;
+                    }
+                }
+            }
+        } else if (nd->op == RCRE_ONNX_OP_MAXPOOL || nd->op == RCRE_ONNX_OP_AVGPOOL) {
+            if (A->ndim != 4) return RCRE_ERR_SHAPE_MISMATCH;
+            size_t N = A->shape[0], C = A->shape[1], H = A->shape[2], W = A->shape[3];
+            size_t kH = (size_t)nd->kernel_h, kW = (size_t)nd->kernel_w;
+            size_t sH = (size_t)nd->stride_h, sW = (size_t)nd->stride_w;
+            size_t Ho = (H + (size_t)nd->pad_top + (size_t)nd->pad_bottom - kH) / sH + 1U;
+            size_t Wo = (W + (size_t)nd->pad_left + (size_t)nd->pad_right - kW) / sW + 1U;
+            size_t sh[4] = { N, C, Ho, Wo };
+            res = rcre_tensor_create(sh, 4, RCRE_DTYPE_F32, RCRE_LAYOUT_CHW, arena);
+            if (!res.data) return RCRE_ERR_OUT_OF_MEMORY;
+            const float* xd = (const float*)A->data;
+            float* od = (float*)res.data;
+            for (size_t nc = 0; nc < N * C; ++nc) {
+                const float* xch = xd + nc * H * W;
+                float* och = od + nc * Ho * Wo;
+                for (size_t ho = 0; ho < Ho; ++ho) {
+                    for (size_t wo = 0; wo < Wo; ++wo) {
+                        if (nd->op == RCRE_ONNX_OP_MAXPOOL) {
+                            float best = -FLT_MAX;
+                            for (size_t kh = 0; kh < kH; ++kh) {
+                                ptrdiff_t hi = (ptrdiff_t)(ho * sH + kh) - (ptrdiff_t)nd->pad_top;
+                                if (hi < 0 || hi >= (ptrdiff_t)H) continue;
+                                for (size_t kw = 0; kw < kW; ++kw) {
+                                    ptrdiff_t wi = (ptrdiff_t)(wo * sW + kw) - (ptrdiff_t)nd->pad_left;
+                                    if (wi < 0 || wi >= (ptrdiff_t)W) continue;
+                                    float v = xch[(size_t)hi * W + (size_t)wi];
+                                    if (v > best) best = v;
+                                }
+                            }
+                            och[ho * Wo + wo] = best;
+                        } else {
+                            float sum = 0.0f;
+                            size_t cnt = 0;
+                            for (size_t kh = 0; kh < kH; ++kh) {
+                                ptrdiff_t hi = (ptrdiff_t)(ho * sH + kh) - (ptrdiff_t)nd->pad_top;
+                                if (hi < 0 || hi >= (ptrdiff_t)H) continue;
+                                for (size_t kw = 0; kw < kW; ++kw) {
+                                    ptrdiff_t wi = (ptrdiff_t)(wo * sW + kw) - (ptrdiff_t)nd->pad_left;
+                                    if (wi < 0 || wi >= (ptrdiff_t)W) continue;
+                                    sum += xch[(size_t)hi * W + (size_t)wi];
+                                    cnt++;
+                                }
+                            }
+                            och[ho * Wo + wo] = cnt ? (sum / (float)cnt) : 0.0f;
+                        }
+                    }
+                }
+            }
         } else if (nd->op == RCRE_ONNX_OP_GLOBAL_AVG_POOL) {
             if (A->ndim != 3 && A->ndim != 4) return RCRE_ERR_SHAPE_MISMATCH;
             size_t C_ch = (A->ndim == 4) ? A->shape[1] : A->shape[0];
@@ -38398,16 +45092,272 @@ RCRE_NODISCARD int rcre_onnx_run(const RCRE_ONNXModel* model, const RCRE_Tensor*
                 for (size_t i = 0; i < H * W; ++i) s += src[c * (H * W) + i];
                 dst[c] = s / (float)(H * W);
             }
+        } else if (nd->op == RCRE_ONNX_OP_RESIZE) {
+            if (A->ndim != 4) return RCRE_ERR_SHAPE_MISMATCH;
+            size_t N = A->shape[0], C = A->shape[1], H = A->shape[2], W = A->shape[3];
+            size_t Ho = H, Wo = W;
+            const RCRE_ONNXSlot* sSizes = (nd->n_inputs >= 4 && nd->inputs[3][0]) ? onnx_find_slot(slots, n_slots, nd->inputs[3]) : nullptr;
+            const RCRE_ONNXSlot* sScales = (nd->n_inputs >= 3 && nd->inputs[2][0]) ? onnx_find_slot(slots, n_slots, nd->inputs[2]) :
+                                           (nd->n_inputs == 2 && nd->inputs[1][0]) ? onnx_find_slot(slots, n_slots, nd->inputs[1]) : nullptr;
+            if (sSizes && sSizes->i64_data && sSizes->i64_len >= 4) {
+                Ho = (size_t)sSizes->i64_data[2];
+                Wo = (size_t)sSizes->i64_data[3];
+            } else if (sScales && sScales->tensor.data && sScales->tensor.numel >= 4) {
+                const float* sc = (const float*)sScales->tensor.data;
+                Ho = (size_t)floorf((float)H * sc[2] + 1e-4f);
+                Wo = (size_t)floorf((float)W * sc[3] + 1e-4f);
+            }
+            if (Ho == 0 || Wo == 0) return RCRE_ERR_SHAPE_MISMATCH;
+            size_t sh[4] = { N, C, Ho, Wo };
+            res = rcre_tensor_create(sh, 4, RCRE_DTYPE_F32, RCRE_LAYOUT_CHW, arena);
+            if (!res.data) return RCRE_ERR_OUT_OF_MEMORY;
+            const float* xd = (const float*)A->data;
+            float* od = (float*)res.data;
+            bool is_linear = (strcmp(nd->mode, "linear") == 0);
+            for (size_t ho = 0; ho < Ho; ++ho) {
+                for (size_t wo = 0; wo < Wo; ++wo) {
+                    if (is_linear) {
+                        float sy = onnx_resize_coord(ho, H, Ho, nd->coord_mode);
+                        float sx = onnx_resize_coord(wo, W, Wo, nd->coord_mode);
+                        if (sy < 0.0f) sy = 0.0f;
+                        if (sx < 0.0f) sx = 0.0f;
+                        if (sy > (float)(H - 1U)) sy = (float)(H - 1U);
+                        if (sx > (float)(W - 1U)) sx = (float)(W - 1U);
+                        size_t y0 = (size_t)floorf(sy), x0 = (size_t)floorf(sx);
+                        size_t y1 = (y0 + 1U < H) ? (y0 + 1U) : y0;
+                        size_t x1 = (x0 + 1U < W) ? (x0 + 1U) : x0;
+                        float wy = sy - (float)y0, wx = sx - (float)x0;
+                        float w00 = (1.0f - wy) * (1.0f - wx), w01 = (1.0f - wy) * wx;
+                        float w10 = wy * (1.0f - wx), w11 = wy * wx;
+                        for (size_t nc = 0; nc < N * C; ++nc) {
+                            const float* xch = xd + nc * H * W;
+                            od[nc * Ho * Wo + ho * Wo + wo] =
+                                xch[y0 * W + x0] * w00 + xch[y0 * W + x1] * w01 +
+                                xch[y1 * W + x0] * w10 + xch[y1 * W + x1] * w11;
+                        }
+                    } else {
+                        size_t iy = (size_t)floorf((float)ho * (float)H / (float)Ho);
+                        size_t ix = (size_t)floorf((float)wo * (float)W / (float)Wo);
+                        if (iy >= H) iy = H - 1U;
+                        if (ix >= W) ix = W - 1U;
+                        for (size_t nc = 0; nc < N * C; ++nc) {
+                            od[nc * Ho * Wo + ho * Wo + wo] = xd[nc * H * W + iy * W + ix];
+                        }
+                    }
+                }
+            }
+        } else if (nd->op == RCRE_ONNX_OP_CONCAT) {
+            int ax = nd->axis;
+            if (ax < 0) ax += (int)A->ndim;
+            if (ax < 0 || ax >= (int)A->ndim) return RCRE_ERR_SHAPE_MISMATCH;
+            size_t out_shape[4] = {0};
+            for (uint8_t d = 0; d < A->ndim; ++d) out_shape[d] = A->shape[d];
+            size_t total_ax = A->shape[ax];
+            for (size_t k = 1; k < nd->n_inputs; ++k) {
+                const RCRE_ONNXSlot* sK = onnx_find_slot(slots, n_slots, nd->inputs[k]);
+                if (!sK || !sK->tensor.data || sK->tensor.ndim != A->ndim) return RCRE_ERR_SHAPE_MISMATCH;
+                total_ax += sK->tensor.shape[ax];
+            }
+            out_shape[ax] = total_ax;
+            res = rcre_tensor_create(out_shape, A->ndim, RCRE_DTYPE_F32, A->layout, arena);
+            if (!res.data) return RCRE_ERR_OUT_OF_MEMORY;
+            size_t outer = 1, inner = 1;
+            for (int d = 0; d < ax; ++d) outer *= out_shape[d];
+            for (int d = ax + 1; d < (int)A->ndim; ++d) inner *= out_shape[d];
+            float* od = (float*)res.data;
+            size_t ax_off = 0;
+            for (size_t k = 0; k < nd->n_inputs; ++k) {
+                const RCRE_ONNXSlot* sT = onnx_find_slot(slots, n_slots, nd->inputs[k]);
+                if (!sT || !sT->tensor.data) return RCRE_ERR_IO;
+                const RCRE_Tensor* T = &sT->tensor;
+                size_t len_k = T->shape[ax] * inner;
+                const float* td = (const float*)T->data;
+                for (size_t o = 0; o < outer; ++o) {
+                    memcpy(od + (o * total_ax + ax_off) * inner, td + o * len_k, len_k * sizeof(float));
+                }
+                ax_off += T->shape[ax];
+            }
+        } else if (nd->op == RCRE_ONNX_OP_GROUP_NORM) {
+            if (A->ndim != 4 || nd->n_inputs < 3) return RCRE_ERR_SHAPE_MISMATCH;
+            const RCRE_ONNXSlot* sG = onnx_find_slot(slots, n_slots, nd->inputs[1]);
+            const RCRE_ONNXSlot* sB = onnx_find_slot(slots, n_slots, nd->inputs[2]);
+            if (!sG || !sG->tensor.data || !sB || !sB->tensor.data) return RCRE_ERR_IO;
+            const RCRE_Tensor* gamma = &sG->tensor;
+            const RCRE_Tensor* beta  = &sB->tensor;
+            size_t N = A->shape[0], C = A->shape[1], H = A->shape[2], W = A->shape[3];
+            size_t G = (size_t)(nd->num_groups > 0 ? nd->num_groups : 1);
+            if (G == 0 || (C % G) != 0) return RCRE_ERR_SHAPE_MISMATCH;
+            size_t cpg = C / G, HW = H * W, gsize = cpg * HW;
+            bool per_group_scale = (gamma->numel == G);
+            res = rcre_tensor_create(A->shape, 4, RCRE_DTYPE_F32, RCRE_LAYOUT_CHW, arena);
+            if (!res.data) return RCRE_ERR_OUT_OF_MEMORY;
+            const float* xd = (const float*)A->data;
+            const float* gd = (const float*)gamma->data;
+            const float* bd = (const float*)beta->data;
+            float* od = (float*)res.data;
+            float eps = nd->eps;
+            for (size_t bi = 0; bi < N; ++bi) {
+                for (size_t gr = 0; gr < G; ++gr) {
+                    const float* x_g = xd + (bi * G + gr) * gsize;
+                    float* o_g = od + (bi * G + gr) * gsize;
+                    double mean = 0.0;
+                    for (size_t i = 0; i < gsize; ++i) mean += (double)x_g[i];
+                    mean /= (double)gsize;
+                    double var = 0.0;
+                    for (size_t i = 0; i < gsize; ++i) {
+                        double d = (double)x_g[i] - mean;
+                        var += d * d;
+                    }
+                    var /= (double)gsize;
+                    float inv_std = 1.0f / sqrtf((float)var + eps);
+                    for (size_t c = 0; c < cpg; ++c) {
+                        size_t abs_c = gr * cpg + c;
+                        float gv = per_group_scale ? gd[gr] : gd[abs_c];
+                        float bv = per_group_scale ? bd[gr] : bd[abs_c];
+                        for (size_t i = 0; i < HW; ++i) {
+                            float norm = (x_g[c * HW + i] - (float)mean) * inv_std;
+                            o_g[c * HW + i] = norm * gv + bv;
+                        }
+                    }
+                }
+            }
+        } else if (nd->op == RCRE_ONNX_OP_BATCH_NORM) {
+            if (A->ndim != 4 || nd->n_inputs < 5) return RCRE_ERR_SHAPE_MISMATCH;
+            const RCRE_ONNXSlot* sSc = onnx_find_slot(slots, n_slots, nd->inputs[1]);
+            const RCRE_ONNXSlot* sBi = onnx_find_slot(slots, n_slots, nd->inputs[2]);
+            const RCRE_ONNXSlot* sMe = onnx_find_slot(slots, n_slots, nd->inputs[3]);
+            const RCRE_ONNXSlot* sVa = onnx_find_slot(slots, n_slots, nd->inputs[4]);
+            if (!sSc || !sBi || !sMe || !sVa ||
+                !sSc->tensor.data || !sBi->tensor.data || !sMe->tensor.data || !sVa->tensor.data) {
+                return RCRE_ERR_IO;
+            }
+            const float* scale = (const float*)sSc->tensor.data;
+            const float* bias  = (const float*)sBi->tensor.data;
+            const float* mean  = (const float*)sMe->tensor.data;
+            const float* var   = (const float*)sVa->tensor.data;
+            size_t N = A->shape[0], C = A->shape[1], HW = A->shape[2] * A->shape[3];
+            res = rcre_tensor_create(A->shape, 4, RCRE_DTYPE_F32, RCRE_LAYOUT_CHW, arena);
+            if (!res.data) return RCRE_ERR_OUT_OF_MEMORY;
+            const float* xd = (const float*)A->data;
+            float* od = (float*)res.data;
+            memset(od, 0, res.numel * sizeof(float));
+            for (size_t bi = 0; bi < N; ++bi) {
+                for (size_t c = 0; c < C; ++c) {
+                    float inv_std = 1.0f / sqrtf(var[c] + nd->eps);
+                    float a = scale[c] * inv_std;
+                    float b = bias[c] - mean[c] * a;
+                    const float* xch = xd + (bi * C + c) * HW;
+                    float* och = od + (bi * C + c) * HW;
+                    for (size_t i = 0; i < HW; ++i) och[i] = xch[i] * a + b;
+                }
+            }
+        } else if (nd->op == RCRE_ONNX_OP_INSTANCE_NORM) {
+            if (A->ndim != 4 || nd->n_inputs < 3) return RCRE_ERR_SHAPE_MISMATCH;
+            const RCRE_ONNXSlot* sSc = onnx_find_slot(slots, n_slots, nd->inputs[1]);
+            const RCRE_ONNXSlot* sBi = onnx_find_slot(slots, n_slots, nd->inputs[2]);
+            if (!sSc || !sBi || !sSc->tensor.data || !sBi->tensor.data) return RCRE_ERR_IO;
+            const float* scale = (const float*)sSc->tensor.data;
+            const float* bias  = (const float*)sBi->tensor.data;
+            size_t N = A->shape[0], C = A->shape[1], HW = A->shape[2] * A->shape[3];
+            res = rcre_tensor_create(A->shape, 4, RCRE_DTYPE_F32, RCRE_LAYOUT_CHW, arena);
+            if (!res.data) return RCRE_ERR_OUT_OF_MEMORY;
+            const float* xd = (const float*)A->data;
+            float* od = (float*)res.data;
+            memset(od, 0, res.numel * sizeof(float));
+            for (size_t bi = 0; bi < N; ++bi) {
+                for (size_t c = 0; c < C; ++c) {
+                    const float* xch = xd + (bi * C + c) * HW;
+                    float* och = od + (bi * C + c) * HW;
+                    double m = 0.0;
+                    for (size_t i = 0; i < HW; ++i) m += (double)xch[i];
+                    m /= (double)HW;
+                    double v = 0.0;
+                    for (size_t i = 0; i < HW; ++i) { double d = (double)xch[i] - m; v += d * d; }
+                    v /= (double)HW;
+                    float inv_s = 1.0f / sqrtf((float)v + nd->eps);
+                    for (size_t i = 0; i < HW; ++i) och[i] = ((xch[i] - (float)m) * inv_s) * scale[c] + bias[c];
+                }
+            }
+        } else if (nd->op == RCRE_ONNX_OP_SLICE) {
+            if (nd->n_inputs < 3) return RCRE_ERR_SHAPE_MISMATCH;
+            const RCRE_ONNXSlot* sSt = onnx_find_slot(slots, n_slots, nd->inputs[1]);
+            const RCRE_ONNXSlot* sEn = onnx_find_slot(slots, n_slots, nd->inputs[2]);
+            const RCRE_ONNXSlot* sAx = (nd->n_inputs >= 4 && nd->inputs[3][0]) ? onnx_find_slot(slots, n_slots, nd->inputs[3]) : nullptr;
+            if (!sSt || !sSt->i64_data || !sEn || !sEn->i64_data) return RCRE_ERR_IO;
+            size_t starts[4] = {0}, ends[4] = {0};
+            for (uint8_t d = 0; d < A->ndim; ++d) { starts[d] = 0; ends[d] = A->shape[d]; }
+            for (size_t k = 0; k < sSt->i64_len && k < sEn->i64_len; ++k) {
+                int ax = (sAx && sAx->i64_data && k < sAx->i64_len) ? (int)sAx->i64_data[k] : (int)k;
+                if (ax < 0) ax += (int)A->ndim;
+                if (ax < 0 || ax >= (int)A->ndim) continue;
+                int64_t dim = (int64_t)A->shape[ax];
+                int64_t st = sSt->i64_data[k], en = sEn->i64_data[k];
+                if (st < 0) st += dim;
+                if (en < 0) en += dim;
+                if (st < 0) st = 0;
+                if (st > dim) st = dim;
+                if (en < st) en = st;
+                if (en > dim) en = dim;
+                starts[ax] = (size_t)st;
+                ends[ax] = (size_t)en;
+            }
+            if (A->ndim != 4) {
+                res = rcre_tensor_slice(A, starts, ends);
+            } else {
+                size_t sh[4] = { ends[0] - starts[0], ends[1] - starts[1], ends[2] - starts[2], ends[3] - starts[3] };
+                res = rcre_tensor_create(sh, 4, RCRE_DTYPE_F32, RCRE_LAYOUT_CHW, arena);
+                if (!res.data) return RCRE_ERR_OUT_OF_MEMORY;
+                const float* xd = (const float*)A->data;
+                float* od = (float*)res.data;
+                for (size_t bi = 0; bi < sh[0]; ++bi) {
+                    for (size_t c = 0; c < sh[1]; ++c) {
+                        for (size_t y = 0; y < sh[2]; ++y) {
+                            memcpy(od + ((bi * sh[1] + c) * sh[2] + y) * sh[3],
+                                   xd + (((bi + starts[0]) * A->shape[1] + (c + starts[1])) * A->shape[2] + (y + starts[2])) * A->shape[3] + starts[3],
+                                   sh[3] * sizeof(float));
+                        }
+                    }
+                }
+            }
+        } else if (nd->op == RCRE_ONNX_OP_PAD) {
+            if (A->ndim != 4 || nd->n_inputs < 2) return RCRE_ERR_SHAPE_MISMATCH;
+            const RCRE_ONNXSlot* sPads = onnx_find_slot(slots, n_slots, nd->inputs[1]);
+            if (!sPads || !sPads->i64_data || sPads->i64_len < 8) return RCRE_ERR_IO;
+            float pval = 0.0f;
+            if (nd->n_inputs >= 3 && nd->inputs[2][0]) {
+                const RCRE_ONNXSlot* sv = onnx_find_slot(slots, n_slots, nd->inputs[2]);
+                if (sv && sv->tensor.data) pval = ((const float*)sv->tensor.data)[0];
+            }
+            size_t pt = (size_t)sPads->i64_data[2], pl = (size_t)sPads->i64_data[3];
+            size_t pb = (size_t)sPads->i64_data[6], pr = (size_t)sPads->i64_data[7];
+            size_t N = A->shape[0], C = A->shape[1], H = A->shape[2], W = A->shape[3];
+            size_t Ho = H + pt + pb, Wo = W + pl + pr;
+            size_t sh[4] = { N, C, Ho, Wo };
+            res = rcre_tensor_create(sh, 4, RCRE_DTYPE_F32, RCRE_LAYOUT_CHW, arena);
+            if (!res.data) return RCRE_ERR_OUT_OF_MEMORY;
+            float* od = (float*)res.data;
+            if (pval != 0.0f) {
+                for (size_t i = 0; i < res.numel; ++i) od[i] = pval;
+            } else {
+                memset(od, 0, res.numel * sizeof(float));
+            }
+            const float* xd = (const float*)A->data;
+            for (size_t nc = 0; nc < N * C; ++nc) {
+                for (size_t y = 0; y < H; ++y) {
+                    memcpy(od + nc * Ho * Wo + (y + pt) * Wo + pl, xd + nc * H * W + y * W, W * sizeof(float));
+                }
+            }
         } else {
             return RCRE_ERR_UNSUPPORTED_OP;
         }
 
-        slots[n_slots++] = (RCRE_ONNXSlot){ .name = nd->output, .tensor = res };
+        out_sl.tensor = res;
+        slots[n_slots++] = out_sl;
     }
 
-    const RCRE_Tensor* out_slot = onnx_find_slot(slots, n_slots, model->output_name);
-    if (!out_slot) return RCRE_ERR_IO;
-    *output = *out_slot;
+    const RCRE_ONNXSlot* out_slot = onnx_find_slot(slots, n_slots, model->output_name);
+    if (!out_slot || !out_slot->tensor.data) return RCRE_ERR_IO;
+    *output = out_slot->tensor;
     return RCRE_OK;
 }
 
@@ -42786,19 +49736,56 @@ bool rcre_scalar_export_dot(RCRE_ScalarVal* root, const char* filename) {
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
+#include <float.h>
 
 #if defined(__APPLE__) && defined(RCRE_USE_BLAS)
 #include <Accelerate/Accelerate.h>
 #endif
 
 /* ========================================================================= */
+/* Thread-Local Autograd Execution Context (MT BLIS / Optional GPU Offload)  */
+/* ========================================================================= */
+
+static _Thread_local RCRE_AutogradExecCtx g_ag_exec_ctx = {0};
+static _Thread_local RCRE_Arena* g_ag_backward_arena = nullptr;
+
+void rcre_autograd_set_exec_ctx(const RCRE_AutogradExecCtx* ctx) {
+    if (ctx) {
+        g_ag_exec_ctx = *ctx;
+    } else {
+        memset(&g_ag_exec_ctx, 0, sizeof(g_ag_exec_ctx));
+    }
+}
+
+RCRE_AutogradExecCtx rcre_autograd_get_exec_ctx(void) {
+    return g_ag_exec_ctx;
+}
+
+/* ========================================================================= */
 /* Internal General GEMM with Transpose Support                              */
 /* ========================================================================= */
 
-static void rcre_ag_gemm(bool transA, bool transB, size_t M, size_t N, size_t K,
-                         float alpha, const float* A, size_t lda,
-                         const float* B, size_t ldb,
-                         float beta, float* C, size_t ldc) {
+static void ag_gemm_f32(bool transA, bool transB, size_t M, size_t N, size_t K,
+                        float alpha, const float* A, size_t lda,
+                        const float* B, size_t ldb,
+                        float beta, float* C, size_t ldc,
+                        RCRE_Arena* scratch) {
+    if (M == 0 || N == 0 || K == 0) return;
+    if (!rcre_hal.gemm_f32 || !rcre_hal.gemm_f32_ex) {
+        rcre_hal_init();
+    }
+    const uint64_t min_ops = (g_ag_exec_ctx.gpu_min_ops > 0)
+                                 ? (uint64_t)g_ag_exec_ctx.gpu_min_ops
+                                 : 2000000ULL;
+    if (g_ag_exec_ctx.gpu_ctx != nullptr && !transA && !transB &&
+        lda == K && ldb == N && ldc == N &&
+        (uint64_t)M * (uint64_t)N * (uint64_t)K >= min_ops) {
+        if (rcre_gpu_gemm_f32_host(g_ag_exec_ctx.gpu_ctx, M, N, K,
+                                   alpha, A, lda, B, ldb,
+                                   beta, C, ldc) == RCRE_OK) {
+            return;
+        }
+    }
 #if defined(__APPLE__) && defined(RCRE_USE_BLAS)
     cblas_sgemm(CblasRowMajor,
                 transA ? CblasTrans : CblasNoTrans,
@@ -42809,44 +49796,22 @@ static void rcre_ag_gemm(bool transA, bool transB, size_t M, size_t N, size_t K,
                 beta, C, (int)ldc);
 #else
     if (!transA && !transB) {
-        rcre_hal.gemm_f32(M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
-        return;
-    }
-
-    #define BLOCK_M 64
-    #define BLOCK_N 64
-    #define BLOCK_K 64
-
-    for (size_t i = 0; i < M; ++i) {
-        for (size_t j = 0; j < N; ++j) {
-            if (beta == 0.0f) {
-                C[i * ldc + j] = 0.0f;
-            } else {
-                C[i * ldc + j] *= beta;
-            }
+        if (g_ag_exec_ctx.pool != nullptr) {
+            rcre_hal_gemm_f32_mt(g_ag_exec_ctx.pool, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+        } else {
+            rcre_hal.gemm_f32(M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
         }
-    }
-
-    for (size_t ii = 0; ii < M; ii += BLOCK_M) {
-        size_t m_end = (ii + BLOCK_M < M) ? ii + BLOCK_M : M;
-        for (size_t kk = 0; kk < K; kk += BLOCK_K) {
-            size_t k_end = (kk + BLOCK_K < K) ? kk + BLOCK_K : K;
-            for (size_t jj = 0; jj < N; jj += BLOCK_N) {
-                size_t j_end = (jj + BLOCK_N < N) ? jj + BLOCK_N : N;
-
-                for (size_t i = ii; i < m_end; ++i) {
-                    for (size_t k = kk; k < k_end; ++k) {
-                        float a_val = alpha * (transA ? A[k * lda + i] : A[i * lda + k]);
-                        for (size_t j = jj; j < j_end; ++j) {
-                            float b_val = transB ? B[j * ldb + k] : B[k * ldb + j];
-                            C[i * ldc + j] += a_val * b_val;
-                        }
-                    }
-                }
-            }
-        }
+    } else {
+        rcre_hal.gemm_f32_ex(transA, transB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, scratch);
     }
 #endif
+}
+
+static void rcre_ag_gemm(bool transA, bool transB, size_t M, size_t N, size_t K,
+                         float alpha, const float* A, size_t lda,
+                         const float* B, size_t ldb,
+                         float beta, float* C, size_t ldc) {
+    ag_gemm_f32(transA, transB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, g_ag_backward_arena);
 }
 
 /* ========================================================================= */
@@ -43198,12 +50163,15 @@ static void backward_sigmoid(RCRE_TensorNode* node) {
 
 void rcre_tensor_tape_backward(RCRE_TensorTape* tape) {
     if (!tape || tape->count == 0) return;
+    RCRE_Arena* prev_arena = g_ag_backward_arena;
+    g_ag_backward_arena = tape->arena;
     for (size_t i = tape->count; i > 0; --i) {
         RCRE_TensorNode* node = &tape->nodes[i - 1];
         if (node->backward != nullptr) {
             node->backward(node);
         }
     }
+    g_ag_backward_arena = prev_arena;
 }
 
 RCRE_Tensor* rcre_autograd_matmul(RCRE_TensorTape* tape, RCRE_Tensor* a, RCRE_Tensor* b) {
@@ -43307,38 +50275,84 @@ RCRE_Tensor* rcre_autograd_sigmoid(RCRE_TensorTape* tape, RCRE_Tensor* x) {
     return out;
 }
 
-static void backward_conv2d(RCRE_TensorNode* node) {
-    RCRE_Tensor* out = node->out;
-    RCRE_Tensor* x   = node->inputs[0];
-    RCRE_Tensor* w   = node->inputs[1];
-    size_t stride  = node->aux[0];
-    size_t padding = node->aux[1];
+/* ========================================================================= */
+/* Zero-Malloc Strip-Chunked im2col / col2im + GEMM-Accelerated Conv2D       */
+/* ========================================================================= */
 
-    size_t N = x->shape[0], C_in = x->shape[1], H = x->shape[2], W = x->shape[3];
-    size_t C_out = w->shape[0], kH = w->shape[2], kW = w->shape[3];
-    size_t H_out = out->shape[2], W_out = out->shape[3];
+static void ag_im2col_strip(
+    const float* x_n, size_t C_in, size_t H, size_t W,
+    size_t kH, size_t kW, size_t stride, size_t padding,
+    size_t y0, size_t bh, size_t W_out, float* col)
+{
+    const size_t P = bh * W_out;
+    const size_t HW = H * W;
+    for (size_t ci = 0; ci < C_in; ++ci) {
+        const float* x_c = x_n + ci * HW;
+        for (size_t kh = 0; kh < kH; ++kh) {
+            for (size_t kw = 0; kw < kW; ++kw) {
+                const size_t k_row = (ci * kH + kh) * kW + kw;
+                float* dst_row = col + k_row * P;
+                for (size_t dy = 0; dy < bh; ++dy) {
+                    const ptrdiff_t hi = (ptrdiff_t)((y0 + dy) * stride + kh) - (ptrdiff_t)padding;
+                    float* dst_line = dst_row + dy * W_out;
+                    if (hi < 0 || hi >= (ptrdiff_t)H) {
+                        memset(dst_line, 0, W_out * sizeof(float));
+                        continue;
+                    }
+                    const float* x_row = x_c + (size_t)hi * W;
+                    if (stride == 1 && padding == 1 && kW == 3 && W == W_out) {
+                        if (kw == 0) {
+                            dst_line[0] = 0.0f;
+                            if (W > 1) memcpy(dst_line + 1, x_row, (W - 1) * sizeof(float));
+                        } else if (kw == 1) {
+                            memcpy(dst_line, x_row, W * sizeof(float));
+                        } else {
+                            if (W > 1) memcpy(dst_line, x_row + 1, (W - 1) * sizeof(float));
+                            dst_line[W - 1] = 0.0f;
+                        }
+                    } else {
+                        for (size_t wo = 0; wo < W_out; ++wo) {
+                            const ptrdiff_t wi = (ptrdiff_t)(wo * stride + kw) - (ptrdiff_t)padding;
+                            dst_line[wo] = (wi >= 0 && wi < (ptrdiff_t)W) ? x_row[(size_t)wi] : 0.0f;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
-    const float* xd = rcre_tensor_f32_data(x);
-    const float* wd = rcre_tensor_f32_data(w);
-    const float* og = out->grad;
-
-    for (size_t n = 0; n < N; ++n) {
-        for (size_t co = 0; co < C_out; ++co) {
-            for (size_t ho = 0; ho < H_out; ++ho) {
-                for (size_t wo = 0; wo < W_out; ++wo) {
-                    float g = og[((n * C_out + co) * H_out + ho) * W_out + wo];
-                    if (g == 0.0f) continue;
-                    for (size_t ci = 0; ci < C_in; ++ci) {
-                        for (size_t kh = 0; kh < kH; ++kh) {
-                            ptrdiff_t hi = (ptrdiff_t)(ho * stride + kh) - (ptrdiff_t)padding;
-                            if (hi < 0 || hi >= (ptrdiff_t)H) continue;
-                            for (size_t kw = 0; kw < kW; ++kw) {
-                                ptrdiff_t wi = (ptrdiff_t)(wo * stride + kw) - (ptrdiff_t)padding;
-                                if (wi < 0 || wi >= (ptrdiff_t)W) continue;
-                                size_t x_idx = ((n * C_in + ci) * H + (size_t)hi) * W + (size_t)wi;
-                                size_t w_idx = ((co * C_in + ci) * kH + kh) * kW + kw;
-                                if (x->grad) x->grad[x_idx] += g * wd[w_idx];
-                                if (w->grad) w->grad[w_idx] += g * xd[x_idx];
+static void ag_col2im_strip_add(
+    const float* col, size_t C_in, size_t H, size_t W,
+    size_t kH, size_t kW, size_t stride, size_t padding,
+    size_t y0, size_t bh, size_t W_out, float* dx_n)
+{
+    const size_t P = bh * W_out;
+    const size_t HW = H * W;
+    for (size_t ci = 0; ci < C_in; ++ci) {
+        float* dx_c = dx_n + ci * HW;
+        for (size_t kh = 0; kh < kH; ++kh) {
+            for (size_t kw = 0; kw < kW; ++kw) {
+                const size_t k_row = (ci * kH + kh) * kW + kw;
+                const float* src_row = col + k_row * P;
+                for (size_t dy = 0; dy < bh; ++dy) {
+                    const ptrdiff_t hi = (ptrdiff_t)((y0 + dy) * stride + kh) - (ptrdiff_t)padding;
+                    if (hi < 0 || hi >= (ptrdiff_t)H) continue;
+                    const float* src_line = src_row + dy * W_out;
+                    float* dx_row = dx_c + (size_t)hi * W;
+                    if (stride == 1 && padding == 1 && kW == 3 && W == W_out) {
+                        if (kw == 0) {
+                            for (size_t x = 1; x < W; ++x) dx_row[x - 1] += src_line[x];
+                        } else if (kw == 1) {
+                            for (size_t x = 0; x < W; ++x) dx_row[x] += src_line[x];
+                        } else {
+                            for (size_t x = 0; x + 1 < W; ++x) dx_row[x + 1] += src_line[x];
+                        }
+                    } else {
+                        for (size_t wo = 0; wo < W_out; ++wo) {
+                            const ptrdiff_t wi = (ptrdiff_t)(wo * stride + kw) - (ptrdiff_t)padding;
+                            if (wi >= 0 && wi < (ptrdiff_t)W) {
+                                dx_row[(size_t)wi] += src_line[wo];
                             }
                         }
                     }
@@ -43348,26 +50362,31 @@ static void backward_conv2d(RCRE_TensorNode* node) {
     }
 }
 
-RCRE_Tensor* rcre_autograd_conv2d(RCRE_TensorTape* tape, RCRE_Tensor* x, RCRE_Tensor* weight,
-                                  size_t stride, size_t padding) {
-    if (!tape || !is_f32(x) || !is_f32(weight) || x->ndim != 4 || weight->ndim != 4 ||
-        stride == 0 || x->shape[1] != weight->shape[1]) {
-        return nullptr;
+static size_t ag_choose_conv_chunk_h(RCRE_Arena* arena, size_t C_out, size_t K, size_t H_out, size_t W_out,
+                                     bool need_pack_y, bool allow_full_for_gpu) {
+    if (!arena || K == 0 || W_out == 0 || H_out == 0) return 0;
+    const size_t headroom = 4096U;
+    if (arena->capacity <= arena->offset + headroom) return 0;
+    const size_t free_bytes = arena->capacity - arena->offset - headroom;
+    /* Reserve at most 50% of free arena so subsequent ops / GEMM packing still have room */
+    const size_t budget = free_bytes / 2U;
+    size_t chunk_h = (allow_full_for_gpu || H_out <= 64U) ? H_out : 64U;
+    while (chunk_h >= 1U) {
+        size_t P = chunk_h * W_out;
+        size_t col_bytes = K * P * sizeof(float) + 64U;
+        size_t pack_bytes = (need_pack_y && chunk_h < H_out) ? (C_out * P * sizeof(float) + 64U) : 0U;
+        if (col_bytes + pack_bytes <= budget) return chunk_h;
+        if (chunk_h == 1U) break;
+        chunk_h = (chunk_h + 1U) / 2U;
+        if (chunk_h > H_out) chunk_h = H_out;
     }
-    size_t N = x->shape[0], C_in = x->shape[1], H = x->shape[2], W = x->shape[3];
-    size_t C_out = weight->shape[0], kH = weight->shape[2], kW = weight->shape[3];
-    if (H + 2U * padding < kH || W + 2U * padding < kW) return nullptr;
-    size_t H_out = (H + 2U * padding - kH) / stride + 1U;
-    size_t W_out = (W + 2U * padding - kW) / stride + 1U;
+    return 0;
+}
 
-    size_t out_shape[4] = { N, C_out, H_out, W_out };
-    RCRE_Tensor* out = rcre_tensor_alloc(tape->arena, out_shape, 4);
-    if (!out) return nullptr;
-
-    const float* xd = rcre_tensor_f32_data(x);
-    const float* wd = rcre_tensor_f32_data(weight);
-    float* od = rcre_tensor_f32_data(out);
-
+static void ag_conv2d_scalar_fwd(const float* xd, const float* wd, float* od,
+                                 size_t N, size_t C_in, size_t H, size_t W,
+                                 size_t C_out, size_t kH, size_t kW,
+                                 size_t stride, size_t padding, size_t H_out, size_t W_out) {
     for (size_t n = 0; n < N; ++n) {
         for (size_t co = 0; co < C_out; ++co) {
             for (size_t ho = 0; ho < H_out; ++ho) {
@@ -43387,6 +50406,197 @@ RCRE_Tensor* rcre_autograd_conv2d(RCRE_TensorTape* tape, RCRE_Tensor* x, RCRE_Te
                     }
                     od[((n * C_out + co) * H_out + ho) * W_out + wo] = acc;
                 }
+            }
+        }
+    }
+}
+
+static void ag_conv2d_scalar_bwd(const float* xd, const float* wd, const float* og,
+                                 float* xg, float* wg,
+                                 size_t N, size_t C_in, size_t H, size_t W,
+                                 size_t C_out, size_t kH, size_t kW,
+                                 size_t stride, size_t padding, size_t H_out, size_t W_out) {
+    for (size_t n = 0; n < N; ++n) {
+        for (size_t co = 0; co < C_out; ++co) {
+            for (size_t ho = 0; ho < H_out; ++ho) {
+                for (size_t wo = 0; wo < W_out; ++wo) {
+                    float g = og[((n * C_out + co) * H_out + ho) * W_out + wo];
+                    if (g == 0.0f) continue;
+                    for (size_t ci = 0; ci < C_in; ++ci) {
+                        for (size_t kh = 0; kh < kH; ++kh) {
+                            ptrdiff_t hi = (ptrdiff_t)(ho * stride + kh) - (ptrdiff_t)padding;
+                            if (hi < 0 || hi >= (ptrdiff_t)H) continue;
+                            for (size_t kw = 0; kw < kW; ++kw) {
+                                ptrdiff_t wi = (ptrdiff_t)(wo * stride + kw) - (ptrdiff_t)padding;
+                                if (wi < 0 || wi >= (ptrdiff_t)W) continue;
+                                size_t x_idx = ((n * C_in + ci) * H + (size_t)hi) * W + (size_t)wi;
+                                size_t w_idx = ((co * C_in + ci) * kH + kh) * kW + kw;
+                                if (xg) xg[x_idx] += g * wd[w_idx];
+                                if (wg) wg[w_idx] += g * xd[x_idx];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void backward_conv2d(RCRE_TensorNode* node) {
+    RCRE_Tensor* out = node->out;
+    RCRE_Tensor* x   = node->inputs[0];
+    RCRE_Tensor* w   = node->inputs[1];
+    if (!x->grad && !w->grad) return;
+
+    size_t stride  = node->aux[0];
+    size_t padding = node->aux[1];
+
+    size_t N = x->shape[0], C_in = x->shape[1], H = x->shape[2], W = x->shape[3];
+    size_t C_out = w->shape[0], kH = w->shape[2], kW = w->shape[3];
+    size_t H_out = out->shape[2], W_out = out->shape[3];
+    size_t HW = H * W;
+    size_t HW_out = H_out * W_out;
+    size_t K = C_in * kH * kW;
+
+    const float* xd = rcre_tensor_f32_data(x);
+    const float* wd = rcre_tensor_f32_data(w);
+    const float* og = out->grad;
+
+    /* Fast path: 1x1 stride=1 pad=0 requires zero im2col workspace */
+    if (kH == 1 && kW == 1 && stride == 1 && padding == 0) {
+        for (size_t n = 0; n < N; ++n) {
+            const float* x_n  = xd + n * C_in * HW;
+            const float* og_n = og + n * C_out * HW;
+            if (w->grad) {
+                ag_gemm_f32(false, true, C_out, C_in, HW, 1.0f,
+                            og_n, HW, x_n, HW, 1.0f, w->grad, C_in, g_ag_backward_arena);
+            }
+            if (x->grad) {
+                float* xg_n = x->grad + n * C_in * HW;
+                ag_gemm_f32(true, false, C_in, HW, C_out, 1.0f,
+                            wd, C_in, og_n, HW, 1.0f, xg_n, HW, g_ag_backward_arena);
+            }
+        }
+        return;
+    }
+
+    RCRE_Arena* scratch = g_ag_backward_arena;
+    size_t chunk_h = ag_choose_conv_chunk_h(scratch, C_out, K, H_out, W_out, true, false);
+    if (chunk_h == 0) {
+        ag_conv2d_scalar_bwd(xd, wd, og, x->grad, w->grad,
+                             N, C_in, H, W, C_out, kH, kW, stride, padding, H_out, W_out);
+        return;
+    }
+
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    const size_t max_P = chunk_h * W_out;
+    float* col = (float*)rcre_arena_alloc(scratch, K * max_P * sizeof(float), 64);
+    float* dy_pack = (chunk_h < H_out)
+                         ? (float*)rcre_arena_alloc(scratch, C_out * max_P * sizeof(float), 64)
+                         : nullptr;
+    if (!col || (chunk_h < H_out && !dy_pack)) {
+        rcre_arena_temp_end(tmp);
+        ag_conv2d_scalar_bwd(xd, wd, og, x->grad, w->grad,
+                             N, C_in, H, W, C_out, kH, kW, stride, padding, H_out, W_out);
+        return;
+    }
+
+    for (size_t n = 0; n < N; ++n) {
+        const float* x_n  = xd + n * C_in * HW;
+        const float* og_n = og + n * C_out * HW_out;
+        float* xg_n = x->grad ? (x->grad + n * C_in * HW) : nullptr;
+
+        for (size_t y0 = 0; y0 < H_out; y0 += chunk_h) {
+            const size_t bh = (y0 + chunk_h <= H_out) ? chunk_h : (H_out - y0);
+            const size_t P = bh * W_out;
+            const float* dy_ptr = og_n;
+            if (bh < H_out) {
+                for (size_t co = 0; co < C_out; ++co) {
+                    memcpy(dy_pack + co * P, og_n + co * HW_out + y0 * W_out, P * sizeof(float));
+                }
+                dy_ptr = dy_pack;
+            }
+            if (w->grad) {
+                ag_im2col_strip(x_n, C_in, H, W, kH, kW, stride, padding, y0, bh, W_out, col);
+                ag_gemm_f32(false, true, C_out, K, P, 1.0f,
+                            dy_ptr, P, col, P, 1.0f, w->grad, K, scratch);
+            }
+            if (xg_n) {
+                ag_gemm_f32(true, false, K, P, C_out, 1.0f,
+                            wd, K, dy_ptr, P, 0.0f, col, P, scratch);
+                ag_col2im_strip_add(col, C_in, H, W, kH, kW, stride, padding, y0, bh, W_out, xg_n);
+            }
+        }
+    }
+    rcre_arena_temp_end(tmp);
+}
+
+RCRE_Tensor* rcre_autograd_conv2d(RCRE_TensorTape* tape, RCRE_Tensor* x, RCRE_Tensor* weight,
+                                  size_t stride, size_t padding) {
+    if (!tape || !is_f32(x) || !is_f32(weight) || x->ndim != 4 || weight->ndim != 4 ||
+        stride == 0 || x->shape[1] != weight->shape[1]) {
+        return nullptr;
+    }
+    size_t N = x->shape[0], C_in = x->shape[1], H = x->shape[2], W = x->shape[3];
+    size_t C_out = weight->shape[0], kH = weight->shape[2], kW = weight->shape[3];
+    if (H + 2U * padding < kH || W + 2U * padding < kW) return nullptr;
+    size_t H_out = (H + 2U * padding - kH) / stride + 1U;
+    size_t W_out = (W + 2U * padding - kW) / stride + 1U;
+    size_t HW = H * W;
+    size_t HW_out = H_out * W_out;
+    size_t K = C_in * kH * kW;
+
+    size_t out_shape[4] = { N, C_out, H_out, W_out };
+    RCRE_Tensor* out = rcre_tensor_alloc(tape->arena, out_shape, 4);
+    if (!out) return nullptr;
+
+    const float* xd = rcre_tensor_f32_data(x);
+    const float* wd = rcre_tensor_f32_data(weight);
+    float* od = rcre_tensor_f32_data(out);
+
+    /* Fast path: 1x1 stride=1 pad=0 requires zero im2col workspace */
+    if (kH == 1 && kW == 1 && stride == 1 && padding == 0) {
+        for (size_t n = 0; n < N; ++n) {
+            ag_gemm_f32(false, false, C_out, HW, C_in, 1.0f,
+                        wd, C_in, xd + n * C_in * HW, HW,
+                        0.0f, od + n * C_out * HW, HW, tape->arena);
+        }
+    } else {
+        const bool want_gpu = (g_ag_exec_ctx.gpu_ctx != nullptr);
+        size_t chunk_h = ag_choose_conv_chunk_h(tape->arena, C_out, K, H_out, W_out, want_gpu, want_gpu);
+        if (chunk_h == 0) {
+            ag_conv2d_scalar_fwd(xd, wd, od, N, C_in, H, W, C_out, kH, kW, stride, padding, H_out, W_out);
+        } else {
+            RCRE_ArenaTemp tmp = rcre_arena_temp_begin(tape->arena);
+            const size_t max_P = chunk_h * W_out;
+            float* col = (float*)rcre_arena_alloc(tape->arena, K * max_P * sizeof(float), 64);
+            float* y_pack = (want_gpu && chunk_h < H_out)
+                                ? (float*)rcre_arena_alloc(tape->arena, C_out * max_P * sizeof(float), 64)
+                                : nullptr;
+            if (!col || (want_gpu && chunk_h < H_out && !y_pack)) {
+                rcre_arena_temp_end(tmp);
+                ag_conv2d_scalar_fwd(xd, wd, od, N, C_in, H, W, C_out, kH, kW, stride, padding, H_out, W_out);
+            } else {
+                for (size_t n = 0; n < N; ++n) {
+                    const float* x_n = xd + n * C_in * HW;
+                    float* y_n = od + n * C_out * HW_out;
+                    for (size_t y0 = 0; y0 < H_out; y0 += chunk_h) {
+                        const size_t bh = (y0 + chunk_h <= H_out) ? chunk_h : (H_out - y0);
+                        const size_t P = bh * W_out;
+                        ag_im2col_strip(x_n, C_in, H, W, kH, kW, stride, padding, y0, bh, W_out, col);
+                        if (bh < H_out && y_pack != nullptr) {
+                            ag_gemm_f32(false, false, C_out, P, K, 1.0f,
+                                        wd, K, col, P, 0.0f, y_pack, P, tape->arena);
+                            for (size_t co = 0; co < C_out; ++co) {
+                                memcpy(y_n + co * HW_out + y0 * W_out, y_pack + co * P, P * sizeof(float));
+                            }
+                        } else {
+                            ag_gemm_f32(false, false, C_out, P, K, 1.0f,
+                                        wd, K, col, P, 0.0f, y_n + y0 * W_out, HW_out, tape->arena);
+                        }
+                    }
+                }
+                rcre_arena_temp_end(tmp);
             }
         }
     }
@@ -45078,6 +52288,487 @@ RCRE_Tensor* rcre_autograd_embed_lookup(RCRE_TensorTape* tape, RCRE_Tensor* tabl
     return out;
 }
 
+/* ========================================================================= */
+/* U-Net Primitives: MaxPool2d, Bilinear Upsample, Crop, Pad, ConvTranspose  */
+/* ========================================================================= */
+
+static void ag_backward_maxpool2d(RCRE_TensorNode* node) {
+    RCRE_Tensor* out   = node->out;
+    RCRE_Tensor* x     = node->inputs[0];
+    RCRE_Tensor* idx_t = node->inputs[1];
+    if (!x->grad || !idx_t || !idx_t->data) return;
+
+    size_t N = x->shape[0], C = x->shape[1], H = x->shape[2], W = x->shape[3];
+    size_t Ho = out->shape[2], Wo = out->shape[3];
+    size_t HW = H * W;
+    size_t HWo = Ho * Wo;
+    const uint32_t* argmax = (const uint32_t*)idx_t->data;
+    const float* og = out->grad;
+
+    for (size_t n = 0; n < N; ++n) {
+        for (size_t c = 0; c < C; ++c) {
+            float* xg_ch = x->grad + (n * C + c) * HW;
+            const float* og_ch = og + (n * C + c) * HWo;
+            const uint32_t* idx_ch = argmax + (n * C + c) * HWo;
+            for (size_t i = 0; i < HWo; ++i) {
+                xg_ch[idx_ch[i]] += og_ch[i];
+            }
+        }
+    }
+}
+
+RCRE_Tensor* rcre_autograd_maxpool2d(RCRE_TensorTape* tape, RCRE_Tensor* x,
+                                     size_t kernel_size, size_t stride) {
+    if (!tape || !ag_is_f32_contig(x) || x->ndim != 4 || kernel_size == 0 || stride == 0) {
+        return nullptr;
+    }
+    size_t N = x->shape[0], C = x->shape[1], H = x->shape[2], W = x->shape[3];
+    if (H < kernel_size || W < kernel_size) return nullptr;
+    size_t Ho = (H - kernel_size) / stride + 1U;
+    size_t Wo = (W - kernel_size) / stride + 1U;
+
+    RCRE_Tensor* out = rcre_tensor_alloc_4d(tape->arena, N, C, Ho, Wo);
+    if (!out) return nullptr;
+
+    RCRE_Tensor* idx_t = (RCRE_Tensor*)rcre_arena_alloc(tape->arena, sizeof(RCRE_Tensor), alignof(RCRE_Tensor));
+    if (!idx_t) return nullptr;
+    memset(idx_t, 0, sizeof(*idx_t));
+    size_t idx_shape[4] = { N, C, Ho, Wo };
+    *idx_t = rcre_tensor_create(idx_shape, 4, RCRE_DTYPE_I32, RCRE_LAYOUT_CHW, tape->arena);
+    if (!idx_t->data) return nullptr;
+
+    const float* xd = rcre_tensor_f32_data(x);
+    float* od = rcre_tensor_f32_data(out);
+    uint32_t* argmax = (uint32_t*)idx_t->data;
+    size_t HW = H * W;
+    size_t HWo = Ho * Wo;
+
+    for (size_t n = 0; n < N; ++n) {
+        for (size_t c = 0; c < C; ++c) {
+            const float* x_ch = xd + (n * C + c) * HW;
+            float* o_ch = od + (n * C + c) * HWo;
+            uint32_t* idx_ch = argmax + (n * C + c) * HWo;
+            for (size_t ho = 0; ho < Ho; ++ho) {
+                for (size_t wo = 0; wo < Wo; ++wo) {
+                    float best = -FLT_MAX;
+                    uint32_t best_idx = (uint32_t)((ho * stride) * W + (wo * stride));
+                    for (size_t kh = 0; kh < kernel_size; ++kh) {
+                        size_t hi = ho * stride + kh;
+                        for (size_t kw = 0; kw < kernel_size; ++kw) {
+                            size_t wi = wo * stride + kw;
+                            uint32_t pos = (uint32_t)(hi * W + wi);
+                            float v = x_ch[pos];
+                            if (v > best) {
+                                best = v;
+                                best_idx = pos;
+                            }
+                        }
+                    }
+                    o_ch[ho * Wo + wo] = best;
+                    idx_ch[ho * Wo + wo] = best_idx;
+                }
+            }
+        }
+    }
+
+    RCRE_TensorNode* node = tape_push_node(tape);
+    if (!node) return out;
+    node->out        = out;
+    node->inputs[0]  = x;
+    node->inputs[1]  = idx_t;
+    node->num_inputs = 2;
+    node->backward   = ag_backward_maxpool2d;
+    return out;
+}
+
+static void ag_bilinear_coords(size_t out_idx, size_t in_size, size_t out_size, bool align_corners,
+                               size_t* i0, size_t* i1, float* w0, float* w1) {
+    if (in_size <= 1) {
+        *i0 = 0; *i1 = 0; *w0 = 1.0f; *w1 = 0.0f;
+        return;
+    }
+    float src;
+    if (align_corners) {
+        src = (out_size > 1) ? ((float)out_idx * (float)(in_size - 1U) / (float)(out_size - 1U)) : 0.0f;
+    } else {
+        src = ((float)out_idx + 0.5f) * ((float)in_size / (float)out_size) - 0.5f;
+    }
+    if (src < 0.0f) src = 0.0f;
+    float max_src = (float)(in_size - 1U);
+    if (src > max_src) src = max_src;
+    size_t idx0 = (size_t)floorf(src);
+    size_t idx1 = (idx0 + 1U < in_size) ? (idx0 + 1U) : idx0;
+    float frac = src - (float)idx0;
+    *i0 = idx0; *i1 = idx1;
+    *w0 = 1.0f - frac;
+    *w1 = frac;
+}
+
+static void ag_backward_upsample2d_bilinear(RCRE_TensorNode* node) {
+    RCRE_Tensor* out = node->out;
+    RCRE_Tensor* x   = node->inputs[0];
+    if (!x->grad) return;
+    bool align_corners = (node->aux[2] != 0);
+    size_t N = x->shape[0], C = x->shape[1], H = x->shape[2], W = x->shape[3];
+    size_t Ho = out->shape[2], Wo = out->shape[3];
+    size_t HW = H * W, HWo = Ho * Wo;
+    const float* og = out->grad;
+
+    for (size_t ho = 0; ho < Ho; ++ho) {
+        size_t y0, y1; float wy0, wy1;
+        ag_bilinear_coords(ho, H, Ho, align_corners, &y0, &y1, &wy0, &wy1);
+        for (size_t wo = 0; wo < Wo; ++wo) {
+            size_t x0, x1; float wx0, wx1;
+            ag_bilinear_coords(wo, W, Wo, align_corners, &x0, &x1, &wx0, &wx1);
+            float w00 = wy0 * wx0, w01 = wy0 * wx1, w10 = wy1 * wx0, w11 = wy1 * wx1;
+            size_t opos = ho * Wo + wo;
+            for (size_t nc = 0; nc < N * C; ++nc) {
+                float g = og[nc * HWo + opos];
+                float* xch = x->grad + nc * HW;
+                xch[y0 * W + x0] += g * w00;
+                xch[y0 * W + x1] += g * w01;
+                xch[y1 * W + x0] += g * w10;
+                xch[y1 * W + x1] += g * w11;
+            }
+        }
+    }
+}
+
+RCRE_Tensor* rcre_autograd_upsample2d_bilinear(RCRE_TensorTape* tape, RCRE_Tensor* x,
+                                               size_t scale_h, size_t scale_w, bool align_corners) {
+    if (!tape || !ag_is_f32_contig(x) || x->ndim != 4 || scale_h == 0 || scale_w == 0) {
+        return nullptr;
+    }
+    size_t N = x->shape[0], C = x->shape[1], H = x->shape[2], W = x->shape[3];
+    size_t Ho = H * scale_h, Wo = W * scale_w;
+    size_t HW = H * W, HWo = Ho * Wo;
+
+    RCRE_Tensor* out = rcre_tensor_alloc_4d(tape->arena, N, C, Ho, Wo);
+    if (!out) return nullptr;
+
+    const float* xd = rcre_tensor_f32_data(x);
+    float* od = rcre_tensor_f32_data(out);
+
+    for (size_t ho = 0; ho < Ho; ++ho) {
+        size_t y0, y1; float wy0, wy1;
+        ag_bilinear_coords(ho, H, Ho, align_corners, &y0, &y1, &wy0, &wy1);
+        for (size_t wo = 0; wo < Wo; ++wo) {
+            size_t x0, x1; float wx0, wx1;
+            ag_bilinear_coords(wo, W, Wo, align_corners, &x0, &x1, &wx0, &wx1);
+            float w00 = wy0 * wx0, w01 = wy0 * wx1, w10 = wy1 * wx0, w11 = wy1 * wx1;
+            size_t opos = ho * Wo + wo;
+            for (size_t nc = 0; nc < N * C; ++nc) {
+                const float* xch = xd + nc * HW;
+                od[nc * HWo + opos] = xch[y0 * W + x0] * w00 + xch[y0 * W + x1] * w01 +
+                                      xch[y1 * W + x0] * w10 + xch[y1 * W + x1] * w11;
+            }
+        }
+    }
+
+    RCRE_TensorNode* node = tape_push_node(tape);
+    if (!node) return out;
+    node->out        = out;
+    node->inputs[0]  = x;
+    node->num_inputs = 1;
+    node->aux[0]     = scale_h;
+    node->aux[1]     = scale_w;
+    node->aux[2]     = align_corners ? 1U : 0U;
+    node->backward   = ag_backward_upsample2d_bilinear;
+    return out;
+}
+
+static void ag_backward_center_crop_4d(RCRE_TensorNode* node) {
+    RCRE_Tensor* out = node->out;
+    RCRE_Tensor* x   = node->inputs[0];
+    if (!x->grad) return;
+    size_t y_off = node->aux[0];
+    size_t x_off = node->aux[1];
+    size_t N = x->shape[0], C = x->shape[1], H = x->shape[2], W = x->shape[3];
+    size_t Ho = out->shape[2], Wo = out->shape[3];
+    const float* og = out->grad;
+
+    for (size_t nc = 0; nc < N * C; ++nc) {
+        float* xch = x->grad + nc * H * W;
+        const float* och = og + nc * Ho * Wo;
+        for (size_t y = 0; y < Ho; ++y) {
+            float* dst = xch + (y + y_off) * W + x_off;
+            const float* src = och + y * Wo;
+            for (size_t j = 0; j < Wo; ++j) dst[j] += src[j];
+        }
+    }
+}
+
+RCRE_Tensor* rcre_autograd_center_crop_4d(RCRE_TensorTape* tape, RCRE_Tensor* x,
+                                          size_t target_h, size_t target_w) {
+    if (!tape || !ag_is_f32_contig(x) || x->ndim != 4 ||
+        target_h == 0 || target_w == 0 ||
+        target_h > x->shape[2] || target_w > x->shape[3]) {
+        return nullptr;
+    }
+    size_t N = x->shape[0], C = x->shape[1], H = x->shape[2], W = x->shape[3];
+    size_t y_off = (H - target_h) / 2U;
+    size_t x_off = (W - target_w) / 2U;
+
+    RCRE_Tensor* out = rcre_tensor_alloc_4d(tape->arena, N, C, target_h, target_w);
+    if (!out) return nullptr;
+
+    const float* xd = rcre_tensor_f32_data(x);
+    float* od = rcre_tensor_f32_data(out);
+    for (size_t nc = 0; nc < N * C; ++nc) {
+        const float* xch = xd + nc * H * W;
+        float* och = od + nc * target_h * target_w;
+        for (size_t y = 0; y < target_h; ++y) {
+            memcpy(och + y * target_w, xch + (y + y_off) * W + x_off, target_w * sizeof(float));
+        }
+    }
+
+    RCRE_TensorNode* node = tape_push_node(tape);
+    if (!node) return out;
+    node->out        = out;
+    node->inputs[0]  = x;
+    node->num_inputs = 1;
+    node->aux[0]     = y_off;
+    node->aux[1]     = x_off;
+    node->backward   = ag_backward_center_crop_4d;
+    return out;
+}
+
+static void ag_backward_pad_4d(RCRE_TensorNode* node) {
+    RCRE_Tensor* out = node->out;
+    RCRE_Tensor* x   = node->inputs[0];
+    if (!x->grad) return;
+    size_t pad_top  = node->aux[0];
+    size_t pad_left = node->aux[2];
+    size_t N = x->shape[0], C = x->shape[1], H = x->shape[2], W = x->shape[3];
+    size_t Ho = out->shape[2], Wo = out->shape[3];
+    const float* og = out->grad;
+
+    for (size_t nc = 0; nc < N * C; ++nc) {
+        float* xch = x->grad + nc * H * W;
+        const float* och = og + nc * Ho * Wo;
+        for (size_t y = 0; y < H; ++y) {
+            const float* src = och + (y + pad_top) * Wo + pad_left;
+            float* dst = xch + y * W;
+            for (size_t j = 0; j < W; ++j) dst[j] += src[j];
+        }
+    }
+}
+
+RCRE_Tensor* rcre_autograd_pad_4d(RCRE_TensorTape* tape, RCRE_Tensor* x,
+                                  size_t pad_top, size_t pad_bottom,
+                                  size_t pad_left, size_t pad_right, float value) {
+    if (!tape || !ag_is_f32_contig(x) || x->ndim != 4) return nullptr;
+    size_t N = x->shape[0], C = x->shape[1], H = x->shape[2], W = x->shape[3];
+    size_t Ho = H + pad_top + pad_bottom;
+    size_t Wo = W + pad_left + pad_right;
+
+    RCRE_Tensor* out = rcre_tensor_alloc_4d(tape->arena, N, C, Ho, Wo);
+    if (!out) return nullptr;
+
+    float* od = rcre_tensor_f32_data(out);
+    if (value != 0.0f) {
+        for (size_t i = 0; i < out->numel; ++i) od[i] = value;
+    }
+
+    const float* xd = rcre_tensor_f32_data(x);
+    for (size_t nc = 0; nc < N * C; ++nc) {
+        const float* xch = xd + nc * H * W;
+        float* och = od + nc * Ho * Wo;
+        for (size_t y = 0; y < H; ++y) {
+            memcpy(och + (y + pad_top) * Wo + pad_left, xch + y * W, W * sizeof(float));
+        }
+    }
+
+    RCRE_TensorNode* node = tape_push_node(tape);
+    if (!node) return out;
+    node->out        = out;
+    node->inputs[0]  = x;
+    node->num_inputs = 1;
+    node->aux[0]     = pad_top;
+    node->aux[1]     = pad_bottom;
+    node->aux[2]     = pad_left;
+    node->aux[3]     = pad_right;
+    node->backward   = ag_backward_pad_4d;
+    return out;
+}
+
+static void ag_conv_transpose2d_scalar_fwd(const float* xd, const float* wd, float* od,
+                                           size_t N, size_t C_in, size_t H, size_t W,
+                                           size_t C_out, size_t kH, size_t kW,
+                                           size_t stride, size_t padding, size_t H_out, size_t W_out) {
+    memset(od, 0, N * C_out * H_out * W_out * sizeof(float));
+    for (size_t n = 0; n < N; ++n) {
+        for (size_t ci = 0; ci < C_in; ++ci) {
+            for (size_t hi = 0; hi < H; ++hi) {
+                for (size_t wi = 0; wi < W; ++wi) {
+                    float xv = xd[((n * C_in + ci) * H + hi) * W + wi];
+                    if (xv == 0.0f) continue;
+                    for (size_t co = 0; co < C_out; ++co) {
+                        for (size_t kh = 0; kh < kH; ++kh) {
+                            ptrdiff_t ho = (ptrdiff_t)(hi * stride + kh) - (ptrdiff_t)padding;
+                            if (ho < 0 || ho >= (ptrdiff_t)H_out) continue;
+                            for (size_t kw = 0; kw < kW; ++kw) {
+                                ptrdiff_t wo = (ptrdiff_t)(wi * stride + kw) - (ptrdiff_t)padding;
+                                if (wo < 0 || wo >= (ptrdiff_t)W_out) continue;
+                                od[((n * C_out + co) * H_out + (size_t)ho) * W_out + (size_t)wo] +=
+                                    xv * wd[((ci * C_out + co) * kH + kh) * kW + kw];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void ag_conv_transpose2d_scalar_bwd(const float* xd, const float* wd, const float* og,
+                                           float* xg, float* wg,
+                                           size_t N, size_t C_in, size_t H, size_t W,
+                                           size_t C_out, size_t kH, size_t kW,
+                                           size_t stride, size_t padding, size_t H_out, size_t W_out) {
+    for (size_t n = 0; n < N; ++n) {
+        for (size_t ci = 0; ci < C_in; ++ci) {
+            for (size_t hi = 0; hi < H; ++hi) {
+                for (size_t wi = 0; wi < W; ++wi) {
+                    size_t x_idx = ((n * C_in + ci) * H + hi) * W + wi;
+                    float xv = xd[x_idx];
+                    float gsum = 0.0f;
+                    for (size_t co = 0; co < C_out; ++co) {
+                        for (size_t kh = 0; kh < kH; ++kh) {
+                            ptrdiff_t ho = (ptrdiff_t)(hi * stride + kh) - (ptrdiff_t)padding;
+                            if (ho < 0 || ho >= (ptrdiff_t)H_out) continue;
+                            for (size_t kw = 0; kw < kW; ++kw) {
+                                ptrdiff_t wo = (ptrdiff_t)(wi * stride + kw) - (ptrdiff_t)padding;
+                                if (wo < 0 || wo >= (ptrdiff_t)W_out) continue;
+                                float g = og[((n * C_out + co) * H_out + (size_t)ho) * W_out + (size_t)wo];
+                                size_t w_idx = ((ci * C_out + co) * kH + kh) * kW + kw;
+                                if (xg) gsum += g * wd[w_idx];
+                                if (wg) wg[w_idx] += g * xv;
+                            }
+                        }
+                    }
+                    if (xg) xg[x_idx] += gsum;
+                }
+            }
+        }
+    }
+}
+
+static void ag_backward_conv_transpose2d(RCRE_TensorNode* node) {
+    RCRE_Tensor* out = node->out;
+    RCRE_Tensor* x   = node->inputs[0];
+    RCRE_Tensor* w   = node->inputs[1];
+    if (!x->grad && !w->grad) return;
+
+    size_t stride  = node->aux[0];
+    size_t padding = node->aux[1];
+    size_t N = x->shape[0], C_in = x->shape[1], H = x->shape[2], W = x->shape[3];
+    size_t C_out = w->shape[1], kH = w->shape[2], kW = w->shape[3];
+    size_t H_out = out->shape[2], W_out = out->shape[3];
+    size_t HW = H * W, HW_out = H_out * W_out;
+    size_t K = C_out * kH * kW;
+
+    const float* xd = rcre_tensor_f32_data(x);
+    const float* wd = rcre_tensor_f32_data(w);
+    const float* og = out->grad;
+
+    RCRE_Arena* scratch = g_ag_backward_arena;
+    size_t chunk_h = ag_choose_conv_chunk_h(scratch, C_in, K, H, W, false, false);
+    if (chunk_h < H) chunk_h = 0; /* Full-plane col needed for clean GEMM duality; fallback if tight */
+    if (chunk_h == 0) {
+        ag_conv_transpose2d_scalar_bwd(xd, wd, og, x->grad, w->grad,
+                                       N, C_in, H, W, C_out, kH, kW, stride, padding, H_out, W_out);
+        return;
+    }
+
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    float* dcol = (float*)rcre_arena_alloc(scratch, K * HW * sizeof(float), 64);
+    if (!dcol) {
+        rcre_arena_temp_end(tmp);
+        ag_conv_transpose2d_scalar_bwd(xd, wd, og, x->grad, w->grad,
+                                       N, C_in, H, W, C_out, kH, kW, stride, padding, H_out, W_out);
+        return;
+    }
+
+    for (size_t n = 0; n < N; ++n) {
+        const float* x_n  = xd + n * C_in * HW;
+        const float* og_n = og + n * C_out * HW_out;
+        ag_im2col_strip(og_n, C_out, H_out, W_out, kH, kW, stride, padding, 0, H, W, dcol);
+        if (x->grad) {
+            float* xg_n = x->grad + n * C_in * HW;
+            ag_gemm_f32(false, false, C_in, HW, K, 1.0f,
+                        wd, K, dcol, HW, 1.0f, xg_n, HW, scratch);
+        }
+        if (w->grad) {
+            ag_gemm_f32(false, true, C_in, K, HW, 1.0f,
+                        x_n, HW, dcol, HW, 1.0f, w->grad, K, scratch);
+        }
+    }
+    rcre_arena_temp_end(tmp);
+}
+
+/* Weight layout follows PyTorch/ONNX convention: [C_in, C_out, kH, kW] */
+RCRE_Tensor* rcre_autograd_conv_transpose2d(RCRE_TensorTape* tape, RCRE_Tensor* x,
+                                            RCRE_Tensor* weight, size_t stride,
+                                            size_t padding, size_t output_padding) {
+    if (!tape || !ag_is_f32_contig(x) || !ag_is_f32_contig(weight) ||
+        x->ndim != 4 || weight->ndim != 4 || stride == 0 ||
+        x->shape[1] != weight->shape[0]) {
+        return nullptr;
+    }
+    size_t N = x->shape[0], C_in = x->shape[1], H = x->shape[2], W = x->shape[3];
+    size_t C_out = weight->shape[1], kH = weight->shape[2], kW = weight->shape[3];
+    ptrdiff_t ho_s = (ptrdiff_t)((H - 1U) * stride + kH + output_padding) - (ptrdiff_t)(2U * padding);
+    ptrdiff_t wo_s = (ptrdiff_t)((W - 1U) * stride + kW + output_padding) - (ptrdiff_t)(2U * padding);
+    if (ho_s <= 0 || wo_s <= 0) return nullptr;
+    size_t H_out = (size_t)ho_s;
+    size_t W_out = (size_t)wo_s;
+    size_t HW = H * W, HW_out = H_out * W_out;
+    size_t K = C_out * kH * kW;
+
+    RCRE_Tensor* out = rcre_tensor_alloc_4d(tape->arena, N, C_out, H_out, W_out);
+    if (!out) return nullptr;
+
+    const float* xd = rcre_tensor_f32_data(x);
+    const float* wd = rcre_tensor_f32_data(weight);
+    float* od = rcre_tensor_f32_data(out);
+
+    size_t chunk_h = ag_choose_conv_chunk_h(tape->arena, C_in, K, H, W, false, false);
+    if (chunk_h < H) chunk_h = 0;
+    if (chunk_h == 0) {
+        ag_conv_transpose2d_scalar_fwd(xd, wd, od, N, C_in, H, W, C_out, kH, kW, stride, padding, H_out, W_out);
+    } else {
+        RCRE_ArenaTemp tmp = rcre_arena_temp_begin(tape->arena);
+        float* col = (float*)rcre_arena_alloc(tape->arena, K * HW * sizeof(float), 64);
+        if (!col) {
+            rcre_arena_temp_end(tmp);
+            ag_conv_transpose2d_scalar_fwd(xd, wd, od, N, C_in, H, W, C_out, kH, kW, stride, padding, H_out, W_out);
+        } else {
+            memset(od, 0, N * C_out * HW_out * sizeof(float));
+            for (size_t n = 0; n < N; ++n) {
+                ag_gemm_f32(true, false, K, HW, C_in, 1.0f,
+                            wd, K, xd + n * C_in * HW, HW,
+                            0.0f, col, HW, tape->arena);
+                ag_col2im_strip_add(col, C_out, H_out, W_out, kH, kW, stride, padding, 0, H, W,
+                                    od + n * C_out * HW_out);
+            }
+            rcre_arena_temp_end(tmp);
+        }
+    }
+
+    RCRE_TensorNode* node = tape_push_node(tape);
+    if (!node) return out;
+    node->out        = out;
+    node->inputs[0]  = x;
+    node->inputs[1]  = weight;
+    node->num_inputs = 2;
+    node->aux[0]     = stride;
+    node->aux[1]     = padding;
+    node->aux[2]     = output_padding;
+    node->backward   = ag_backward_conv_transpose2d;
+    return out;
+}
+
 /* --- Source: loss.c --- */
 /**
  * @file loss.c
@@ -45261,6 +52952,402 @@ int rcre_data_validate_labels(const size_t* targets, size_t n, size_t num_classe
         if (targets[i] >= num_classes) return (int)i;
     }
     return -1;
+}
+
+/* ========================================================================= */
+/* Segmentation & Image Restoration Losses + Metrics                         */
+/* ========================================================================= */
+
+float rcre_loss_bce_with_logits(const RCRE_Tensor* logits, const RCRE_Tensor* targets,
+                                float pos_weight, RCRE_Tensor* grad_out) {
+    if (!loss_is_f32(logits) || !loss_is_f32(targets) ||
+        logits->numel != targets->numel || logits->numel == 0) {
+        return 0.0f;
+    }
+
+    const float* zd = rcre_tensor_f32_data(logits);
+    const float* yd = rcre_tensor_f32_data(targets);
+    float* g = (grad_out != nullptr) ? grad_out->grad : nullptr;
+
+    const size_t n = logits->numel;
+    const float wp = (pos_weight > 0.0f) ? pos_weight : 1.0f;
+    const float inv_n = 1.0f / (float)n;
+    double loss_sum = 0.0;
+
+    for (size_t i = 0; i < n; ++i) {
+        float z = zd[i];
+        float y = yd[i];
+        float max_val = (z < 0.0f) ? -z : 0.0f;
+        float log_weight = 1.0f + (wp - 1.0f) * y;
+        float abs_z = fabsf(z);
+        float term = (1.0f - y) * z + log_weight * (logf(1.0f + expf(-abs_z)) + max_val);
+        loss_sum += (double)term;
+
+        if (g != nullptr) {
+            float p = (z >= 0.0f) ? (1.0f / (1.0f + expf(-z))) : (expf(z) / (1.0f + expf(z)));
+            g[i] = (log_weight * p - wp * y) * inv_n;
+        }
+    }
+    return (float)(loss_sum * (double)inv_n);
+}
+
+float rcre_loss_spatial_ce_logits(const RCRE_Tensor* logits, const size_t* masks,
+                                  const float* class_weights, size_t ignore_index,
+                                  RCRE_Tensor* grad_out) {
+    if (!loss_is_f32(logits) || logits->ndim != 4 || !masks) return 0.0f;
+
+    const size_t N = logits->shape[0];
+    const size_t C = logits->shape[1];
+    const size_t H = logits->shape[2];
+    const size_t W = logits->shape[3];
+    if (N == 0 || C == 0 || H == 0 || W == 0) return 0.0f;
+
+    const size_t HW = H * W;
+    const float* ld = rcre_tensor_f32_data(logits);
+    float* g = (grad_out != nullptr) ? grad_out->grad : nullptr;
+    if (g != nullptr) {
+        memset(g, 0, logits->numel * sizeof(float));
+    }
+
+    double total_weight = 0.0;
+    for (size_t n = 0; n < N; ++n) {
+        const size_t* m_n = masks + n * HW;
+        for (size_t p = 0; p < HW; ++p) {
+            size_t cls = m_n[p];
+            if (ignore_index != RCRE_NPOS && cls == ignore_index) continue;
+            if (cls >= C) cls = C - 1U;
+            total_weight += class_weights ? (double)class_weights[cls] : 1.0;
+        }
+    }
+    if (total_weight <= 0.0) return 0.0f;
+
+    const double inv_tw = 1.0 / total_weight;
+    double loss_sum = 0.0;
+
+    for (size_t n = 0; n < N; ++n) {
+        const float* l_n = ld + n * C * HW;
+        const size_t* m_n = masks + n * HW;
+        float* g_n = g ? (g + n * C * HW) : nullptr;
+        for (size_t p = 0; p < HW; ++p) {
+            size_t cls = m_n[p];
+            if (ignore_index != RCRE_NPOS && cls == ignore_index) continue;
+            if (cls >= C) cls = C - 1U;
+            double w = class_weights ? (double)class_weights[cls] : 1.0;
+
+            float max_v = l_n[p];
+            for (size_t c = 1; c < C; ++c) {
+                float v = l_n[c * HW + p];
+                if (v > max_v) max_v = v;
+            }
+            double sum_exp = 0.0;
+            for (size_t c = 0; c < C; ++c) {
+                sum_exp += exp((double)l_n[c * HW + p] - (double)max_v);
+            }
+            double log_p = ((double)l_n[cls * HW + p] - (double)max_v) - log(sum_exp);
+            loss_sum -= w * log_p;
+
+            if (g_n != nullptr) {
+                double scale = w * inv_tw;
+                for (size_t c = 0; c < C; ++c) {
+                    double prob = exp((double)l_n[c * HW + p] - (double)max_v) / sum_exp;
+                    double d = (c == cls) ? (prob - 1.0) : prob;
+                    g_n[c * HW + p] = (float)(d * scale);
+                }
+            }
+        }
+    }
+    return (float)(loss_sum * inv_tw);
+}
+
+float rcre_loss_soft_dice_weighted(const RCRE_Tensor* logits, const RCRE_Tensor* targets,
+                                   float smooth, bool binary_mode,
+                                   float loss_weight, bool accumulate_grad,
+                                   RCRE_Tensor* grad_out) {
+    if (!loss_is_f32(logits) || !loss_is_f32(targets) ||
+        logits->ndim != 4 || targets->ndim != 4 ||
+        logits->numel != targets->numel || logits->numel == 0) {
+        return 0.0f;
+    }
+    const float s = (smooth > 0.0f) ? smooth : 1.0f;
+    const float* zd = rcre_tensor_f32_data(logits);
+    const float* yd = rcre_tensor_f32_data(targets);
+    float* g = (grad_out != nullptr) ? grad_out->grad : nullptr;
+
+    const size_t N = logits->shape[0];
+    const size_t C = logits->shape[1];
+    const size_t H = logits->shape[2];
+    const size_t W = logits->shape[3];
+    const size_t HW = H * W;
+
+    if (binary_mode) {
+        const size_t total = logits->numel;
+        double inter = 0.0;
+        double psum = 0.0;
+        double ysum = 0.0;
+        for (size_t i = 0; i < total; ++i) {
+            float z = zd[i];
+            float p = (z >= 0.0f) ? (1.0f / (1.0f + expf(-z))) : (expf(z) / (1.0f + expf(z)));
+            float y = yd[i];
+            inter += (double)p * (double)y;
+            psum += (double)p;
+            ysum += (double)y;
+        }
+        double num = 2.0 * inter + (double)s;
+        double den = psum + ysum + (double)s;
+        double loss = 1.0 - (num / den);
+
+        if (g != nullptr) {
+            double inv_den2 = 1.0 / (den * den);
+            for (size_t i = 0; i < total; ++i) {
+                float z = zd[i];
+                double p = (z >= 0.0f) ? (1.0 / (1.0 + exp(-(double)z))) : (exp((double)z) / (1.0 + exp((double)z)));
+                double y = (double)yd[i];
+                double dL_dp = -(2.0 * y * den - num) * inv_den2;
+                double dL_dz = dL_dp * p * (1.0 - p) * (double)loss_weight;
+                if (accumulate_grad) g[i] += (float)dL_dz;
+                else                 g[i]  = (float)dL_dz;
+            }
+        }
+        return (float)loss;
+    }
+
+    /* Multi-class mode: softmax across channel axis C, mean Soft Dice over C */
+    if (g != nullptr && !accumulate_grad) {
+        memset(g, 0, logits->numel * sizeof(float));
+    }
+
+    double inter[256];
+    double psum[256];
+    double ysum[256];
+    double* inter_p = inter;
+    double* psum_p = psum;
+    double* ysum_p = ysum;
+    bool heap_stats = (C > 256);
+    if (heap_stats) {
+        /* Fallback only for unusually large class counts (>256) */
+        return 0.0f;
+    }
+    memset(inter_p, 0, C * sizeof(double));
+    memset(psum_p, 0, C * sizeof(double));
+    memset(ysum_p, 0, C * sizeof(double));
+
+    for (size_t n = 0; n < N; ++n) {
+        const float* z_n = zd + n * C * HW;
+        const float* y_n = yd + n * C * HW;
+        for (size_t px = 0; px < HW; ++px) {
+            float max_v = z_n[px];
+            for (size_t c = 1; c < C; ++c) {
+                float v = z_n[c * HW + px];
+                if (v > max_v) max_v = v;
+            }
+            double sum_exp = 0.0;
+            for (size_t c = 0; c < C; ++c) {
+                sum_exp += exp((double)z_n[c * HW + px] - (double)max_v);
+            }
+            for (size_t c = 0; c < C; ++c) {
+                double p = exp((double)z_n[c * HW + px] - (double)max_v) / sum_exp;
+                double y = (double)y_n[c * HW + px];
+                inter_p[c] += p * y;
+                psum_p[c] += p;
+                ysum_p[c] += y;
+            }
+        }
+    }
+
+    double loss_sum = 0.0;
+    double num_arr[256], den_arr[256];
+    for (size_t c = 0; c < C; ++c) {
+        num_arr[c] = 2.0 * inter_p[c] + (double)s;
+        den_arr[c] = psum_p[c] + ysum_p[c] + (double)s;
+        loss_sum += 1.0 - (num_arr[c] / den_arr[c]);
+    }
+    double loss = loss_sum / (double)C;
+
+    if (g != nullptr) {
+        double inv_C = (double)loss_weight / (double)C;
+        double prob_buf[256];
+        double dp_buf[256];
+        for (size_t n = 0; n < N; ++n) {
+            const float* z_n = zd + n * C * HW;
+            const float* y_n = yd + n * C * HW;
+            float* g_n = g + n * C * HW;
+            for (size_t px = 0; px < HW; ++px) {
+                float max_v = z_n[px];
+                for (size_t c = 1; c < C; ++c) {
+                    float v = z_n[c * HW + px];
+                    if (v > max_v) max_v = v;
+                }
+                double sum_exp = 0.0;
+                for (size_t c = 0; c < C; ++c) {
+                    double e = exp((double)z_n[c * HW + px] - (double)max_v);
+                    prob_buf[c] = e;
+                    sum_exp += e;
+                }
+                double dot_pg = 0.0;
+                for (size_t c = 0; c < C; ++c) {
+                    double p = prob_buf[c] / sum_exp;
+                    prob_buf[c] = p;
+                    double y = (double)y_n[c * HW + px];
+                    double d = den_arr[c];
+                    double dL_dp = -(2.0 * y * d - num_arr[c]) / (d * d);
+                    dp_buf[c] = dL_dp;
+                    dot_pg += p * dL_dp;
+                }
+                for (size_t c = 0; c < C; ++c) {
+                    double dL_dz = prob_buf[c] * (dp_buf[c] - dot_pg) * inv_C;
+                    if (accumulate_grad) g_n[c * HW + px] += (float)dL_dz;
+                    else                 g_n[c * HW + px]  = (float)dL_dz;
+                }
+            }
+        }
+    }
+    return (float)loss;
+}
+
+float rcre_loss_soft_dice(const RCRE_Tensor* logits, const RCRE_Tensor* targets,
+                          float smooth, bool binary_mode, bool accumulate_grad,
+                          RCRE_Tensor* grad_out) {
+    return rcre_loss_soft_dice_weighted(logits, targets, smooth, binary_mode,
+                                        1.0f, accumulate_grad, grad_out);
+}
+
+float rcre_loss_l1(const RCRE_Tensor* preds, const RCRE_Tensor* targets, RCRE_Tensor* grad_out) {
+    if (!loss_is_f32(preds) || !loss_is_f32(targets) ||
+        preds->numel != targets->numel || preds->numel == 0) {
+        return 0.0f;
+    }
+    const float* pd = rcre_tensor_f32_data(preds);
+    const float* td = rcre_tensor_f32_data(targets);
+    float* g = (grad_out != nullptr) ? grad_out->grad : nullptr;
+    size_t n = preds->numel;
+    float inv_n = 1.0f / (float)n;
+    double sum = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        float diff = pd[i] - td[i];
+        sum += (double)fabsf(diff);
+        if (g != nullptr) {
+            g[i] = (diff > 0.0f) ? inv_n : ((diff < 0.0f) ? -inv_n : 0.0f);
+        }
+    }
+    return (float)(sum * (double)inv_n);
+}
+
+float rcre_loss_charbonnier(const RCRE_Tensor* preds, const RCRE_Tensor* targets,
+                            float eps, RCRE_Tensor* grad_out) {
+    if (!loss_is_f32(preds) || !loss_is_f32(targets) ||
+        preds->numel != targets->numel || preds->numel == 0) {
+        return 0.0f;
+    }
+    const float e = (eps > 0.0f) ? eps : 1e-3f;
+    const float e2 = e * e;
+    const float* pd = rcre_tensor_f32_data(preds);
+    const float* td = rcre_tensor_f32_data(targets);
+    float* g = (grad_out != nullptr) ? grad_out->grad : nullptr;
+    size_t n = preds->numel;
+    float inv_n = 1.0f / (float)n;
+    double sum = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        float diff = pd[i] - td[i];
+        float r = sqrtf(diff * diff + e2);
+        sum += (double)r;
+        if (g != nullptr) g[i] = (diff / r) * inv_n;
+    }
+    return (float)(sum * (double)inv_n);
+}
+
+RCRE_NODISCARD int rcre_seg_logits_to_mask(
+    const RCRE_Tensor* logits, float binary_thresh, size_t* out_mask) {
+    if (!loss_is_f32(logits) || logits->ndim != 4 || !out_mask) {
+        return RCRE_ERR_INVALID_ARG;
+    }
+    const size_t N = logits->shape[0];
+    const size_t C = logits->shape[1];
+    const size_t H = logits->shape[2];
+    const size_t W = logits->shape[3];
+    const size_t HW = H * W;
+    const float* ld = rcre_tensor_f32_data(logits);
+
+    if (C == 1) {
+        for (size_t i = 0; i < N * HW; ++i) {
+            float z = ld[i];
+            float p = (z >= 0.0f) ? (1.0f / (1.0f + expf(-z))) : (expf(z) / (1.0f + expf(z)));
+            out_mask[i] = (p >= binary_thresh) ? 1U : 0U;
+        }
+        return RCRE_OK;
+    }
+
+    for (size_t n = 0; n < N; ++n) {
+        const float* l_n = ld + n * C * HW;
+        size_t* m_n = out_mask + n * HW;
+        for (size_t px = 0; px < HW; ++px) {
+            size_t best_c = 0;
+            float best_v = l_n[px];
+            for (size_t c = 1; c < C; ++c) {
+                float v = l_n[c * HW + px];
+                if (v > best_v) {
+                    best_v = v;
+                    best_c = c;
+                }
+            }
+            m_n[px] = best_c;
+        }
+    }
+    return RCRE_OK;
+}
+
+RCRE_NODISCARD int rcre_metric_seg_eval(
+    const size_t* pred_masks, const size_t* target_masks,
+    size_t num_pixels, size_t num_classes, size_t ignore_index,
+    float* out_class_iou, float* out_class_dice,
+    RCRE_SegMetrics* out_summary) {
+    if (!pred_masks || !target_masks || num_classes == 0 || num_classes > 256) {
+        return RCRE_ERR_INVALID_ARG;
+    }
+    size_t tp[256] = {0};
+    size_t fp[256] = {0};
+    size_t fn[256] = {0};
+    size_t valid = 0;
+    size_t correct = 0;
+
+    for (size_t i = 0; i < num_pixels; ++i) {
+        size_t t = target_masks[i];
+        if (ignore_index != RCRE_NPOS && t == ignore_index) continue;
+        size_t p = pred_masks[i];
+        if (t >= num_classes || p >= num_classes) continue;
+        valid++;
+        if (p == t) {
+            tp[t]++;
+            correct++;
+        } else {
+            fp[p]++;
+            fn[t]++;
+        }
+    }
+
+    double iou_sum = 0.0;
+    double dice_sum = 0.0;
+    size_t active_classes = 0;
+    for (size_t c = 0; c < num_classes; ++c) {
+        size_t uni = tp[c] + fp[c] + fn[c];
+        size_t den_d = 2U * tp[c] + fp[c] + fn[c];
+        float iou = (uni > 0) ? ((float)tp[c] / (float)uni) : 1.0f;
+        float dice = (den_d > 0) ? ((float)(2U * tp[c]) / (float)den_d) : 1.0f;
+        if (out_class_iou)  out_class_iou[c] = iou;
+        if (out_class_dice) out_class_dice[c] = dice;
+        if (uni > 0) {
+            iou_sum += (double)iou;
+            dice_sum += (double)dice;
+            active_classes++;
+        }
+    }
+
+    if (out_summary) {
+        out_summary->mean_iou = (active_classes > 0) ? (float)(iou_sum / (double)active_classes) : 0.0f;
+        out_summary->mean_dice = (active_classes > 0) ? (float)(dice_sum / (double)active_classes) : 0.0f;
+        out_summary->pixel_acc = (valid > 0) ? ((float)correct / (float)valid) : 0.0f;
+        out_summary->valid_pixels = valid;
+    }
+    return RCRE_OK;
 }
 
 /* Scalar Autograd Losses */
@@ -46364,6 +54451,1981 @@ void rcre_vis_boxplot(
     rcre_vis_terminal_boxplot(&stats, label);
 }
 
+/* --- Source: unet.c --- */
+/**
+ * @file unet.c
+ * @brief General-Purpose Production U-Net Engine (ISO C23)
+ *
+ * Implements RCRE_UNet for semantic/medical segmentation and image restoration:
+ *   - Configurable depth [2..5], channels, Down/Up/Norm/Act modes
+ *   - Zero-grad low-memory ping-pong inference & overlap-tiled inference
+ *   - Full-tape & stage-level activation checkpointed training
+ *   - Multi-schema Hugging Face / PyTorch .safetensors loader (F32/F16/BF16)
+ *   - Standard ONNX Protobuf exporter (onnxruntime-compatible)
+ */
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <float.h>
+
+/* ========================================================================= */
+/* 1. Internal Helpers (all static names prefixed with unet_)                */
+/* ========================================================================= */
+
+static size_t unet_pick_groups(size_t channels, size_t requested) {
+    size_t g = (requested > 0) ? requested : 8U;
+    if (g > channels) g = channels;
+    while (g > 1U && (channels % g) != 0U) g--;
+    return g ? g : 1U;
+}
+
+static size_t unet_stage_channels(const RCRE_UNetConfig* cfg, size_t stage_idx) {
+    size_t c = cfg->base_channels << stage_idx;
+    if (cfg->max_channels > 0 && c > cfg->max_channels) c = cfg->max_channels;
+    return c;
+}
+
+static const char* unet_fmt_label(RCRE_Arena* arena, const char* fmt,
+                                  int idx, const char* suffix) {
+    char* buf = (char*)rcre_arena_alloc(arena, 64, 8);
+    if (!buf) return nullptr;
+    if (idx >= 0) {
+        snprintf(buf, 64, fmt, idx, suffix);
+    } else {
+        snprintf(buf, 64, fmt, suffix);
+    }
+    return buf;
+}
+
+static bool unet_validate_cfg(const RCRE_UNetConfig* cfg) {
+    if (!cfg) return false;
+    if (cfg->in_channels == 0 || cfg->out_channels == 0 || cfg->base_channels == 0) return false;
+    if (cfg->depth < 2U || cfg->depth > RCRE_UNET_MAX_DEPTH) return false;
+    if (cfg->global_residual && (cfg->in_channels != cfg->out_channels || !cfg->same_padding)) {
+        return false;
+    }
+    if (cfg->norm_mode == RCRE_UNET_NORM_GROUP) {
+        size_t req = (cfg->num_groups > 0) ? cfg->num_groups : unet_pick_groups(cfg->base_channels, 8U);
+        if ((cfg->base_channels % req) != 0U) return false;
+        for (size_t i = 0; i < cfg->depth; ++i) {
+            if ((unet_stage_channels(cfg, i) % req) != 0U) return false;
+        }
+        if ((unet_stage_channels(cfg, cfg->depth) % req) != 0U) return false;
+    }
+    return true;
+}
+
+static void unet_fill_stage_dims(const RCRE_UNetConfig* cfg, size_t stage_ch[RCRE_UNET_MAX_DEPTH], size_t* mid_ch) {
+    for (size_t i = 0; i < cfg->depth; ++i) {
+        stage_ch[i] = unet_stage_channels(cfg, i);
+    }
+    *mid_ch = unet_stage_channels(cfg, cfg->depth);
+}
+
+static bool unet_dconv_init(RCRE_Arena* arena, RCRE_UNetDoubleConv* b,
+                            const RCRE_UNetConfig* cfg, size_t in_ch, size_t out_ch,
+                            const char* fmt, int idx, uint64_t* rng) {
+    memset(b, 0, sizeof(*b));
+    b->in_ch = in_ch;
+    b->out_ch = out_ch;
+    b->num_groups = (cfg->norm_mode == RCRE_UNET_NORM_GROUP)
+                        ? unet_pick_groups(out_ch, cfg->num_groups ? cfg->num_groups : 8U)
+                        : 1U;
+
+    b->conv1_w = rcre_tensor_alloc_4d(arena, out_ch, in_ch, 3, 3);
+    b->conv1_b = rcre_tensor_alloc_1d(arena, out_ch);
+    b->conv2_w = rcre_tensor_alloc_4d(arena, out_ch, out_ch, 3, 3);
+    b->conv2_b = rcre_tensor_alloc_1d(arena, out_ch);
+    if (!b->conv1_w || !b->conv1_b || !b->conv2_w || !b->conv2_b) return false;
+
+    rcre_tensor_init_he(b->conv1_w, in_ch * 9U, rng);
+    rcre_tensor_init_he(b->conv2_w, out_ch * 9U, rng);
+    b->conv1_w->label = unet_fmt_label(arena, fmt, idx, "conv1.weight");
+    b->conv1_b->label = unet_fmt_label(arena, fmt, idx, "conv1.bias");
+    b->conv2_w->label = unet_fmt_label(arena, fmt, idx, "conv2.weight");
+    b->conv2_b->label = unet_fmt_label(arena, fmt, idx, "conv2.bias");
+
+    if (cfg->norm_mode == RCRE_UNET_NORM_GROUP || cfg->norm_mode == RCRE_UNET_NORM_BATCH_INFER) {
+        b->norm1_w = rcre_tensor_alloc_1d(arena, out_ch);
+        b->norm1_b = rcre_tensor_alloc_1d(arena, out_ch);
+        b->norm2_w = rcre_tensor_alloc_1d(arena, out_ch);
+        b->norm2_b = rcre_tensor_alloc_1d(arena, out_ch);
+        if (!b->norm1_w || !b->norm1_b || !b->norm2_w || !b->norm2_b) return false;
+        rcre_tensor_ones(b->norm1_w);
+        rcre_tensor_ones(b->norm2_w);
+        const char* pfx = (cfg->norm_mode == RCRE_UNET_NORM_GROUP) ? "gn" : "bn";
+        b->norm1_w->label = unet_fmt_label(arena, fmt, idx, (pfx[0] == 'g') ? "gn1.weight" : "bn1.weight");
+        b->norm1_b->label = unet_fmt_label(arena, fmt, idx, (pfx[0] == 'g') ? "gn1.bias"   : "bn1.bias");
+        b->norm2_w->label = unet_fmt_label(arena, fmt, idx, (pfx[0] == 'g') ? "gn2.weight" : "bn2.weight");
+        b->norm2_b->label = unet_fmt_label(arena, fmt, idx, (pfx[0] == 'g') ? "gn2.bias"   : "bn2.bias");
+
+        if (cfg->norm_mode == RCRE_UNET_NORM_BATCH_INFER) {
+            b->bn1_mean = rcre_tensor_alloc_1d(arena, out_ch);
+            b->bn1_var  = rcre_tensor_alloc_1d(arena, out_ch);
+            b->bn2_mean = rcre_tensor_alloc_1d(arena, out_ch);
+            b->bn2_var  = rcre_tensor_alloc_1d(arena, out_ch);
+            if (!b->bn1_mean || !b->bn1_var || !b->bn2_mean || !b->bn2_var) return false;
+            rcre_tensor_ones(b->bn1_var);
+            rcre_tensor_ones(b->bn2_var);
+            b->bn1_mean->label = unet_fmt_label(arena, fmt, idx, "bn1.running_mean");
+            b->bn1_var->label  = unet_fmt_label(arena, fmt, idx, "bn1.running_var");
+            b->bn2_mean->label = unet_fmt_label(arena, fmt, idx, "bn2.running_mean");
+            b->bn2_var->label  = unet_fmt_label(arena, fmt, idx, "bn2.running_var");
+        }
+    }
+
+    if (cfg->residual_blocks) {
+        b->skip_w = rcre_tensor_alloc_4d(arena, out_ch, in_ch, 1, 1);
+        b->skip_b = rcre_tensor_alloc_1d(arena, out_ch);
+        if (!b->skip_w || !b->skip_b) return false;
+        rcre_tensor_init_he(b->skip_w, in_ch, rng);
+        b->skip_w->label = unet_fmt_label(arena, fmt, idx, "skip.weight");
+        b->skip_b->label = unet_fmt_label(arena, fmt, idx, "skip.bias");
+    }
+    return true;
+}
+
+static size_t unet_dconv_collect(const RCRE_UNetDoubleConv* b, RCRE_Tensor** out, size_t pos, size_t max_p) {
+    RCRE_Tensor* list[10] = {
+        b->conv1_w, b->conv1_b, b->norm1_w, b->norm1_b,
+        b->conv2_w, b->conv2_b, b->norm2_w, b->norm2_b,
+        b->skip_w, b->skip_b
+    };
+    for (size_t i = 0; i < 10U; ++i) {
+        if (list[i] != nullptr && pos < max_p) out[pos++] = list[i];
+    }
+    return pos;
+}
+
+/* ========================================================================= */
+/* 2. Public Lifecycle & Workspace Sizing                                    */
+/* ========================================================================= */
+
+RCRE_UNetConfig rcre_unet_default_config(size_t in_channels, size_t out_channels) {
+    RCRE_UNetConfig c = {
+        .in_channels     = in_channels,
+        .out_channels    = out_channels,
+        .depth           = 4U,
+        .base_channels   = 32U,
+        .max_channels    = 512U,
+        .num_groups      = 8U,
+        .down_mode       = RCRE_UNET_DOWN_MAXPOOL,
+        .up_mode         = RCRE_UNET_UP_BILINEAR,
+        .norm_mode       = RCRE_UNET_NORM_GROUP,
+        .act_mode        = RCRE_UNET_ACT_SILU,
+        .leaky_slope     = 0.01f,
+        .residual_blocks = false,
+        .global_residual = false,
+        .same_padding    = true
+    };
+    return c;
+}
+
+static size_t unet_dconv_param_count(const RCRE_UNetConfig* cfg, size_t in_ch, size_t out_ch) {
+    size_t n = 4U; /* conv1 w/b, conv2 w/b */
+    if (cfg->norm_mode == RCRE_UNET_NORM_GROUP || cfg->norm_mode == RCRE_UNET_NORM_BATCH_INFER) n += 4U;
+    if (cfg->residual_blocks) n += 2U;
+    (void)in_ch; (void)out_ch;
+    return n;
+}
+
+static size_t unet_dconv_param_floats(const RCRE_UNetConfig* cfg, size_t in_ch, size_t out_ch) {
+    size_t f = out_ch * in_ch * 9U + out_ch + out_ch * out_ch * 9U + out_ch;
+    if (cfg->norm_mode == RCRE_UNET_NORM_GROUP) f += 4U * out_ch;
+    else if (cfg->norm_mode == RCRE_UNET_NORM_BATCH_INFER) f += 8U * out_ch;
+    if (cfg->residual_blocks) f += out_ch * in_ch + out_ch;
+    return f;
+}
+
+size_t rcre_unet_param_count(const RCRE_UNetConfig* cfg) {
+    if (!unet_validate_cfg(cfg)) return 0;
+    size_t total = 0;
+    size_t sch[RCRE_UNET_MAX_DEPTH] = {0}, mid_ch = 0;
+    unet_fill_stage_dims(cfg, sch, &mid_ch);
+
+    for (size_t i = 0; i < cfg->depth; ++i) {
+        size_t ic = (i == 0) ? cfg->in_channels : sch[i - 1];
+        total += unet_dconv_param_count(cfg, ic, sch[i]);
+        if (cfg->down_mode == RCRE_UNET_DOWN_STRIDED) total += 2U;
+    }
+    total += unet_dconv_param_count(cfg, sch[cfg->depth - 1], mid_ch);
+    for (size_t i = cfg->depth; i > 0; --i) {
+        size_t idx = i - 1U;
+        size_t prev_c = (i == cfg->depth) ? mid_ch : sch[idx + 1];
+        size_t concat_c = (cfg->up_mode == RCRE_UNET_UP_TRANSPOSE) ? (2U * sch[idx]) : (prev_c + sch[idx]);
+        if (cfg->up_mode == RCRE_UNET_UP_TRANSPOSE) total += 2U;
+        total += unet_dconv_param_count(cfg, concat_c, sch[idx]);
+    }
+    total += 2U; /* out_conv w/b */
+    return total;
+}
+
+size_t rcre_unet_workspace_bytes(
+    const RCRE_UNetConfig* cfg, size_t batch, size_t height, size_t width,
+    RCRE_UNetWorkspaceKind kind) {
+    if (!unet_validate_cfg(cfg) || batch == 0 || height == 0 || width == 0) return 0;
+    size_t sch[RCRE_UNET_MAX_DEPTH] = {0}, mid_ch = 0;
+    unet_fill_stage_dims(cfg, sch, &mid_ch);
+
+    if (kind == RCRE_UNET_WS_PARAMS) {
+        size_t floats = 0;
+        for (size_t i = 0; i < cfg->depth; ++i) {
+            size_t ic = (i == 0) ? cfg->in_channels : sch[i - 1];
+            floats += unet_dconv_param_floats(cfg, ic, sch[i]);
+            if (cfg->down_mode == RCRE_UNET_DOWN_STRIDED) floats += sch[i] * sch[i] * 9U + sch[i];
+        }
+        floats += unet_dconv_param_floats(cfg, sch[cfg->depth - 1], mid_ch);
+        for (size_t i = cfg->depth; i > 0; --i) {
+            size_t idx = i - 1U;
+            size_t prev_c = (i == cfg->depth) ? mid_ch : sch[idx + 1];
+            size_t concat_c = (cfg->up_mode == RCRE_UNET_UP_TRANSPOSE) ? (2U * sch[idx]) : (prev_c + sch[idx]);
+            if (cfg->up_mode == RCRE_UNET_UP_TRANSPOSE) floats += prev_c * sch[idx] * 4U + sch[idx];
+            floats += unet_dconv_param_floats(cfg, concat_c, sch[idx]);
+        }
+        floats += cfg->out_channels * sch[0] + cfg->out_channels;
+        /* data + grad + struct/label overhead + 64B alignment headroom */
+        return floats * 2U * sizeof(float) + 128U * 1024U;
+    }
+
+    size_t skip_bytes = 0;
+    size_t max_stage_act = 0;
+    size_t full_act_floats = batch * cfg->in_channels * height * width;
+    size_t h = height, w = width;
+
+    for (size_t i = 0; i < cfg->depth; ++i) {
+        size_t stage_fl = batch * sch[i] * h * w;
+        skip_bytes += stage_fl * sizeof(float);
+        /* Estimate 8 intermediate tensors inside a DoubleConv block */
+        size_t prev_c = (i + 1 < cfg->depth) ? sch[i + 1] : mid_ch;
+        size_t dec_in = ((cfg->up_mode == RCRE_UNET_UP_TRANSPOSE) ? 2U * sch[i] : (prev_c + sch[i])) * batch * h * w;
+        size_t est = (10U * stage_fl + dec_in) * sizeof(float);
+        if (est > max_stage_act) max_stage_act = est;
+        full_act_floats += 16U * stage_fl + (dec_in / sizeof(float));
+        h = (h + 1U) / 2U;
+        w = (w + 1U) / 2U;
+    }
+    full_act_floats += 10U * batch * mid_ch * h * w;
+    full_act_floats += batch * cfg->out_channels * height * width;
+
+    /* Strip-chunked im2col scratch headroom (max 64 rows * width * K) */
+    size_t max_c = mid_ch;
+    size_t strip_h = (height < 64U) ? height : 64U;
+    size_t im2col_bytes = (max_c * 9U) * (strip_h * width) * sizeof(float);
+    if (im2col_bytes > 64U * 1024U * 1024U) im2col_bytes = 64U * 1024U * 1024U;
+
+    if (kind == RCRE_UNET_WS_INFER) {
+        return skip_bytes + max_stage_act + im2col_bytes + 4U * 1024U * 1024U;
+    }
+    if (kind == RCRE_UNET_WS_TRAIN_CHECKPOINT) {
+        /* Boundaries (no grad) + 2x single largest stage tape (data+grad) + im2col */
+        return 3U * skip_bytes + 2U * max_stage_act + im2col_bytes + 8U * 1024U * 1024U;
+    }
+    /* TRAIN_FULL: data + grad for entire graph */
+    return 2U * full_act_floats * sizeof(float) + im2col_bytes + 8U * 1024U * 1024U;
+}
+
+RCRE_UNet* rcre_unet_create(RCRE_Arena* persistent_arena, RCRE_UNetConfig cfg, uint64_t* rng) {
+    if (!persistent_arena || !rng || !unet_validate_cfg(&cfg)) return nullptr;
+
+    if (cfg.num_groups == 0 && cfg.norm_mode == RCRE_UNET_NORM_GROUP) {
+        cfg.num_groups = unet_pick_groups(cfg.base_channels, 8U);
+    }
+    if (cfg.leaky_slope <= 0.0f) cfg.leaky_slope = 0.01f;
+
+    RCRE_UNet* m = (RCRE_UNet*)rcre_arena_alloc(persistent_arena, sizeof(RCRE_UNet), alignof(RCRE_UNet));
+    if (!m) return nullptr;
+    memset(m, 0, sizeof(*m));
+    m->cfg = cfg;
+    unet_fill_stage_dims(&cfg, m->stage_ch, &m->mid_ch);
+
+    for (size_t i = 0; i < cfg.depth; ++i) {
+        size_t ic = (i == 0) ? cfg.in_channels : m->stage_ch[i - 1];
+        if (!unet_dconv_init(persistent_arena, &m->enc[i], &cfg, ic, m->stage_ch[i],
+                             "unet.enc%d.%s", (int)i, rng)) {
+            return nullptr;
+        }
+        if (cfg.down_mode == RCRE_UNET_DOWN_STRIDED) {
+            m->down_w[i] = rcre_tensor_alloc_4d(persistent_arena, m->stage_ch[i], m->stage_ch[i], 3, 3);
+            m->down_b[i] = rcre_tensor_alloc_1d(persistent_arena, m->stage_ch[i]);
+            if (!m->down_w[i] || !m->down_b[i]) return nullptr;
+            rcre_tensor_init_he(m->down_w[i], m->stage_ch[i] * 9U, rng);
+            m->down_w[i]->label = unet_fmt_label(persistent_arena, "unet.down%d.%s", (int)i, "weight");
+            m->down_b[i]->label = unet_fmt_label(persistent_arena, "unet.down%d.%s", (int)i, "bias");
+        }
+    }
+
+    if (!unet_dconv_init(persistent_arena, &m->mid, &cfg,
+                         m->stage_ch[cfg.depth - 1], m->mid_ch,
+                         "unet.mid.%s", -1, rng)) {
+        return nullptr;
+    }
+
+    for (size_t i = cfg.depth; i > 0; --i) {
+        size_t idx = i - 1U;
+        size_t prev_c = (i == cfg.depth) ? m->mid_ch : m->stage_ch[idx + 1];
+        size_t concat_c = prev_c + m->stage_ch[idx];
+        if (cfg.up_mode == RCRE_UNET_UP_TRANSPOSE) {
+            /* PyTorch/ONNX ConvTranspose2d weight layout: [C_in, C_out, kH, kW] */
+            m->up_w[idx] = rcre_tensor_alloc_4d(persistent_arena, prev_c, m->stage_ch[idx], 2, 2);
+            m->up_b[idx] = rcre_tensor_alloc_1d(persistent_arena, m->stage_ch[idx]);
+            if (!m->up_w[idx] || !m->up_b[idx]) return nullptr;
+            rcre_tensor_init_he(m->up_w[idx], prev_c * 4U, rng);
+            m->up_w[idx]->label = unet_fmt_label(persistent_arena, "unet.up%d.%s", (int)idx, "weight");
+            m->up_b[idx]->label = unet_fmt_label(persistent_arena, "unet.up%d.%s", (int)idx, "bias");
+            concat_c = 2U * m->stage_ch[idx];
+        }
+        if (!unet_dconv_init(persistent_arena, &m->dec[idx], &cfg, concat_c, m->stage_ch[idx],
+                             "unet.dec%d.%s", (int)idx, rng)) {
+            return nullptr;
+        }
+    }
+
+    m->out_conv_w = rcre_tensor_alloc_4d(persistent_arena, cfg.out_channels, m->stage_ch[0], 1, 1);
+    m->out_conv_b = rcre_tensor_alloc_1d(persistent_arena, cfg.out_channels);
+    if (!m->out_conv_w || !m->out_conv_b) return nullptr;
+    rcre_tensor_init_he(m->out_conv_w, m->stage_ch[0], rng);
+    m->out_conv_w->label = "unet.out_conv.weight";
+    m->out_conv_b->label = "unet.out_conv.bias";
+    return m;
+}
+
+size_t rcre_unet_params(const RCRE_UNet* m, RCRE_Tensor** out_params, size_t max_params) {
+    if (!m || !out_params || max_params == 0) return 0;
+    size_t pos = 0;
+    for (size_t i = 0; i < m->cfg.depth; ++i) {
+        pos = unet_dconv_collect(&m->enc[i], out_params, pos, max_params);
+        if (m->down_w[i] && pos < max_params) out_params[pos++] = m->down_w[i];
+        if (m->down_b[i] && pos < max_params) out_params[pos++] = m->down_b[i];
+    }
+    pos = unet_dconv_collect(&m->mid, out_params, pos, max_params);
+    for (size_t i = m->cfg.depth; i > 0; --i) {
+        size_t idx = i - 1U;
+        if (m->up_w[idx] && pos < max_params) out_params[pos++] = m->up_w[idx];
+        if (m->up_b[idx] && pos < max_params) out_params[pos++] = m->up_b[idx];
+        pos = unet_dconv_collect(&m->dec[idx], out_params, pos, max_params);
+    }
+    if (m->out_conv_w && pos < max_params) out_params[pos++] = m->out_conv_w;
+    if (m->out_conv_b && pos < max_params) out_params[pos++] = m->out_conv_b;
+    return pos;
+}
+
+/* ========================================================================= */
+/* 3. Differentiable Autograd Forward Blocks                                 */
+/* ========================================================================= */
+
+static RCRE_Tensor* unet_ag_act(RCRE_TensorTape* tape, RCRE_Tensor* x, const RCRE_UNetConfig* cfg) {
+    if (!x) return nullptr;
+    switch (cfg->act_mode) {
+        case RCRE_UNET_ACT_SILU:       return rcre_autograd_silu(tape, x);
+        case RCRE_UNET_ACT_LEAKY_RELU: return rcre_autograd_leaky_relu(tape, x, cfg->leaky_slope);
+        default:                       return rcre_autograd_relu(tape, x);
+    }
+}
+
+static RCRE_Tensor* unet_ag_dconv(const RCRE_UNetDoubleConv* b, const RCRE_UNetConfig* cfg,
+                                  RCRE_TensorTape* tape, RCRE_Tensor* x) {
+    size_t pad = cfg->same_padding ? 1U : 0U;
+    RCRE_Tensor* h = rcre_autograd_conv2d(tape, x, b->conv1_w, 1, pad);
+    h = rcre_autograd_add_bias_4d(tape, h, b->conv1_b);
+    if (cfg->norm_mode == RCRE_UNET_NORM_GROUP) {
+        h = rcre_autograd_groupnorm(tape, h, b->norm1_w, b->norm1_b, b->num_groups, 1e-5f);
+    }
+    h = unet_ag_act(tape, h, cfg);
+
+    h = rcre_autograd_conv2d(tape, h, b->conv2_w, 1, pad);
+    h = rcre_autograd_add_bias_4d(tape, h, b->conv2_b);
+    if (cfg->norm_mode == RCRE_UNET_NORM_GROUP) {
+        h = rcre_autograd_groupnorm(tape, h, b->norm2_w, b->norm2_b, b->num_groups, 1e-5f);
+    }
+    if (cfg->residual_blocks && b->skip_w != nullptr) {
+        RCRE_Tensor* res = rcre_autograd_conv2d(tape, x, b->skip_w, 1, 0);
+        res = rcre_autograd_add_bias_4d(tape, res, b->skip_b);
+        if (!cfg->same_padding && res && h && (res->shape[2] != h->shape[2] || res->shape[3] != h->shape[3])) {
+            res = rcre_autograd_center_crop_4d(tape, res, h->shape[2], h->shape[3]);
+        }
+        h = rcre_autograd_add(tape, h, res);
+    }
+    return unet_ag_act(tape, h, cfg);
+}
+
+static RCRE_Tensor* unet_ag_down(const RCRE_UNet* m, size_t idx, RCRE_TensorTape* tape, RCRE_Tensor* x) {
+    if (m->cfg.down_mode == RCRE_UNET_DOWN_AVGPOOL) {
+        return rcre_autograd_avgpool2d(tape, x, 2, 2);
+    }
+    if (m->cfg.down_mode == RCRE_UNET_DOWN_STRIDED) {
+        RCRE_Tensor* d = rcre_autograd_conv2d(tape, x, m->down_w[idx], 2, 1);
+        return rcre_autograd_add_bias_4d(tape, d, m->down_b[idx]);
+    }
+    return rcre_autograd_maxpool2d(tape, x, 2, 2);
+}
+
+static RCRE_Tensor* unet_ag_dec_stage(const RCRE_UNet* m, size_t idx,
+                                      RCRE_TensorTape* tape, RCRE_Tensor* x, RCRE_Tensor* skip) {
+    RCRE_Tensor* up = nullptr;
+    if (m->cfg.up_mode == RCRE_UNET_UP_TRANSPOSE) {
+        up = rcre_autograd_conv_transpose2d(tape, x, m->up_w[idx], 2, 0, 0);
+        up = rcre_autograd_add_bias_4d(tape, up, m->up_b[idx]);
+    } else if (m->cfg.up_mode == RCRE_UNET_UP_NEAREST) {
+        up = rcre_autograd_upsample2d_nearest(tape, x, 2);
+    } else {
+        up = rcre_autograd_upsample2d_bilinear(tape, x, 2, 2, false);
+    }
+    if (!up || !skip) return nullptr;
+
+    /* Align spatial dimensions cleanly for odd resolutions & valid padding */
+    size_t uh = up->shape[2], uw = up->shape[3];
+    size_t sh = skip->shape[2], sw = skip->shape[3];
+    if (uh < sh || uw < sw) {
+        if (m->cfg.same_padding) {
+            size_t pb = sh - uh;
+            size_t pr = sw - uw;
+            up = rcre_autograd_pad_4d(tape, up, 0, pb, 0, pr, 0.0f);
+        } else {
+            size_t th = (sh < uh) ? sh : uh;
+            size_t tw = (sw < uw) ? sw : uw;
+            if (sh > th || sw > tw) skip = rcre_autograd_center_crop_4d(tape, skip, th, tw);
+            if (uh > th || uw > tw) up = rcre_autograd_center_crop_4d(tape, up, th, tw);
+        }
+    } else if (uh > sh || uw > sw) {
+        up = rcre_autograd_center_crop_4d(tape, up, sh, sw);
+    }
+
+    RCRE_Tensor* cat = rcre_autograd_concat_channels(tape, up, skip);
+    return unet_ag_dconv(&m->dec[idx], &m->cfg, tape, cat);
+}
+
+static RCRE_Tensor* unet_ag_head(const RCRE_UNet* m, RCRE_TensorTape* tape,
+                                 RCRE_Tensor* h, RCRE_Tensor* x_orig) {
+    RCRE_Tensor* y = rcre_autograd_conv2d(tape, h, m->out_conv_w, 1, 0);
+    y = rcre_autograd_add_bias_4d(tape, y, m->out_conv_b);
+    if (m->cfg.global_residual && x_orig) {
+        y = rcre_autograd_add(tape, y, x_orig);
+    }
+    return y;
+}
+
+RCRE_Tensor* rcre_unet_forward_ex(const RCRE_UNet* m, RCRE_TensorTape* tape,
+                                  RCRE_Tensor* x, const RCRE_UNetExecOpts* opts) {
+    if (!m || !tape || !x || x->ndim != 4 || x->shape[1] != m->cfg.in_channels) return nullptr;
+    if (m->cfg.norm_mode == RCRE_UNET_NORM_BATCH_INFER) return nullptr; /* inference-only mode */
+
+    RCRE_AutogradExecCtx prev = rcre_autograd_get_exec_ctx();
+    if (opts) {
+        RCRE_AutogradExecCtx cur = { opts->pool, opts->gpu_ctx, opts->gpu_min_ops };
+        rcre_autograd_set_exec_ctx(&cur);
+    }
+
+    RCRE_Tensor* skips[RCRE_UNET_MAX_DEPTH] = {0};
+    RCRE_Tensor* h = x;
+    for (size_t i = 0; i < m->cfg.depth; ++i) {
+        skips[i] = unet_ag_dconv(&m->enc[i], &m->cfg, tape, h);
+        if (!skips[i]) { rcre_autograd_set_exec_ctx(&prev); return nullptr; }
+        h = unet_ag_down(m, i, tape, skips[i]);
+        if (!h) { rcre_autograd_set_exec_ctx(&prev); return nullptr; }
+    }
+    h = unet_ag_dconv(&m->mid, &m->cfg, tape, h);
+    if (!h) { rcre_autograd_set_exec_ctx(&prev); return nullptr; }
+
+    for (size_t i = m->cfg.depth; i > 0; --i) {
+        h = unet_ag_dec_stage(m, i - 1U, tape, h, skips[i - 1U]);
+        if (!h) { rcre_autograd_set_exec_ctx(&prev); return nullptr; }
+    }
+    RCRE_Tensor* out = unet_ag_head(m, tape, h, x);
+    rcre_autograd_set_exec_ctx(&prev);
+    return out;
+}
+
+RCRE_Tensor* rcre_unet_forward(const RCRE_UNet* m, RCRE_TensorTape* tape, RCRE_Tensor* x) {
+    return rcre_unet_forward_ex(m, tape, x, nullptr);
+}
+
+/* ========================================================================= */
+/* 4. Zero-Grad Low-Memory Ping-Pong Inference (GEMM + Optional GPU Offload) */
+/* ========================================================================= */
+
+static RCRE_Tensor unet_inf_alloc_f32(RCRE_Arena* arena, size_t n, size_t c, size_t h, size_t w) {
+    size_t sh[4] = { n, c, h, w };
+    return rcre_tensor_create(sh, 4, RCRE_DTYPE_F32, RCRE_LAYOUT_CHW, arena);
+}
+
+static void unet_inf_gemm(const RCRE_UNetExecOpts* opts,
+                          size_t M, size_t N, size_t K,
+                          const float* A, const float* B, size_t ldb,
+                          float* C, size_t ldc) {
+    if (M == 0 || N == 0 || K == 0) return;
+    if (!rcre_hal.gemm_f32) rcre_hal_init();
+    uint64_t min_ops = (opts && opts->gpu_min_ops > 0) ? (uint64_t)opts->gpu_min_ops : 2000000ULL;
+    if (opts && opts->gpu_ctx && ldb == N && ldc == N &&
+        (uint64_t)M * (uint64_t)N * (uint64_t)K >= min_ops) {
+        if (rcre_gpu_gemm_f32_host(opts->gpu_ctx, M, N, K, 1.0f, A, K, B, ldb, 0.0f, C, ldc) == RCRE_OK) {
+            return;
+        }
+    }
+    if (opts && opts->pool) {
+        rcre_hal_gemm_f32_mt(opts->pool, M, N, K, 1.0f, A, K, B, ldb, 0.0f, C, ldc);
+    } else {
+        rcre_hal.gemm_f32(M, N, K, 1.0f, A, K, B, ldb, 0.0f, C, ldc);
+    }
+}
+
+static int unet_inf_conv2d(const RCRE_Tensor* x, const RCRE_Tensor* w, const RCRE_Tensor* b,
+                           size_t stride, size_t pad, RCRE_Arena* scratch,
+                           const RCRE_UNetExecOpts* opts, RCRE_Tensor* out) {
+    size_t N = x->shape[0], Ci = x->shape[1], H = x->shape[2], W = x->shape[3];
+    size_t Co = w->shape[0], kH = w->shape[2], kW = w->shape[3];
+    size_t Ho = (H + 2U * pad - kH) / stride + 1U;
+    size_t Wo = (W + 2U * pad - kW) / stride + 1U;
+    *out = unet_inf_alloc_f32(scratch, N, Co, Ho, Wo);
+    if (!out->data) return RCRE_ERR_OUT_OF_MEMORY;
+
+    const float* xd = (const float*)x->data;
+    const float* wd = (const float*)w->data;
+    const float* bd = (b && b->data) ? (const float*)b->data : nullptr;
+    float* od = (float*)out->data;
+    size_t HW = H * W, HWo = Ho * Wo;
+
+    if (kH == 1 && kW == 1 && stride == 1 && pad == 0) {
+        for (size_t n = 0; n < N; ++n) {
+            float* yn = od + n * Co * HW;
+            unet_inf_gemm(opts, Co, HW, Ci, wd, xd + n * Ci * HW, HW, yn, HW);
+            if (bd) {
+                for (size_t co = 0; co < Co; ++co) {
+                    float bv = bd[co];
+                    float* row = yn + co * HW;
+                    for (size_t i = 0; i < HW; ++i) row[i] += bv;
+                }
+            }
+        }
+        return RCRE_OK;
+    }
+
+    size_t K = Ci * kH * kW;
+    bool want_gpu = (opts && opts->gpu_ctx != nullptr);
+    size_t chunk_h = (want_gpu || Ho <= 64U) ? Ho : 64U;
+    size_t budget = (scratch->capacity > scratch->offset + 4096U)
+                        ? (scratch->capacity - scratch->offset - 4096U) / 2U : 0U;
+    while (chunk_h >= 1U) {
+        size_t need = K * (chunk_h * Wo) * sizeof(float) + 64U;
+        if (want_gpu && chunk_h < Ho) need += Co * (chunk_h * Wo) * sizeof(float) + 64U;
+        if (need <= budget) break;
+        if (chunk_h == 1U) { chunk_h = 0; break; }
+        chunk_h = (chunk_h + 1U) / 2U;
+    }
+    if (chunk_h == 0) {
+        RCRE_Conv2DParams p = { stride, stride, pad, pad };
+        return rcre_nn_conv2d(x, w, b, &p, out, scratch);
+    }
+
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    float* col = (float*)rcre_arena_alloc(scratch, K * chunk_h * Wo * sizeof(float), 64);
+    float* y_pack = (want_gpu && chunk_h < Ho)
+                        ? (float*)rcre_arena_alloc(scratch, Co * chunk_h * Wo * sizeof(float), 64)
+                        : nullptr;
+    if (!col || (want_gpu && chunk_h < Ho && !y_pack)) {
+        rcre_arena_temp_end(tmp);
+        RCRE_Conv2DParams p = { stride, stride, pad, pad };
+        return rcre_nn_conv2d(x, w, b, &p, out, scratch);
+    }
+
+    for (size_t n = 0; n < N; ++n) {
+        const float* xn = xd + n * Ci * HW;
+        float* yn = od + n * Co * HWo;
+        for (size_t y0 = 0; y0 < Ho; y0 += chunk_h) {
+            size_t bh = (y0 + chunk_h <= Ho) ? chunk_h : (Ho - y0);
+            size_t P = bh * Wo;
+            for (size_t ci = 0; ci < Ci; ++ci) {
+                const float* xc = xn + ci * HW;
+                for (size_t kh = 0; kh < kH; ++kh) {
+                    for (size_t kw = 0; kw < kW; ++kw) {
+                        float* dst_row = col + ((ci * kH + kh) * kW + kw) * P;
+                        for (size_t dy = 0; dy < bh; ++dy) {
+                            ptrdiff_t hi = (ptrdiff_t)((y0 + dy) * stride + kh) - (ptrdiff_t)pad;
+                            float* dl = dst_row + dy * Wo;
+                            if (hi < 0 || hi >= (ptrdiff_t)H) {
+                                memset(dl, 0, Wo * sizeof(float));
+                                continue;
+                            }
+                            const float* xr = xc + (size_t)hi * W;
+                            if (stride == 1 && pad == 1 && kW == 3 && W == Wo) {
+                                if (kw == 0) {
+                                    dl[0] = 0.0f;
+                                    if (W > 1) memcpy(dl + 1, xr, (W - 1) * sizeof(float));
+                                } else if (kw == 1) {
+                                    memcpy(dl, xr, W * sizeof(float));
+                                } else {
+                                    if (W > 1) memcpy(dl, xr + 1, (W - 1) * sizeof(float));
+                                    dl[W - 1] = 0.0f;
+                                }
+                            } else {
+                                for (size_t wo = 0; wo < Wo; ++wo) {
+                                    ptrdiff_t wi = (ptrdiff_t)(wo * stride + kw) - (ptrdiff_t)pad;
+                                    dl[wo] = (wi >= 0 && wi < (ptrdiff_t)W) ? xr[(size_t)wi] : 0.0f;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (bh < Ho && y_pack != nullptr) {
+                unet_inf_gemm(opts, Co, P, K, wd, col, P, y_pack, P);
+                for (size_t co = 0; co < Co; ++co) {
+                    float* dst = yn + co * HWo + y0 * Wo;
+                    const float* src = y_pack + co * P;
+                    float bv = bd ? bd[co] : 0.0f;
+                    for (size_t i = 0; i < P; ++i) dst[i] = src[i] + bv;
+                }
+            } else {
+                unet_inf_gemm(opts, Co, P, K, wd, col, P, yn + y0 * Wo, HWo);
+                if (bd) {
+                    for (size_t co = 0; co < Co; ++co) {
+                        float bv = bd[co];
+                        float* row = yn + co * HWo + y0 * Wo;
+                        for (size_t i = 0; i < P; ++i) row[i] += bv;
+                    }
+                }
+            }
+        }
+    }
+    rcre_arena_temp_end(tmp);
+    return RCRE_OK;
+}
+
+static void unet_inf_norm_inplace(RCRE_Tensor* t, const RCRE_UNetConfig* cfg,
+                                  const RCRE_Tensor* gamma, const RCRE_Tensor* beta,
+                                  const RCRE_Tensor* bn_mean, const RCRE_Tensor* bn_var,
+                                  size_t num_groups) {
+    if (cfg->norm_mode == RCRE_UNET_NORM_NONE) return;
+    size_t N = t->shape[0], C = t->shape[1], HW = t->shape[2] * t->shape[3];
+    float* d = (float*)t->data;
+    const float* gd = (const float*)gamma->data;
+    const float* bd = (const float*)beta->data;
+    const float eps = 1e-5f;
+
+    if (cfg->norm_mode == RCRE_UNET_NORM_BATCH_INFER) {
+        const float* md = (const float*)bn_mean->data;
+        const float* vd = (const float*)bn_var->data;
+        for (size_t n = 0; n < N; ++n) {
+            for (size_t c = 0; c < C; ++c) {
+                float a = gd[c] / sqrtf(vd[c] + eps);
+                float b = bd[c] - md[c] * a;
+                float* ch = d + (n * C + c) * HW;
+                for (size_t i = 0; i < HW; ++i) ch[i] = ch[i] * a + b;
+            }
+        }
+        return;
+    }
+
+    size_t G = num_groups;
+    size_t cpg = C / G;
+    size_t gsize = cpg * HW;
+    for (size_t n = 0; n < N; ++n) {
+        for (size_t g = 0; g < G; ++g) {
+            float* xg = d + (n * G + g) * gsize;
+            float mean = 0.0f;
+            for (size_t i = 0; i < gsize; ++i) mean += xg[i];
+            mean /= (float)gsize;
+            float var = 0.0f;
+            for (size_t i = 0; i < gsize; ++i) {
+                float diff = xg[i] - mean;
+                var += diff * diff;
+            }
+            var /= (float)gsize;
+            float inv_std = 1.0f / sqrtf(var + eps);
+            for (size_t c = 0; c < cpg; ++c) {
+                float gv = gd[g * cpg + c];
+                float bv = bd[g * cpg + c];
+                float* ch = xg + c * HW;
+                for (size_t i = 0; i < HW; ++i) ch[i] = ((ch[i] - mean) * inv_std) * gv + bv;
+            }
+        }
+    }
+}
+
+static void unet_inf_act_inplace(RCRE_Tensor* t, const RCRE_UNetConfig* cfg) {
+    float* d = (float*)t->data;
+    size_t n = t->numel;
+    if (cfg->act_mode == RCRE_UNET_ACT_SILU) {
+        for (size_t i = 0; i < n; ++i) {
+            float v = d[i];
+            float s = (v >= 0.0f) ? (1.0f / (1.0f + expf(-v))) : (expf(v) / (1.0f + expf(v)));
+            d[i] = v * s;
+        }
+    } else if (cfg->act_mode == RCRE_UNET_ACT_LEAKY_RELU) {
+        float a = cfg->leaky_slope;
+        for (size_t i = 0; i < n; ++i) {
+            if (d[i] < 0.0f) d[i] *= a;
+        }
+    } else {
+        for (size_t i = 0; i < n; ++i) {
+            if (d[i] < 0.0f) d[i] = 0.0f;
+        }
+    }
+}
+
+static RCRE_Tensor unet_inf_copy_to_arena(const RCRE_Tensor* src, RCRE_Arena* arena) {
+    RCRE_Tensor dst = rcre_tensor_create(src->shape, src->ndim, RCRE_DTYPE_F32, RCRE_LAYOUT_CHW, arena);
+    if (dst.data && src->data) memcpy(dst.data, src->data, src->numel * sizeof(float));
+    return dst;
+}
+
+static void unet_compact_output(RCRE_Arena* arena, RCRE_ArenaTemp tmp, RCRE_Tensor* out) {
+    size_t nbytes = out->numel * sizeof(float);
+    size_t aligned = (tmp.saved_offset + 63U) & ~((size_t)63U);
+    uint8_t* dst = arena->buffer + aligned;
+    if (out->data != dst && nbytes > 0) {
+        memmove(dst, out->data, nbytes);
+        out->data = dst;
+    }
+    arena->offset = aligned + nbytes;
+}
+
+static int unet_inf_dconv(const RCRE_UNetDoubleConv* b, const RCRE_UNetConfig* cfg,
+                          const RCRE_Tensor* x, RCRE_Arena* out_arena,
+                          RCRE_Arena* scratch, const RCRE_UNetExecOpts* opts,
+                          RCRE_Tensor* out) {
+    size_t pad = cfg->same_padding ? 1U : 0U;
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    RCRE_Tensor h1 = {0}, h2 = {0}, res = {0};
+
+    int rc = unet_inf_conv2d(x, b->conv1_w, b->conv1_b, 1, pad, scratch, opts, &h1);
+    if (rc != RCRE_OK) { rcre_arena_temp_end(tmp); return rc; }
+    unet_inf_norm_inplace(&h1, cfg, b->norm1_w, b->norm1_b, b->bn1_mean, b->bn1_var, b->num_groups);
+    unet_inf_act_inplace(&h1, cfg);
+
+    rc = unet_inf_conv2d(&h1, b->conv2_w, b->conv2_b, 1, pad, scratch, opts, &h2);
+    if (rc != RCRE_OK) { rcre_arena_temp_end(tmp); return rc; }
+    unet_inf_norm_inplace(&h2, cfg, b->norm2_w, b->norm2_b, b->bn2_mean, b->bn2_var, b->num_groups);
+
+    if (cfg->residual_blocks && b->skip_w != nullptr) {
+        rc = unet_inf_conv2d(x, b->skip_w, b->skip_b, 1, 0, scratch, opts, &res);
+        if (rc != RCRE_OK) { rcre_arena_temp_end(tmp); return rc; }
+        size_t N = h2.shape[0], C = h2.shape[1], H = h2.shape[2], W = h2.shape[3];
+        size_t rH = res.shape[2], rW = res.shape[3];
+        size_t yo = (rH - H) / 2U, xo = (rW - W) / 2U;
+        float* h2d = (float*)h2.data;
+        const float* rd = (const float*)res.data;
+        for (size_t nc = 0; nc < N * C; ++nc) {
+            for (size_t y = 0; y < H; ++y) {
+                float* dr = h2d + nc * H * W + y * W;
+                const float* sr = rd + nc * rH * rW + (y + yo) * rW + xo;
+                for (size_t j = 0; j < W; ++j) dr[j] += sr[j];
+            }
+        }
+    }
+    unet_inf_act_inplace(&h2, cfg);
+
+    if (out_arena == scratch) {
+        *out = h2;
+        unet_compact_output(scratch, tmp, out);
+    } else {
+        *out = unet_inf_copy_to_arena(&h2, out_arena);
+        rcre_arena_temp_end(tmp);
+        if (!out->data) return RCRE_ERR_OUT_OF_MEMORY;
+    }
+    return RCRE_OK;
+}
+
+static int unet_inf_down(const RCRE_UNet* m, size_t idx, const RCRE_Tensor* x,
+                         RCRE_Arena* out_arena, const RCRE_UNetExecOpts* opts, RCRE_Tensor* out) {
+    if (m->cfg.down_mode == RCRE_UNET_DOWN_STRIDED) {
+        return unet_inf_conv2d(x, m->down_w[idx], m->down_b[idx], 2, 1, out_arena, opts, out);
+    }
+    size_t N = x->shape[0], C = x->shape[1], H = x->shape[2], W = x->shape[3];
+    if (H < 2 || W < 2) return RCRE_ERR_SHAPE_MISMATCH;
+    size_t Ho = H / 2U, Wo = W / 2U;
+    *out = unet_inf_alloc_f32(out_arena, N, C, Ho, Wo);
+    if (!out->data) return RCRE_ERR_OUT_OF_MEMORY;
+    const float* xd = (const float*)x->data;
+    float* od = (float*)out->data;
+    bool is_max = (m->cfg.down_mode == RCRE_UNET_DOWN_MAXPOOL);
+    for (size_t nc = 0; nc < N * C; ++nc) {
+        const float* xch = xd + nc * H * W;
+        float* och = od + nc * Ho * Wo;
+        for (size_t ho = 0; ho < Ho; ++ho) {
+            for (size_t wo = 0; wo < Wo; ++wo) {
+                float a = xch[(ho * 2U) * W + (wo * 2U)];
+                float b = xch[(ho * 2U) * W + (wo * 2U + 1U)];
+                float c = xch[(ho * 2U + 1U) * W + (wo * 2U)];
+                float d = xch[(ho * 2U + 1U) * W + (wo * 2U + 1U)];
+                if (is_max) {
+                    float m1 = (a > b) ? a : b;
+                    float m2 = (c > d) ? c : d;
+                    och[ho * Wo + wo] = (m1 > m2) ? m1 : m2;
+                } else {
+                    och[ho * Wo + wo] = 0.25f * (a + b + c + d);
+                }
+            }
+        }
+    }
+    return RCRE_OK;
+}
+
+static int unet_inf_dec_stage(const RCRE_UNet* m, size_t idx,
+                              const RCRE_Tensor* x, const RCRE_Tensor* skip,
+                              RCRE_Arena* out_arena, RCRE_Arena* scratch,
+                              const RCRE_UNetExecOpts* opts, RCRE_Tensor* out) {
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    RCRE_Tensor up = {0};
+    size_t N = x->shape[0], Cx = x->shape[1], H = x->shape[2], W = x->shape[3];
+
+    if (m->cfg.up_mode == RCRE_UNET_UP_TRANSPOSE) {
+        size_t Co = m->up_w[idx]->shape[1];
+        size_t Ho = H * 2U, Wo = W * 2U;
+        up = unet_inf_alloc_f32(scratch, N, Co, Ho, Wo);
+        if (!up.data) { rcre_arena_temp_end(tmp); return RCRE_ERR_OUT_OF_MEMORY; }
+        const float* xd = (const float*)x->data;
+        const float* wd = (const float*)m->up_w[idx]->data;
+        const float* bd = (const float*)m->up_b[idx]->data;
+        float* od = (float*)up.data;
+        memset(od, 0, up.numel * sizeof(float));
+        for (size_t n = 0; n < N; ++n) {
+            for (size_t ci = 0; ci < Cx; ++ci) {
+                for (size_t hi = 0; hi < H; ++hi) {
+                    for (size_t wi = 0; wi < W; ++wi) {
+                        float xv = xd[((n * Cx + ci) * H + hi) * W + wi];
+                        for (size_t co = 0; co < Co; ++co) {
+                            const float* wf = wd + (ci * Co + co) * 4U;
+                            float* oc = od + (n * Co + co) * Ho * Wo;
+                            oc[(hi * 2U) * Wo + (wi * 2U)]         += xv * wf[0];
+                            oc[(hi * 2U) * Wo + (wi * 2U + 1U)]    += xv * wf[1];
+                            oc[(hi * 2U + 1U) * Wo + (wi * 2U)]    += xv * wf[2];
+                            oc[(hi * 2U + 1U) * Wo + (wi * 2U + 1U)] += xv * wf[3];
+                        }
+                    }
+                }
+            }
+            for (size_t co = 0; co < Co; ++co) {
+                float bv = bd[co];
+                float* oc = od + (n * Co + co) * Ho * Wo;
+                for (size_t i = 0; i < Ho * Wo; ++i) oc[i] += bv;
+            }
+        }
+    } else if (m->cfg.up_mode == RCRE_UNET_UP_NEAREST) {
+        size_t Ho = H * 2U, Wo = W * 2U;
+        up = unet_inf_alloc_f32(scratch, N, Cx, Ho, Wo);
+        if (!up.data) { rcre_arena_temp_end(tmp); return RCRE_ERR_OUT_OF_MEMORY; }
+        const float* xd = (const float*)x->data;
+        float* od = (float*)up.data;
+        for (size_t nc = 0; nc < N * Cx; ++nc) {
+            const float* xc = xd + nc * H * W;
+            float* oc = od + nc * Ho * Wo;
+            for (size_t y = 0; y < H; ++y) {
+                for (size_t j = 0; j < W; ++j) {
+                    float v = xc[y * W + j];
+                    oc[(y * 2U) * Wo + (j * 2U)]         = v;
+                    oc[(y * 2U) * Wo + (j * 2U + 1U)]    = v;
+                    oc[(y * 2U + 1U) * Wo + (j * 2U)]    = v;
+                    oc[(y * 2U + 1U) * Wo + (j * 2U + 1U)] = v;
+                }
+            }
+        }
+    } else {
+        size_t Ho = H * 2U, Wo = W * 2U;
+        up = unet_inf_alloc_f32(scratch, N, Cx, Ho, Wo);
+        if (!up.data) { rcre_arena_temp_end(tmp); return RCRE_ERR_OUT_OF_MEMORY; }
+        const float* xd = (const float*)x->data;
+        float* od = (float*)up.data;
+        for (size_t ho = 0; ho < Ho; ++ho) {
+            float sy = ((float)ho + 0.5f) * ((float)H / (float)Ho) - 0.5f;
+            if (sy < 0.0f) sy = 0.0f;
+            if (sy > (float)(H - 1U)) sy = (float)(H - 1U);
+            size_t y0 = (size_t)floorf(sy), y1 = (y0 + 1U < H) ? (y0 + 1U) : y0;
+            float wy = sy - (float)y0;
+            for (size_t wo = 0; wo < Wo; ++wo) {
+                float sx = ((float)wo + 0.5f) * ((float)W / (float)Wo) - 0.5f;
+                if (sx < 0.0f) sx = 0.0f;
+                if (sx > (float)(W - 1U)) sx = (float)(W - 1U);
+                size_t x0 = (size_t)floorf(sx), x1 = (x0 + 1U < W) ? (x0 + 1U) : x0;
+                float wx = sx - (float)x0;
+                float w00 = (1.0f - wy) * (1.0f - wx), w01 = (1.0f - wy) * wx;
+                float w10 = wy * (1.0f - wx), w11 = wy * wx;
+                for (size_t nc = 0; nc < N * Cx; ++nc) {
+                    const float* xc = xd + nc * H * W;
+                    od[nc * Ho * Wo + ho * Wo + wo] =
+                        xc[y0 * W + x0] * w00 + xc[y0 * W + x1] * w01 +
+                        xc[y1 * W + x0] * w10 + xc[y1 * W + x1] * w11;
+                }
+            }
+        }
+    }
+
+    size_t Cu = up.shape[1], Hu = up.shape[2], Wu = up.shape[3];
+    size_t Cs = skip->shape[1], Hs = skip->shape[2], Ws = skip->shape[3];
+    size_t Hc = m->cfg.same_padding ? Hs : (Hu < Hs ? Hu : Hs);
+    size_t Wc = m->cfg.same_padding ? Ws : (Wu < Ws ? Wu : Ws);
+
+    RCRE_Tensor cat = unet_inf_alloc_f32(scratch, N, Cu + Cs, Hc, Wc);
+    if (!cat.data) { rcre_arena_temp_end(tmp); return RCRE_ERR_OUT_OF_MEMORY; }
+    const float* ud = (const float*)up.data;
+    const float* sd = (const float*)skip->data;
+    float* cd = (float*)cat.data;
+    size_t u_yo = (Hu > Hc) ? ((Hu - Hc) / 2U) : 0U;
+    size_t u_xo = (Wu > Wc) ? ((Wu - Wc) / 2U) : 0U;
+    size_t u_cp_h = (Hu < Hc) ? Hu : Hc;
+    size_t u_cp_w = (Wu < Wc) ? Wu : Wc;
+    if (u_cp_h < Hc || u_cp_w < Wc) memset(cd, 0, cat.numel * sizeof(float));
+    size_t s_yo = (Hs > Hc) ? ((Hs - Hc) / 2U) : 0U;
+    size_t s_xo = (Ws > Wc) ? ((Ws - Wc) / 2U) : 0U;
+
+    for (size_t n = 0; n < N; ++n) {
+        for (size_t c = 0; c < Cu; ++c) {
+            for (size_t y = 0; y < u_cp_h; ++y) {
+                memcpy(cd + ((n * (Cu + Cs) + c) * Hc + y) * Wc,
+                       ud + ((n * Cu + c) * Hu + (y + u_yo)) * Wu + u_xo,
+                       u_cp_w * sizeof(float));
+            }
+        }
+        for (size_t c = 0; c < Cs; ++c) {
+            for (size_t y = 0; y < Hc; ++y) {
+                memcpy(cd + ((n * (Cu + Cs) + (Cu + c)) * Hc + y) * Wc,
+                       sd + ((n * Cs + c) * Hs + (y + s_yo)) * Ws + s_xo,
+                       Wc * sizeof(float));
+            }
+        }
+    }
+
+    int rc = unet_inf_dconv(&m->dec[idx], &m->cfg, &cat, out_arena, scratch, opts, out);
+    if (rc == RCRE_OK && out_arena == scratch) {
+        unet_compact_output(scratch, tmp, out);
+    } else if (out_arena != scratch) {
+        rcre_arena_temp_end(tmp);
+    }
+    return rc;
+}
+
+static int unet_inf_head(const RCRE_UNet* m, const RCRE_Tensor* h, const RCRE_Tensor* x_orig,
+                         RCRE_Arena* scratch, const RCRE_UNetExecOpts* opts, RCRE_Tensor* out) {
+    int rc = unet_inf_conv2d(h, m->out_conv_w, m->out_conv_b, 1, 0, scratch, opts, out);
+    if (rc != RCRE_OK) return rc;
+    if (m->cfg.global_residual && x_orig) {
+        float* od = (float*)out->data;
+        const float* xd = (const float*)x_orig->data;
+        for (size_t i = 0; i < out->numel; ++i) od[i] += xd[i];
+    }
+    return RCRE_OK;
+}
+
+int rcre_unet_infer_ex(const RCRE_UNet* m, RCRE_Arena* scratch,
+                       const RCRE_Tensor* x, RCRE_Tensor* out,
+                       const RCRE_UNetExecOpts* opts) {
+    if (!m || !scratch || !x || !x->data || !out || x->ndim != 4 ||
+        x->shape[1] != m->cfg.in_channels) {
+        return RCRE_ERR_INVALID_ARG;
+    }
+
+    RCRE_ArenaTemp outer = rcre_arena_temp_begin(scratch);
+    RCRE_Tensor skips[RCRE_UNET_MAX_DEPTH] = {0};
+    RCRE_Tensor cur = *x;
+
+    for (size_t i = 0; i < m->cfg.depth; ++i) {
+        int rc = unet_inf_dconv(&m->enc[i], &m->cfg, &cur, scratch, scratch, opts, &skips[i]);
+        if (rc != RCRE_OK) { rcre_arena_temp_end(outer); return rc; }
+        rc = unet_inf_down(m, i, &skips[i], scratch, opts, &cur);
+        if (rc != RCRE_OK) { rcre_arena_temp_end(outer); return rc; }
+    }
+
+    RCRE_Tensor mid_out = {0};
+    int rc = unet_inf_dconv(&m->mid, &m->cfg, &cur, scratch, scratch, opts, &mid_out);
+    if (rc != RCRE_OK) { rcre_arena_temp_end(outer); return rc; }
+
+    cur = mid_out;
+    for (size_t i = m->cfg.depth; i > 0; --i) {
+        RCRE_Tensor next = {0};
+        rc = unet_inf_dec_stage(m, i - 1U, &cur, &skips[i - 1U], scratch, scratch, opts, &next);
+        if (rc != RCRE_OK) { rcre_arena_temp_end(outer); return rc; }
+        cur = next;
+    }
+
+    RCRE_Tensor y = {0};
+    rc = unet_inf_head(m, &cur, x, scratch, opts, &y);
+    if (rc != RCRE_OK) { rcre_arena_temp_end(outer); return rc; }
+
+    if (out->data != nullptr) {
+        if (out->numel != y.numel) { rcre_arena_temp_end(outer); return RCRE_ERR_SHAPE_MISMATCH; }
+        memcpy(out->data, y.data, y.numel * sizeof(float));
+        rcre_arena_temp_end(outer);
+    } else {
+        /* Copy out to front of outer region by keeping allocation */
+        *out = y;
+    }
+    return RCRE_OK;
+}
+
+int rcre_unet_infer(const RCRE_UNet* m, RCRE_Arena* scratch,
+                    const RCRE_Tensor* x, RCRE_Tensor* out) {
+    return rcre_unet_infer_ex(m, scratch, x, out, nullptr);
+}
+
+int rcre_unet_infer_tiled(const RCRE_UNet* m, RCRE_Arena* scratch,
+                          const RCRE_Tensor* x, RCRE_Tensor* out,
+                          size_t tile_size, size_t overlap,
+                          const RCRE_UNetExecOpts* opts) {
+    if (!m || !scratch || !x || !x->data || !out || !out->data ||
+        x->ndim != 4 || out->ndim != 4 || x->shape[1] != m->cfg.in_channels ||
+        out->shape[1] != m->cfg.out_channels || x->shape[0] != out->shape[0] ||
+        !m->cfg.same_padding) {
+        return RCRE_ERR_INVALID_ARG;
+    }
+    if (tile_size == 0) tile_size = 256U;
+    if (overlap * 2U >= tile_size) overlap = tile_size / 4U;
+
+    size_t N = x->shape[0], Ci = x->shape[1], Co = out->shape[1];
+    size_t H = x->shape[2], W = x->shape[3];
+    if (H <= tile_size && W <= tile_size) {
+        return rcre_unet_infer_ex(m, scratch, x, out, opts);
+    }
+
+    RCRE_ArenaTemp outer = rcre_arena_temp_begin(scratch);
+    float* wsum = (float*)rcre_arena_alloc(scratch, H * W * sizeof(float), 64);
+    if (!wsum) { rcre_arena_temp_end(outer); return RCRE_ERR_OUT_OF_MEMORY; }
+    memset(wsum, 0, H * W * sizeof(float));
+    memset(out->data, 0, out->numel * sizeof(float));
+
+    size_t stride = tile_size - overlap;
+    size_t tw = (W < tile_size) ? W : tile_size;
+    size_t th = (H < tile_size) ? H : tile_size;
+    RCRE_Tensor tile_in = unet_inf_alloc_f32(scratch, 1, Ci, th, tw);
+    RCRE_Tensor tile_out = unet_inf_alloc_f32(scratch, 1, Co, th, tw);
+    if (!tile_in.data || !tile_out.data) { rcre_arena_temp_end(outer); return RCRE_ERR_OUT_OF_MEMORY; }
+
+    float* tin = (float*)tile_in.data;
+    float* tout = (float*)tile_out.data;
+    const float* xd = (const float*)x->data;
+    float* od = (float*)out->data;
+
+    for (size_t n = 0; n < N; ++n) {
+        memset(wsum, 0, H * W * sizeof(float));
+        for (size_t y0 = 0; y0 < H; y0 += stride) {
+            size_t ys = y0;
+            if (ys + th > H) ys = H - th;
+            for (size_t x0 = 0; x0 < W; x0 += stride) {
+                size_t xs = x0;
+                if (xs + tw > W) xs = W - tw;
+
+                for (size_t c = 0; c < Ci; ++c) {
+                    for (size_t ty = 0; ty < th; ++ty) {
+                        memcpy(tin + (c * th + ty) * tw,
+                               xd + ((n * Ci + c) * H + (ys + ty)) * W + xs,
+                               tw * sizeof(float));
+                    }
+                }
+                RCRE_ArenaTemp ttmp = rcre_arena_temp_begin(scratch);
+                int rc = rcre_unet_infer_ex(m, scratch, &tile_in, &tile_out, opts);
+                rcre_arena_temp_end(ttmp);
+                if (rc != RCRE_OK) { rcre_arena_temp_end(outer); return rc; }
+
+                for (size_t ty = 0; ty < th; ++ty) {
+                    float wy = 1.0f;
+                    if (overlap > 0 && H > th) {
+                        if (ys > 0 && ty < overlap) wy = 0.5f - 0.5f * cosf(3.14159265f * ((float)ty + 0.5f) / (float)overlap);
+                        else if (ys + th < H && th - 1U - ty < overlap) wy = 0.5f - 0.5f * cosf(3.14159265f * ((float)(th - 1U - ty) + 0.5f) / (float)overlap);
+                    }
+                    for (size_t tx = 0; tx < tw; ++tx) {
+                        float wx = 1.0f;
+                        if (overlap > 0 && W > tw) {
+                            if (xs > 0 && tx < overlap) wx = 0.5f - 0.5f * cosf(3.14159265f * ((float)tx + 0.5f) / (float)overlap);
+                            else if (xs + tw < W && tw - 1U - tx < overlap) wx = 0.5f - 0.5f * cosf(3.14159265f * ((float)(tw - 1U - tx) + 0.5f) / (float)overlap);
+                        }
+                        float wt = wy * wx;
+                        size_t pos = (ys + ty) * W + (xs + tx);
+                        wsum[pos] += wt;
+                        for (size_t c = 0; c < Co; ++c) {
+                            od[(n * Co + c) * H * W + pos] += tout[(c * th + ty) * tw + tx] * wt;
+                        }
+                    }
+                }
+                if (xs + tw >= W) break;
+            }
+            if (ys + th >= H) break;
+        }
+        for (size_t pos = 0; pos < H * W; ++pos) {
+            float inv = (wsum[pos] > 1e-8f) ? (1.0f / wsum[pos]) : 0.0f;
+            for (size_t c = 0; c < Co; ++c) {
+                od[(n * Co + c) * H * W + pos] *= inv;
+            }
+        }
+    }
+    rcre_arena_temp_end(outer);
+    return RCRE_OK;
+}
+
+/* ========================================================================= */
+/* 5. Training Steps (Full-Tape & Stage-Level Activation Checkpointing)      */
+/* ========================================================================= */
+
+static float unet_eval_loss(const RCRE_Tensor* logits,
+                            const RCRE_Tensor* target_tensor,
+                            const size_t* target_masks,
+                            const RCRE_UNetLossOpts* opts,
+                            RCRE_Tensor* grad_out) {
+    float dw = (opts->dice_weight > 0.0f) ? opts->dice_weight : 0.5f;
+    float ds = (opts->dice_smooth > 0.0f) ? opts->dice_smooth : 1.0f;
+
+    switch (opts->type) {
+        case RCRE_UNET_LOSS_BCE_LOGITS:
+            return rcre_loss_bce_with_logits(logits, target_tensor, opts->pos_weight, grad_out);
+        case RCRE_UNET_LOSS_BCE_DICE: {
+            float l_bce = rcre_loss_bce_with_logits(logits, target_tensor, opts->pos_weight, grad_out);
+            float bw = 1.0f - dw;
+            if (grad_out && grad_out->grad && bw != 1.0f) {
+                for (size_t i = 0; i < grad_out->numel; ++i) grad_out->grad[i] *= bw;
+            }
+            float l_dice = rcre_loss_soft_dice_weighted(logits, target_tensor, ds, true, dw, true, grad_out);
+            return bw * l_bce + dw * l_dice;
+        }
+        case RCRE_UNET_LOSS_SPATIAL_CE:
+            return rcre_loss_spatial_ce_logits(logits, target_masks, opts->class_weights,
+                                               opts->ignore_index, grad_out);
+        case RCRE_UNET_LOSS_SPATIAL_CE_DICE: {
+            float l_ce = rcre_loss_spatial_ce_logits(logits, target_masks, opts->class_weights,
+                                                     opts->ignore_index, grad_out);
+            float cw = 1.0f - dw;
+            if (grad_out && grad_out->grad && cw != 1.0f) {
+                for (size_t i = 0; i < grad_out->numel; ++i) grad_out->grad[i] *= cw;
+            }
+            if (target_tensor != nullptr) {
+                float l_dice = rcre_loss_soft_dice_weighted(logits, target_tensor, ds, false, dw, true, grad_out);
+                return cw * l_ce + dw * l_dice;
+            }
+            return cw * l_ce;
+        }
+        case RCRE_UNET_LOSS_L1:
+            return rcre_loss_l1(logits, target_tensor, grad_out);
+        case RCRE_UNET_LOSS_CHARBONNIER:
+            return rcre_loss_charbonnier(logits, target_tensor, opts->charb_eps, grad_out);
+        default:
+            return rcre_loss_mse(logits, target_tensor, grad_out);
+    }
+}
+
+static RCRE_Tensor* unet_wrap_leaf(RCRE_Arena* arena, const RCRE_Tensor* src) {
+    RCRE_Tensor* leaf = rcre_tensor_alloc(arena, src->shape, src->ndim);
+    if (!leaf) return nullptr;
+    memcpy(leaf->data, src->data, src->numel * sizeof(float));
+    return leaf;
+}
+
+float rcre_unet_train_step_ex(
+    RCRE_UNet* m,
+    RCRE_TensorTape* tape,
+    RCRE_TensorOptim* opt,
+    const RCRE_Tensor* x,
+    const RCRE_Tensor* target_tensor,
+    const size_t* target_masks,
+    const RCRE_UNetLossOpts* loss_opts,
+    float max_grad_norm,
+    const RCRE_UNetExecOpts* exec_opts) {
+    if (!m || !tape || !opt || !x || !x->data || !loss_opts || x->ndim != 4) return -1.0f;
+    if (m->cfg.norm_mode == RCRE_UNET_NORM_BATCH_INFER) return -1.0f;
+
+    const bool use_ckpt = (exec_opts && exec_opts->checkpoint_stages);
+    RCRE_AutogradExecCtx prev = rcre_autograd_get_exec_ctx();
+    if (exec_opts) {
+        RCRE_AutogradExecCtx cur = { exec_opts->pool, exec_opts->gpu_ctx, exec_opts->gpu_min_ops };
+        rcre_autograd_set_exec_ctx(&cur);
+    }
+
+    RCRE_ArenaTemp outer = rcre_arena_temp_begin(tape->arena);
+    rcre_tensor_tape_reset(tape);
+    rcre_tensor_optim_zero_grad(opt);
+
+    if (!use_ckpt) {
+        RCRE_Tensor* x_in = unet_wrap_leaf(tape->arena, x);
+        if (!x_in) { rcre_arena_temp_end(outer); rcre_autograd_set_exec_ctx(&prev); return -1.0f; }
+        RCRE_Tensor* logits = rcre_unet_forward_ex(m, tape, x_in, exec_opts);
+        if (!logits) { rcre_arena_temp_end(outer); rcre_autograd_set_exec_ctx(&prev); return -1.0f; }
+
+        float loss = unet_eval_loss(logits, target_tensor, target_masks, loss_opts, logits);
+        rcre_tensor_tape_backward(tape);
+        if (max_grad_norm > 0.0f) (void)rcre_tensor_clip_grad_norm(opt->params, opt->num_params, max_grad_norm);
+        rcre_tensor_optim_step(opt);
+
+        rcre_tensor_tape_reset(tape);
+        rcre_arena_temp_end(outer);
+        rcre_autograd_set_exec_ctx(&prev);
+        return loss;
+    }
+
+    /* Stage-level activation checkpointing: save ONLY boundary activations (no grad) */
+    size_t D = m->cfg.depth;
+    RCRE_Tensor enc_in[RCRE_UNET_MAX_DEPTH]   = {0};
+    RCRE_Tensor skip_b[RCRE_UNET_MAX_DEPTH]   = {0};
+    RCRE_Tensor down_b[RCRE_UNET_MAX_DEPTH]   = {0};
+    RCRE_Tensor dec_in[RCRE_UNET_MAX_DEPTH]   = {0};
+    RCRE_Tensor mid_b = {0}, head_in = {0};
+
+    RCRE_Tensor cur = *x;
+    for (size_t i = 0; i < D; ++i) {
+        enc_in[i] = cur;
+        if (unet_inf_dconv(&m->enc[i], &m->cfg, &cur, tape->arena, tape->arena, exec_opts, &skip_b[i]) != RCRE_OK ||
+            unet_inf_down(m, i, &skip_b[i], tape->arena, exec_opts, &down_b[i]) != RCRE_OK) {
+            rcre_arena_temp_end(outer); rcre_autograd_set_exec_ctx(&prev); return -1.0f;
+        }
+        cur = down_b[i];
+    }
+    if (unet_inf_dconv(&m->mid, &m->cfg, &cur, tape->arena, tape->arena, exec_opts, &mid_b) != RCRE_OK) {
+        rcre_arena_temp_end(outer); rcre_autograd_set_exec_ctx(&prev); return -1.0f;
+    }
+    cur = mid_b;
+    for (size_t i = D; i > 0; --i) {
+        size_t idx = i - 1U;
+        dec_in[idx] = cur;
+        RCRE_Tensor next = {0};
+        if (unet_inf_dec_stage(m, idx, &cur, &skip_b[idx], tape->arena, tape->arena, exec_opts, &next) != RCRE_OK) {
+            rcre_arena_temp_end(outer); rcre_autograd_set_exec_ctx(&prev); return -1.0f;
+        }
+        cur = next;
+    }
+    head_in = cur;
+
+    /* Compute loss & initial output gradient on logits */
+    RCRE_Tensor logits = {0};
+    if (unet_inf_head(m, &head_in, x, tape->arena, exec_opts, &logits) != RCRE_OK) {
+        rcre_arena_temp_end(outer); rcre_autograd_set_exec_ctx(&prev); return -1.0f;
+    }
+    logits.grad = (float*)rcre_arena_alloc(tape->arena, logits.numel * sizeof(float), 64);
+    if (!logits.grad) {
+        rcre_arena_temp_end(outer); rcre_autograd_set_exec_ctx(&prev); return -1.0f;
+    }
+    memset(logits.grad, 0, logits.numel * sizeof(float));
+    float loss = unet_eval_loss(&logits, target_tensor, target_masks, loss_opts, &logits);
+
+    /* Reverse pass through checkpointed stages */
+    float* d_skip[RCRE_UNET_MAX_DEPTH] = {0};
+    float* cur_grad = logits.grad;
+
+    /* 1. Head backward */
+    {
+        RCRE_ArenaTemp s_tmp = rcre_arena_temp_begin(tape->arena);
+        rcre_tensor_tape_reset(tape);
+        RCRE_Tensor* h_leaf = unet_wrap_leaf(tape->arena, &head_in);
+        RCRE_Tensor* x_leaf = m->cfg.global_residual ? unet_wrap_leaf(tape->arena, x) : nullptr;
+        RCRE_Tensor* y_t = unet_ag_head(m, tape, h_leaf, x_leaf);
+        if (!y_t) { rcre_arena_temp_end(outer); rcre_autograd_set_exec_ctx(&prev); return -1.0f; }
+        memcpy(y_t->grad, cur_grad, y_t->numel * sizeof(float));
+        rcre_tensor_tape_backward(tape);
+        size_t gbytes = h_leaf->numel * sizeof(float);
+        float* next_g = (float*)malloc(gbytes);
+        if (!next_g) { rcre_arena_temp_end(outer); rcre_autograd_set_exec_ctx(&prev); return -1.0f; }
+        memcpy(next_g, h_leaf->grad, gbytes);
+        rcre_tensor_tape_reset(tape);
+        rcre_arena_temp_end(s_tmp);
+        cur_grad = next_g; /* heap-owned inside ckpt step only */
+    }
+
+    /* 2. Decoder stages in reverse execution order: idx = 0 .. D-1 */
+    for (size_t idx = 0; idx < D; ++idx) {
+        RCRE_ArenaTemp s_tmp = rcre_arena_temp_begin(tape->arena);
+        rcre_tensor_tape_reset(tape);
+        RCRE_Tensor* di_leaf = unet_wrap_leaf(tape->arena, &dec_in[idx]);
+        RCRE_Tensor* sk_leaf = unet_wrap_leaf(tape->arena, &skip_b[idx]);
+        RCRE_Tensor* out_t = unet_ag_dec_stage(m, idx, tape, di_leaf, sk_leaf);
+        if (!out_t) { free(cur_grad); goto ckpt_fail; }
+        memcpy(out_t->grad, cur_grad, out_t->numel * sizeof(float));
+        rcre_tensor_tape_backward(tape);
+
+        size_t dsb = sk_leaf->numel * sizeof(float);
+        d_skip[idx] = (float*)malloc(dsb);
+        size_t dib = di_leaf->numel * sizeof(float);
+        float* next_g = (float*)malloc(dib);
+        if (!d_skip[idx] || !next_g) {
+            free(d_skip[idx]); d_skip[idx] = nullptr;
+            free(next_g);
+            free(cur_grad);
+            goto ckpt_fail;
+        }
+        memcpy(d_skip[idx], sk_leaf->grad, dsb);
+        memcpy(next_g, di_leaf->grad, dib);
+        rcre_tensor_tape_reset(tape);
+        rcre_arena_temp_end(s_tmp);
+        free(cur_grad);
+        cur_grad = next_g;
+    }
+
+    /* 3. Mid stage backward */
+    {
+        RCRE_ArenaTemp s_tmp = rcre_arena_temp_begin(tape->arena);
+        rcre_tensor_tape_reset(tape);
+        RCRE_Tensor* mi_leaf = unet_wrap_leaf(tape->arena, &down_b[D - 1U]);
+        RCRE_Tensor* out_t = unet_ag_dconv(&m->mid, &m->cfg, tape, mi_leaf);
+        if (!out_t) { free(cur_grad); goto ckpt_fail; }
+        memcpy(out_t->grad, cur_grad, out_t->numel * sizeof(float));
+        rcre_tensor_tape_backward(tape);
+        size_t mib = mi_leaf->numel * sizeof(float);
+        float* next_g = (float*)malloc(mib);
+        if (!next_g) { free(cur_grad); goto ckpt_fail; }
+        memcpy(next_g, mi_leaf->grad, mib);
+        rcre_tensor_tape_reset(tape);
+        rcre_arena_temp_end(s_tmp);
+        free(cur_grad);
+        cur_grad = next_g;
+    }
+
+    /* 4. Encoder stages in reverse: idx = D-1 down to 0 */
+    for (size_t i = D; i > 0; --i) {
+        size_t idx = i - 1U;
+        RCRE_ArenaTemp s_tmp = rcre_arena_temp_begin(tape->arena);
+        rcre_tensor_tape_reset(tape);
+
+        /* 4a. Backward through down[idx] */
+        RCRE_Tensor* sk_leaf = unet_wrap_leaf(tape->arena, &skip_b[idx]);
+        RCRE_Tensor* dn_t = unet_ag_down(m, idx, tape, sk_leaf);
+        if (!dn_t) { free(cur_grad); goto ckpt_fail; }
+        memcpy(dn_t->grad, cur_grad, dn_t->numel * sizeof(float));
+        rcre_tensor_tape_backward(tape);
+
+        size_t sk_n = sk_leaf->numel;
+        float* d_enc_out = (float*)malloc(sk_n * sizeof(float));
+        if (!d_enc_out) { free(cur_grad); goto ckpt_fail; }
+        for (size_t k = 0; k < sk_n; ++k) d_enc_out[k] = sk_leaf->grad[k] + d_skip[idx][k];
+        free(d_skip[idx]); d_skip[idx] = nullptr;
+        free(cur_grad);
+        rcre_tensor_tape_reset(tape);
+        rcre_arena_temp_end(s_tmp);
+
+        /* 4b. Backward through enc[idx] */
+        s_tmp = rcre_arena_temp_begin(tape->arena);
+        rcre_tensor_tape_reset(tape);
+        RCRE_Tensor* ei_leaf = unet_wrap_leaf(tape->arena, &enc_in[idx]);
+        RCRE_Tensor* enc_t = unet_ag_dconv(&m->enc[idx], &m->cfg, tape, ei_leaf);
+        if (!enc_t) { free(d_enc_out); goto ckpt_fail; }
+        memcpy(enc_t->grad, d_enc_out, enc_t->numel * sizeof(float));
+        free(d_enc_out);
+        rcre_tensor_tape_backward(tape);
+
+        float* next_g = nullptr;
+        if (idx > 0) {
+            size_t eib = ei_leaf->numel * sizeof(float);
+            next_g = (float*)malloc(eib);
+            if (!next_g) goto ckpt_fail;
+            memcpy(next_g, ei_leaf->grad, eib);
+        }
+        rcre_tensor_tape_reset(tape);
+        rcre_arena_temp_end(s_tmp);
+        cur_grad = next_g;
+    }
+
+    if (max_grad_norm > 0.0f) (void)rcre_tensor_clip_grad_norm(opt->params, opt->num_params, max_grad_norm);
+    rcre_tensor_optim_step(opt);
+
+    rcre_tensor_tape_reset(tape);
+    rcre_arena_temp_end(outer);
+    rcre_autograd_set_exec_ctx(&prev);
+    return loss;
+
+ckpt_fail:
+    for (size_t i = 0; i < D; ++i) free(d_skip[i]);
+    rcre_tensor_tape_reset(tape);
+    rcre_arena_temp_end(outer);
+    rcre_autograd_set_exec_ctx(&prev);
+    return -1.0f;
+}
+
+float rcre_unet_train_step_seg(
+    RCRE_UNet* m, RCRE_TensorTape* tape, RCRE_TensorOptim* opt,
+    const RCRE_Tensor* x, const RCRE_Tensor* target_binary, const size_t* target_masks,
+    RCRE_UNetLossType loss_type, float dice_weight, float max_grad_norm,
+    const RCRE_UNetExecOpts* exec_opts) {
+    RCRE_UNetLossOpts lo = {
+        .type = loss_type,
+        .dice_weight = dice_weight,
+        .dice_smooth = 1.0f,
+        .pos_weight = 1.0f,
+        .charb_eps = 1e-3f,
+        .ignore_index = RCRE_NPOS,
+        .class_weights = nullptr
+    };
+    return rcre_unet_train_step_ex(m, tape, opt, x, target_binary, target_masks,
+                                   &lo, max_grad_norm, exec_opts);
+}
+
+float rcre_unet_train_step_restore(
+    RCRE_UNet* m, RCRE_TensorTape* tape, RCRE_TensorOptim* opt,
+    const RCRE_Tensor* x_noisy, const RCRE_Tensor* x_clean,
+    RCRE_UNetLossType loss_type, float max_grad_norm,
+    const RCRE_UNetExecOpts* exec_opts) {
+    RCRE_UNetLossOpts lo = {
+        .type = loss_type,
+        .dice_weight = 0.0f,
+        .dice_smooth = 1.0f,
+        .pos_weight = 1.0f,
+        .charb_eps = 1e-3f,
+        .ignore_index = RCRE_NPOS,
+        .class_weights = nullptr
+    };
+    return rcre_unet_train_step_ex(m, tape, opt, x_noisy, x_clean, nullptr,
+                                   &lo, max_grad_norm, exec_opts);
+}
+
+/* ========================================================================= */
+/* 6. Hugging Face / PyTorch .safetensors Multi-Schema Loader                */
+/* ========================================================================= */
+
+static bool unet_arch_has_key(const RCRE_SafeTensorsArchive* arch, const char* key) {
+    size_t kl = strlen(key);
+    for (size_t i = 0; i < arch->num_tensors; ++i) {
+        if (arch->entries[i].name.len == kl &&
+            memcmp(arch->entries[i].name.data, key, kl) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const char* unet_map_key(RCRE_UNetWeightSchema schema,
+                                const char* native_key,
+                                const RCRE_UNetConfig* cfg,
+                                rcre_unet_key_map_fn custom_map, void* user_data,
+                                char* buf, size_t cap) {
+    if (schema == RCRE_UNET_SCHEMA_CUSTOM && custom_map) {
+        return custom_map(native_key, buf, cap, user_data);
+    }
+    if (schema == RCRE_UNET_SCHEMA_NATIVE) {
+        return native_key;
+    }
+
+    int idx = -1;
+    char rest[64] = {0};
+    bool is_enc = (sscanf(native_key, "unet.enc%d.%63s", &idx, rest) == 2);
+    bool is_dec = (!is_enc && sscanf(native_key, "unet.dec%d.%63s", &idx, rest) == 2);
+    bool is_mid = (!is_enc && !is_dec && strncmp(native_key, "unet.mid.", 9) == 0);
+    if (is_mid) snprintf(rest, sizeof(rest), "%s", native_key + 9);
+
+    if (schema == RCRE_UNET_SCHEMA_PYTORCH_CLASSIC) {
+        if (strcmp(native_key, "unet.out_conv.weight") == 0) { snprintf(buf, cap, "outc.conv.weight"); return buf; }
+        if (strcmp(native_key, "unet.out_conv.bias") == 0)   { snprintf(buf, cap, "outc.conv.bias");   return buf; }
+        int up_i = -1;
+        if (sscanf(native_key, "unet.up%d.%63s", &up_i, rest) == 2) {
+            snprintf(buf, cap, "up%d.up.%s", (int)cfg->depth - up_i, rest);
+            return buf;
+        }
+        int step_idx = 0;
+        const char* wb = "weight";
+        if (strcmp(rest, "conv1.weight") == 0) { step_idx = 0; wb = "weight"; }
+        else if (strcmp(rest, "conv1.bias") == 0) { step_idx = 0; wb = "bias"; }
+        else if (strcmp(rest, "gn1.weight") == 0 || strcmp(rest, "bn1.weight") == 0) { step_idx = 1; wb = "weight"; }
+        else if (strcmp(rest, "gn1.bias") == 0 || strcmp(rest, "bn1.bias") == 0) { step_idx = 1; wb = "bias"; }
+        else if (strcmp(rest, "bn1.running_mean") == 0) { step_idx = 1; wb = "running_mean"; }
+        else if (strcmp(rest, "bn1.running_var") == 0)  { step_idx = 1; wb = "running_var"; }
+        else if (strcmp(rest, "conv2.weight") == 0) { step_idx = (cfg->norm_mode == RCRE_UNET_NORM_NONE) ? 2 : 3; wb = "weight"; }
+        else if (strcmp(rest, "conv2.bias") == 0)   { step_idx = (cfg->norm_mode == RCRE_UNET_NORM_NONE) ? 2 : 3; wb = "bias"; }
+        else if (strcmp(rest, "gn2.weight") == 0 || strcmp(rest, "bn2.weight") == 0) { step_idx = 4; wb = "weight"; }
+        else if (strcmp(rest, "gn2.bias") == 0 || strcmp(rest, "bn2.bias") == 0) { step_idx = 4; wb = "bias"; }
+        else if (strcmp(rest, "bn2.running_mean") == 0) { step_idx = 4; wb = "running_mean"; }
+        else if (strcmp(rest, "bn2.running_var") == 0)  { step_idx = 4; wb = "running_var"; }
+        else return native_key;
+
+        if (is_enc && idx == 0) snprintf(buf, cap, "inc.double_conv.%d.%s", step_idx, wb);
+        else if (is_enc)        snprintf(buf, cap, "down%d.maxpool_conv.1.double_conv.%d.%s", idx, step_idx, wb);
+        else if (is_mid)        snprintf(buf, cap, "down%d.maxpool_conv.1.double_conv.%d.%s", (int)cfg->depth, step_idx, wb);
+        else if (is_dec)        snprintf(buf, cap, "up%d.conv.double_conv.%d.%s", (int)cfg->depth - idx, step_idx, wb);
+        else return native_key;
+        return buf;
+    }
+
+    if (schema == RCRE_UNET_SCHEMA_HF_DIFFUSERS) {
+        if (strcmp(native_key, "unet.out_conv.weight") == 0) { snprintf(buf, cap, "conv_out.weight"); return buf; }
+        if (strcmp(native_key, "unet.out_conv.bias") == 0)   { snprintf(buf, cap, "conv_out.bias");   return buf; }
+        int down_i = -1;
+        if (sscanf(native_key, "unet.down%d.%63s", &down_i, rest) == 2) {
+            snprintf(buf, cap, "down_blocks.%d.downsamplers.0.conv.%s", down_i, rest);
+            return buf;
+        }
+        const char* mapped_rest = rest;
+        if (strcmp(rest, "gn1.weight") == 0 || strcmp(rest, "bn1.weight") == 0) mapped_rest = "norm1.weight";
+        else if (strcmp(rest, "gn1.bias") == 0 || strcmp(rest, "bn1.bias") == 0) mapped_rest = "norm1.bias";
+        else if (strcmp(rest, "gn2.weight") == 0 || strcmp(rest, "bn2.weight") == 0) mapped_rest = "norm2.weight";
+        else if (strcmp(rest, "gn2.bias") == 0 || strcmp(rest, "bn2.bias") == 0) mapped_rest = "norm2.bias";
+        else if (strcmp(rest, "skip.weight") == 0) mapped_rest = "conv_shortcut.weight";
+        else if (strcmp(rest, "skip.bias") == 0)   mapped_rest = "conv_shortcut.bias";
+
+        if (is_enc)      snprintf(buf, cap, "down_blocks.%d.resnets.0.%s", idx, mapped_rest);
+        else if (is_mid) snprintf(buf, cap, "mid_block.resnets.0.%s", mapped_rest);
+        else if (is_dec) snprintf(buf, cap, "up_blocks.%d.resnets.0.%s", (int)cfg->depth - 1 - idx, mapped_rest);
+        else return native_key;
+        return buf;
+    }
+    return native_key;
+}
+
+static int unet_load_from_archive(RCRE_UNet* m, const RCRE_SafeTensorsArchive* arch,
+                                  RCRE_UNetWeightSchema schema,
+                                  rcre_unet_key_map_fn custom_map, void* user_data,
+                                  RCRE_Arena* scratch) {
+    if (schema == RCRE_UNET_SCHEMA_AUTO) {
+        if (unet_arch_has_key(arch, "unet.enc0.conv1.weight")) schema = RCRE_UNET_SCHEMA_NATIVE;
+        else if (unet_arch_has_key(arch, "inc.double_conv.0.weight")) schema = RCRE_UNET_SCHEMA_PYTORCH_CLASSIC;
+        else if (unet_arch_has_key(arch, "down_blocks.0.resnets.0.conv1.weight")) schema = RCRE_UNET_SCHEMA_HF_DIFFUSERS;
+        else schema = RCRE_UNET_SCHEMA_NATIVE;
+    }
+
+    RCRE_Tensor* params[RCRE_UNET_MAX_PARAMS];
+    size_t np = rcre_unet_params(m, params, RCRE_UNET_MAX_PARAMS);
+    char kbuf[160];
+
+    for (size_t i = 0; i < np; ++i) {
+        const char* mapped = unet_map_key(schema, params[i]->label, &m->cfg,
+                                          custom_map, user_data, kbuf, sizeof(kbuf));
+        RCRE_ArenaTemp t = rcre_arena_temp_begin(scratch);
+        RCRE_Tensor loaded = {0};
+        int rc = rcre_io_safetensors_get_tensor_f32(arch, mapped, scratch, &loaded);
+        if (rc != RCRE_OK || loaded.numel != params[i]->numel) {
+            rcre_arena_temp_end(t);
+            return (rc != RCRE_OK) ? rc : RCRE_ERR_SHAPE_MISMATCH;
+        }
+        memcpy(params[i]->data, loaded.data, loaded.numel * sizeof(float));
+        rcre_arena_temp_end(t);
+    }
+
+    /* Load optional BatchNorm running stats in BATCH_INFER mode */
+    if (m->cfg.norm_mode == RCRE_UNET_NORM_BATCH_INFER) {
+        for (size_t i = 0; i < m->cfg.depth * 2U + 1U; ++i) {
+            RCRE_UNetDoubleConv* b = (i < m->cfg.depth) ? &m->enc[i] :
+                                     (i == m->cfg.depth) ? &m->mid : &m->dec[i - m->cfg.depth - 1U];
+            RCRE_Tensor* stats[4] = { b->bn1_mean, b->bn1_var, b->bn2_mean, b->bn2_var };
+            for (size_t s = 0; s < 4U; ++s) {
+                if (!stats[s] || !stats[s]->label) continue;
+                const char* mapped = unet_map_key(schema, stats[s]->label, &m->cfg,
+                                                  custom_map, user_data, kbuf, sizeof(kbuf));
+                RCRE_ArenaTemp t = rcre_arena_temp_begin(scratch);
+                RCRE_Tensor loaded = {0};
+                if (rcre_io_safetensors_get_tensor_f32(arch, mapped, scratch, &loaded) == RCRE_OK &&
+                    loaded.numel == stats[s]->numel) {
+                    memcpy(stats[s]->data, loaded.data, loaded.numel * sizeof(float));
+                }
+                rcre_arena_temp_end(t);
+            }
+        }
+    }
+    return RCRE_OK;
+}
+
+int rcre_unet_save_safetensors(const RCRE_UNet* m, const char* filepath, RCRE_Arena* scratch) {
+    if (!m || !filepath || !scratch) return RCRE_ERR_INVALID_ARG;
+    RCRE_Tensor* params[RCRE_UNET_MAX_PARAMS];
+    size_t np = rcre_unet_params(m, params, RCRE_UNET_MAX_PARAMS);
+    return rcre_gen_save_safetensors(params, np, filepath, scratch);
+}
+
+int rcre_unet_load_safetensors_ex(RCRE_UNet* m, const char* filepath,
+                                  RCRE_UNetWeightSchema schema,
+                                  rcre_unet_key_map_fn custom_map, void* user_data,
+                                  RCRE_Arena* scratch) {
+    if (!m || !filepath || !scratch) return RCRE_ERR_INVALID_ARG;
+    RCRE_SafeTensorsArchive arch;
+    int rc = rcre_io_safetensors_open(filepath, &arch);
+    if (rc != RCRE_OK) return rc;
+    rc = unet_load_from_archive(m, &arch, schema, custom_map, user_data, scratch);
+    rcre_io_safetensors_close(&arch);
+    return rc;
+}
+
+int rcre_unet_load_safetensors_mem(RCRE_UNet* m, const uint8_t* data, size_t size,
+                                   RCRE_UNetWeightSchema schema,
+                                   rcre_unet_key_map_fn custom_map, void* user_data,
+                                   RCRE_Arena* scratch) {
+    if (!m || !data || size == 0 || !scratch) return RCRE_ERR_INVALID_ARG;
+    RCRE_SafeTensorsArchive arch;
+    int rc = rcre_io_safetensors_open_from_buffer(data, size, &arch);
+    if (rc != RCRE_OK) return rc;
+    rc = unet_load_from_archive(m, &arch, schema, custom_map, user_data, scratch);
+    rcre_io_safetensors_close(&arch);
+    return rc;
+}
+
+/* ========================================================================= */
+/* 7. Standard ONNX Protobuf Exporter (onnxruntime-compatible)               */
+/* ========================================================================= */
+
+typedef struct {
+    uint8_t* data;
+    size_t   len;
+    size_t   cap;
+    bool     oom;
+} RCRE_UNetPBBuf;
+
+static void unet_pb_reserve(RCRE_UNetPBBuf* b, size_t add) {
+    if (b->oom) return;
+    if (b->len + add <= b->cap) return;
+    size_t ncap = b->cap ? b->cap * 2U : 1024U;
+    while (ncap < b->len + add) ncap *= 2U;
+    uint8_t* nb = (uint8_t*)realloc(b->data, ncap);
+    if (!nb) { b->oom = true; return; }
+    b->data = nb;
+    b->cap = ncap;
+}
+
+static void unet_pb_varint(RCRE_UNetPBBuf* b, uint64_t v) {
+    do {
+        uint8_t byte = (uint8_t)(v & 0x7FU);
+        v >>= 7U;
+        if (v != 0) byte |= 0x80U;
+        unet_pb_reserve(b, 1);
+        if (!b->oom) b->data[b->len++] = byte;
+    } while (v != 0);
+}
+
+static void unet_pb_raw(RCRE_UNetPBBuf* b, const void* p, size_t n) {
+    if (n == 0) return;
+    unet_pb_reserve(b, n);
+    if (!b->oom) {
+        memcpy(b->data + b->len, p, n);
+        b->len += n;
+    }
+}
+
+static void unet_pb_bytes(RCRE_UNetPBBuf* b, uint32_t field, const void* p, size_t n) {
+    unet_pb_varint(b, ((uint64_t)field << 3U) | 2U);
+    unet_pb_varint(b, (uint64_t)n);
+    unet_pb_raw(b, p, n);
+}
+
+static void unet_pb_str(RCRE_UNetPBBuf* b, uint32_t field, const char* s) {
+    unet_pb_bytes(b, field, s, strlen(s));
+}
+
+static void unet_pb_attr_int(RCRE_UNetPBBuf* node, const char* name, int64_t val) {
+    RCRE_UNetPBBuf a = {0};
+    unet_pb_str(&a, 1, name);
+    unet_pb_varint(&a, (3ULL << 3U) | 0U); unet_pb_varint(&a, (uint64_t)val);
+    unet_pb_varint(&a, (20ULL << 3U) | 0U); unet_pb_varint(&a, 2ULL); /* INT */
+    unet_pb_bytes(node, 5, a.data, a.len);
+    free(a.data);
+}
+
+static void unet_pb_attr_float(RCRE_UNetPBBuf* node, const char* name, float val) {
+    RCRE_UNetPBBuf a = {0};
+    unet_pb_str(&a, 1, name);
+    unet_pb_varint(&a, (2ULL << 3U) | 5U); unet_pb_raw(&a, &val, 4);
+    unet_pb_varint(&a, (20ULL << 3U) | 0U); unet_pb_varint(&a, 1ULL); /* FLOAT */
+    unet_pb_bytes(node, 5, a.data, a.len);
+    free(a.data);
+}
+
+static void unet_pb_attr_str(RCRE_UNetPBBuf* node, const char* name, const char* val) {
+    RCRE_UNetPBBuf a = {0};
+    unet_pb_str(&a, 1, name);
+    unet_pb_str(&a, 4, val);
+    unet_pb_varint(&a, (20ULL << 3U) | 0U); unet_pb_varint(&a, 3ULL); /* STRING */
+    unet_pb_bytes(node, 5, a.data, a.len);
+    free(a.data);
+}
+
+static void unet_pb_attr_ints(RCRE_UNetPBBuf* node, const char* name, const int64_t* vals, size_t n) {
+    RCRE_UNetPBBuf a = {0};
+    unet_pb_str(&a, 1, name);
+    for (size_t i = 0; i < n; ++i) {
+        unet_pb_varint(&a, (8ULL << 3U) | 0U); /* AttributeProto.ints = field 8 */
+        unet_pb_varint(&a, (uint64_t)vals[i]);
+    }
+    unet_pb_varint(&a, (20ULL << 3U) | 0U); unet_pb_varint(&a, 7ULL); /* INTS */
+    unet_pb_bytes(node, 5, a.data, a.len);
+    free(a.data);
+}
+
+static void unet_pb_add_init_f32(RCRE_UNetPBBuf* graph, const char* name, const RCRE_Tensor* t) {
+    RCRE_UNetPBBuf tp = {0};
+    for (uint8_t d = 0; d < t->ndim; ++d) {
+        unet_pb_varint(&tp, (1ULL << 3U) | 0U);
+        unet_pb_varint(&tp, (uint64_t)t->shape[d]);
+    }
+    unet_pb_varint(&tp, (2ULL << 3U) | 0U); unet_pb_varint(&tp, 1ULL); /* FLOAT */
+    unet_pb_str(&tp, 8, name);
+    unet_pb_bytes(&tp, 9, t->data, t->numel * sizeof(float));
+    unet_pb_bytes(graph, 5, tp.data, tp.len);
+    free(tp.data);
+}
+
+static void unet_pb_add_init_raw_f32(RCRE_UNetPBBuf* graph, const char* name,
+                                     const float* vals, size_t n) {
+    RCRE_UNetPBBuf tp = {0};
+    unet_pb_varint(&tp, (1ULL << 3U) | 0U); unet_pb_varint(&tp, (uint64_t)n);
+    unet_pb_varint(&tp, (2ULL << 3U) | 0U); unet_pb_varint(&tp, 1ULL);
+    unet_pb_str(&tp, 8, name);
+    unet_pb_bytes(&tp, 9, vals, n * sizeof(float));
+    unet_pb_bytes(graph, 5, tp.data, tp.len);
+    free(tp.data);
+}
+
+static void unet_pb_add_value_info(RCRE_UNetPBBuf* graph, uint32_t field,
+                                   const char* name, size_t C) {
+    RCRE_UNetPBBuf vi = {0}, ty = {0}, tt = {0}, sh = {0};
+    /* dims: [1, C, dynamic("H"), dynamic("W")] */
+    size_t vals[2] = { 1, C };
+    for (int i = 0; i < 2; ++i) {
+        RCRE_UNetPBBuf d = {0};
+        unet_pb_varint(&d, (1ULL << 3U) | 0U);
+        unet_pb_varint(&d, (uint64_t)vals[i]);
+        unet_pb_bytes(&sh, 1, d.data, d.len);
+        free(d.data);
+    }
+    const char* dnames[2] = { "H", "W" };
+    for (int i = 0; i < 2; ++i) {
+        RCRE_UNetPBBuf d = {0};
+        unet_pb_str(&d, 2, dnames[i]);
+        unet_pb_bytes(&sh, 1, d.data, d.len);
+        free(d.data);
+    }
+    unet_pb_varint(&tt, (1ULL << 3U) | 0U); unet_pb_varint(&tt, 1ULL); /* FLOAT */
+    unet_pb_bytes(&tt, 2, sh.data, sh.len);
+    unet_pb_bytes(&ty, 1, tt.data, tt.len);
+    unet_pb_str(&vi, 1, name);
+    unet_pb_bytes(&vi, 2, ty.data, ty.len);
+    unet_pb_bytes(graph, field, vi.data, vi.len);
+    free(sh.data); free(tt.data); free(ty.data); free(vi.data);
+}
+
+static void unet_pb_emit_act(RCRE_UNetPBBuf* g, const RCRE_UNetConfig* cfg,
+                             const char* in_name, char* out_name, size_t out_cap, int* nid) {
+    if (cfg->act_mode == RCRE_UNET_ACT_SILU) {
+        char sig_name[64];
+        snprintf(sig_name, sizeof(sig_name), "t_%d", (*nid)++);
+        RCRE_UNetPBBuf n1 = {0};
+        unet_pb_str(&n1, 1, in_name); unet_pb_str(&n1, 2, sig_name); unet_pb_str(&n1, 4, "Sigmoid");
+        unet_pb_bytes(g, 1, n1.data, n1.len); free(n1.data);
+
+        snprintf(out_name, out_cap, "t_%d", (*nid)++);
+        RCRE_UNetPBBuf n2 = {0};
+        unet_pb_str(&n2, 1, in_name); unet_pb_str(&n2, 1, sig_name);
+        unet_pb_str(&n2, 2, out_name); unet_pb_str(&n2, 4, "Mul");
+        unet_pb_bytes(g, 1, n2.data, n2.len); free(n2.data);
+    } else if (cfg->act_mode == RCRE_UNET_ACT_LEAKY_RELU) {
+        snprintf(out_name, out_cap, "t_%d", (*nid)++);
+        RCRE_UNetPBBuf n = {0};
+        unet_pb_str(&n, 1, in_name); unet_pb_str(&n, 2, out_name); unet_pb_str(&n, 4, "LeakyRelu");
+        unet_pb_attr_float(&n, "alpha", cfg->leaky_slope);
+        unet_pb_bytes(g, 1, n.data, n.len); free(n.data);
+    } else {
+        snprintf(out_name, out_cap, "t_%d", (*nid)++);
+        RCRE_UNetPBBuf n = {0};
+        unet_pb_str(&n, 1, in_name); unet_pb_str(&n, 2, out_name); unet_pb_str(&n, 4, "Relu");
+        unet_pb_bytes(g, 1, n.data, n.len); free(n.data);
+    }
+}
+
+static void unet_pb_emit_conv(RCRE_UNetPBBuf* g, const char* in_name,
+                              const RCRE_Tensor* w, const RCRE_Tensor* b,
+                              int64_t stride, int64_t pad,
+                              char* out_name, size_t out_cap, int* nid) {
+    unet_pb_add_init_f32(g, w->label, w);
+    unet_pb_add_init_f32(g, b->label, b);
+    snprintf(out_name, out_cap, "t_%d", (*nid)++);
+    RCRE_UNetPBBuf n = {0};
+    unet_pb_str(&n, 1, in_name);
+    unet_pb_str(&n, 1, w->label);
+    unet_pb_str(&n, 1, b->label);
+    unet_pb_str(&n, 2, out_name);
+    unet_pb_str(&n, 4, "Conv");
+    int64_t ks[2] = { (int64_t)w->shape[2], (int64_t)w->shape[3] };
+    int64_t st[2] = { stride, stride };
+    int64_t pd[4] = { pad, pad, pad, pad };
+    unet_pb_attr_ints(&n, "kernel_shape", ks, 2);
+    unet_pb_attr_ints(&n, "strides", st, 2);
+    unet_pb_attr_ints(&n, "pads", pd, 4);
+    unet_pb_bytes(g, 1, n.data, n.len);
+    free(n.data);
+}
+
+static void unet_pb_emit_norm(RCRE_UNetPBBuf* g, const RCRE_UNetConfig* cfg,
+                              const char* in_name, const RCRE_Tensor* nw, const RCRE_Tensor* nb,
+                              const RCRE_Tensor* mean, const RCRE_Tensor* var, size_t num_groups,
+                              char* out_name, size_t out_cap, int* nid) {
+    if (cfg->norm_mode == RCRE_UNET_NORM_NONE) {
+        snprintf(out_name, out_cap, "%s", in_name);
+        return;
+    }
+    unet_pb_add_init_f32(g, nw->label, nw);
+    unet_pb_add_init_f32(g, nb->label, nb);
+    snprintf(out_name, out_cap, "t_%d", (*nid)++);
+    RCRE_UNetPBBuf n = {0};
+    unet_pb_str(&n, 1, in_name);
+    unet_pb_str(&n, 1, nw->label);
+    unet_pb_str(&n, 1, nb->label);
+    if (cfg->norm_mode == RCRE_UNET_NORM_GROUP) {
+        unet_pb_str(&n, 2, out_name);
+        unet_pb_str(&n, 4, "GroupNormalization");
+        unet_pb_attr_int(&n, "num_groups", (int64_t)num_groups);
+        unet_pb_attr_float(&n, "epsilon", 1e-5f);
+    } else {
+        unet_pb_add_init_f32(g, mean->label, mean);
+        unet_pb_add_init_f32(g, var->label, var);
+        unet_pb_str(&n, 1, mean->label);
+        unet_pb_str(&n, 1, var->label);
+        unet_pb_str(&n, 2, out_name);
+        unet_pb_str(&n, 4, "BatchNormalization");
+        unet_pb_attr_float(&n, "epsilon", 1e-5f);
+    }
+    unet_pb_bytes(g, 1, n.data, n.len);
+    free(n.data);
+}
+
+static void unet_pb_emit_dconv(RCRE_UNetPBBuf* g, const RCRE_UNetConfig* cfg,
+                               const RCRE_UNetDoubleConv* b, const char* in_name,
+                               char* out_name, size_t out_cap, int* nid) {
+    char t1[64], t2[64], t3[64], t4[64], t5[64];
+    int64_t pad = cfg->same_padding ? 1 : 0;
+    unet_pb_emit_conv(g, in_name, b->conv1_w, b->conv1_b, 1, pad, t1, sizeof(t1), nid);
+    unet_pb_emit_norm(g, cfg, t1, b->norm1_w, b->norm1_b, b->bn1_mean, b->bn1_var, b->num_groups, t2, sizeof(t2), nid);
+    unet_pb_emit_act(g, cfg, t2, t3, sizeof(t3), nid);
+    unet_pb_emit_conv(g, t3, b->conv2_w, b->conv2_b, 1, pad, t4, sizeof(t4), nid);
+    unet_pb_emit_norm(g, cfg, t4, b->norm2_w, b->norm2_b, b->bn2_mean, b->bn2_var, b->num_groups, t5, sizeof(t5), nid);
+
+    if (cfg->residual_blocks && b->skip_w) {
+        char sr[64], sa[64];
+        unet_pb_emit_conv(g, in_name, b->skip_w, b->skip_b, 1, 0, sr, sizeof(sr), nid);
+        snprintf(sa, sizeof(sa), "t_%d", (*nid)++);
+        RCRE_UNetPBBuf add = {0};
+        unet_pb_str(&add, 1, t5); unet_pb_str(&add, 1, sr);
+        unet_pb_str(&add, 2, sa); unet_pb_str(&add, 4, "Add");
+        unet_pb_bytes(g, 1, add.data, add.len); free(add.data);
+        unet_pb_emit_act(g, cfg, sa, out_name, out_cap, nid);
+    } else {
+        unet_pb_emit_act(g, cfg, t5, out_name, out_cap, nid);
+    }
+}
+
+int rcre_unet_export_onnx(const RCRE_UNet* m, const char* filepath, RCRE_Arena* scratch) {
+    (void)scratch;
+    if (!m || !filepath) return RCRE_ERR_INVALID_ARG;
+
+    RCRE_UNetPBBuf g = {0};
+    int nid = 0;
+    const char* cur = "input";
+    char skip_names[RCRE_UNET_MAX_DEPTH][64];
+    char cur_buf[64], tmp_buf[64];
+    const float scales2x[4] = { 1.0f, 1.0f, 2.0f, 2.0f };
+    bool emitted_scales = false;
+
+    /* Encoder */
+    for (size_t i = 0; i < m->cfg.depth; ++i) {
+        unet_pb_emit_dconv(&g, &m->cfg, &m->enc[i], cur, skip_names[i], sizeof(skip_names[i]), &nid);
+        if (m->cfg.down_mode == RCRE_UNET_DOWN_STRIDED) {
+            unet_pb_emit_conv(&g, skip_names[i], m->down_w[i], m->down_b[i], 2, 1, cur_buf, sizeof(cur_buf), &nid);
+        } else {
+            snprintf(cur_buf, sizeof(cur_buf), "t_%d", nid++);
+            RCRE_UNetPBBuf pn = {0};
+            unet_pb_str(&pn, 1, skip_names[i]);
+            unet_pb_str(&pn, 2, cur_buf);
+            unet_pb_str(&pn, 4, (m->cfg.down_mode == RCRE_UNET_DOWN_AVGPOOL) ? "AveragePool" : "MaxPool");
+            int64_t ks[2] = { 2, 2 }, st[2] = { 2, 2 };
+            unet_pb_attr_ints(&pn, "kernel_shape", ks, 2);
+            unet_pb_attr_ints(&pn, "strides", st, 2);
+            unet_pb_bytes(&g, 1, pn.data, pn.len);
+            free(pn.data);
+        }
+        cur = cur_buf;
+    }
+
+    /* Mid */
+    unet_pb_emit_dconv(&g, &m->cfg, &m->mid, cur, tmp_buf, sizeof(tmp_buf), &nid);
+    snprintf(cur_buf, sizeof(cur_buf), "%s", tmp_buf);
+    cur = cur_buf;
+
+    /* Decoder */
+    for (size_t i = m->cfg.depth; i > 0; --i) {
+        size_t idx = i - 1U;
+        char up_name[64], cat_name[64], dec_out[64];
+        if (m->cfg.up_mode == RCRE_UNET_UP_TRANSPOSE) {
+            unet_pb_add_init_f32(&g, m->up_w[idx]->label, m->up_w[idx]);
+            unet_pb_add_init_f32(&g, m->up_b[idx]->label, m->up_b[idx]);
+            snprintf(up_name, sizeof(up_name), "t_%d", nid++);
+            RCRE_UNetPBBuf ct = {0};
+            unet_pb_str(&ct, 1, cur);
+            unet_pb_str(&ct, 1, m->up_w[idx]->label);
+            unet_pb_str(&ct, 1, m->up_b[idx]->label);
+            unet_pb_str(&ct, 2, up_name);
+            unet_pb_str(&ct, 4, "ConvTranspose");
+            int64_t ks[2] = { 2, 2 }, st[2] = { 2, 2 };
+            unet_pb_attr_ints(&ct, "kernel_shape", ks, 2);
+            unet_pb_attr_ints(&ct, "strides", st, 2);
+            unet_pb_bytes(&g, 1, ct.data, ct.len);
+            free(ct.data);
+        } else {
+            if (!emitted_scales) {
+                unet_pb_add_init_raw_f32(&g, "rcre_scales_2x", scales2x, 4);
+                emitted_scales = true;
+            }
+            snprintf(up_name, sizeof(up_name), "t_%d", nid++);
+            RCRE_UNetPBBuf rz = {0};
+            unet_pb_str(&rz, 1, cur);
+            unet_pb_str(&rz, 1, ""); /* roi */
+            unet_pb_str(&rz, 1, "rcre_scales_2x");
+            unet_pb_str(&rz, 2, up_name);
+            unet_pb_str(&rz, 4, "Resize");
+            unet_pb_attr_str(&rz, "mode", (m->cfg.up_mode == RCRE_UNET_UP_NEAREST) ? "nearest" : "linear");
+            unet_pb_attr_str(&rz, "coordinate_transformation_mode", "half_pixel");
+            unet_pb_bytes(&g, 1, rz.data, rz.len);
+            free(rz.data);
+        }
+
+        snprintf(cat_name, sizeof(cat_name), "t_%d", nid++);
+        RCRE_UNetPBBuf cc = {0};
+        unet_pb_str(&cc, 1, up_name);
+        unet_pb_str(&cc, 1, skip_names[idx]);
+        unet_pb_str(&cc, 2, cat_name);
+        unet_pb_str(&cc, 4, "Concat");
+        unet_pb_attr_int(&cc, "axis", 1);
+        unet_pb_bytes(&g, 1, cc.data, cc.len);
+        free(cc.data);
+
+        unet_pb_emit_dconv(&g, &m->cfg, &m->dec[idx], cat_name, dec_out, sizeof(dec_out), &nid);
+        snprintf(cur_buf, sizeof(cur_buf), "%s", dec_out);
+        cur = cur_buf;
+    }
+
+    /* Output head */
+    char head_name[64];
+    unet_pb_emit_conv(&g, cur, m->out_conv_w, m->out_conv_b, 1, 0, head_name, sizeof(head_name), &nid);
+    if (m->cfg.global_residual) {
+        RCRE_UNetPBBuf add = {0};
+        unet_pb_str(&add, 1, head_name);
+        unet_pb_str(&add, 1, "input");
+        unet_pb_str(&add, 2, "output");
+        unet_pb_str(&add, 4, "Add");
+        unet_pb_bytes(&g, 1, add.data, add.len);
+        free(add.data);
+    } else {
+        RCRE_UNetPBBuf id = {0};
+        unet_pb_str(&id, 1, head_name);
+        unet_pb_str(&id, 2, "output");
+        unet_pb_str(&id, 4, "Identity");
+        unet_pb_bytes(&g, 1, id.data, id.len);
+        free(id.data);
+    }
+
+    unet_pb_str(&g, 2, "rcre_unet");
+    unet_pb_add_value_info(&g, 11, "input", m->cfg.in_channels);
+    unet_pb_add_value_info(&g, 12, "output", m->cfg.out_channels);
+
+    /* Wrap in ModelProto (ir_version=10 for opset 21 GroupNorm, else ir_version=8 opset 13) */
+    RCRE_UNetPBBuf model = {0};
+    bool need_opset21 = (m->cfg.norm_mode == RCRE_UNET_NORM_GROUP);
+    int64_t ir_ver = need_opset21 ? 10 : 8;
+    int64_t opset_ver = need_opset21 ? 21 : 13;
+
+    unet_pb_varint(&model, (1ULL << 3U) | 0U); unet_pb_varint(&model, (uint64_t)ir_ver);
+    unet_pb_str(&model, 2, "rcre");
+    unet_pb_bytes(&model, 7, g.data, g.len);
+
+    RCRE_UNetPBBuf oi = {0};
+    unet_pb_str(&oi, 1, "");
+    unet_pb_varint(&oi, (2ULL << 3U) | 0U); unet_pb_varint(&oi, (uint64_t)opset_ver);
+    unet_pb_bytes(&model, 8, oi.data, oi.len);
+
+    free(oi.data);
+    free(g.data);
+    if (model.oom) {
+        free(model.data);
+        return RCRE_ERR_OUT_OF_MEMORY;
+    }
+
+    int rc = rcre_io_write_atomic(filepath, model.data, model.len);
+    free(model.data);
+    return rc;
+}
+
 /* --- Source: nn.c --- */
 /**
  * @file nn.c
@@ -46384,53 +56446,7 @@ void rcre_transformer_gemm(
     float beta,
     float *C, size_t ldc
 ) {
-    /* Fast path: Direct HAL dispatch when no transpositions are requested */
-    if (!transA && !transB) {
-        rcre_hal.gemm_f32(M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
-        return;
-    }
-
-    /* Initialize or scale C */
-    if (beta == 0.0f) {
-        for (size_t i = 0; i < M; ++i) {
-            for (size_t j = 0; j < N; ++j) {
-                C[i * ldc + j] = 0.0f;
-            }
-        }
-    } else if (beta != 1.0f) {
-        for (size_t i = 0; i < M; ++i) {
-            for (size_t j = 0; j < N; ++j) {
-                C[i * ldc + j] *= beta;
-            }
-        }
-    }
-
-    if (alpha == 0.0f) return;
-
-    /* Cache-blocked GEMM: 64x64x64 tiles */
-    const size_t MB = 64;
-    const size_t NB = 64;
-    const size_t KB = 64;
-
-    for (size_t ii = 0; ii < M; ii += MB) {
-        size_t m_end = (ii + MB < M) ? ii + MB : M;
-        for (size_t kk = 0; kk < K; kk += KB) {
-            size_t k_end = (kk + KB < K) ? kk + KB : K;
-            for (size_t jj = 0; jj < N; jj += NB) {
-                size_t j_end = (jj + NB < N) ? jj + NB : N;
-
-                for (size_t i = ii; i < m_end; ++i) {
-                    for (size_t k = kk; k < k_end; ++k) {
-                        float a_val = alpha * (transA ? A[k * lda + i] : A[i * lda + k]);
-                        for (size_t j = jj; j < j_end; ++j) {
-                            float b_val = transB ? B[j * ldb + k] : B[k * ldb + j];
-                            C[i * ldc + j] += a_val * b_val;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    rcre_linalg_gemm_f32_ex(transA, transB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, nullptr);
 }
 
 /* ========================================================================= */
@@ -47372,13 +57388,227 @@ void rcre_gpt_backward(RCRE_GPTModel *model, RCRE_GPTActs *acts, const int *inpu
 /* --- Source: kv_cache.c --- */
 /**
  * @file kv_cache.c
- * @brief RCRE Key-Value (KV) Cache Engine for O(1) Autoregressive Generation (ISO C23)
+ * @brief RCRE Key-Value (KV) Cache Engine with F32/F16/Q8 Storage, SIMD Decode
+ *        and Batched Prefill (ISO C23)
  */
 
 #ifdef RCRE_ENABLE_PROFILING
 #endif
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
-RCRE_KVCache* rcre_kv_cache_create(RCRE_GPTConfig config, RCRE_Arena *arena) {
+static inline size_t kv_slot_index(const RCRE_KVCache *cache, int l, int h, int pos) {
+    return ((size_t)l * (size_t)cache->num_heads + (size_t)h) * (size_t)cache->max_seq_len + (size_t)pos;
+}
+
+static inline void kv_store_vec(RCRE_KVCache *cache, bool is_val, int l, int h, int pos, const float *src) {
+    size_t slot = kv_slot_index(cache, l, h, pos);
+    size_t d_k = (size_t)cache->head_dim;
+    size_t elem_off = slot * d_k;
+
+    if (cache->dtype == RCRE_KV_F32) {
+        float *dst = (float*)(is_val ? cache->v_data : cache->k_data) + elem_off;
+        memcpy(dst, src, d_k * sizeof(float));
+    } else if (cache->dtype == RCRE_KV_F16) {
+        uint16_t *dst = (uint16_t*)(is_val ? cache->v_data : cache->k_data) + elem_off;
+        rcre_f32_to_f16(src, dst, d_k);
+    } else {
+        int8_t *dst = (int8_t*)(is_val ? cache->v_data : cache->k_data) + elem_off;
+        float *scales = is_val ? cache->v_scales : cache->k_scales;
+        float amax = 0.0f;
+        for (size_t d = 0; d < d_k; d++) {
+            float a = fabsf(src[d]);
+            if (a > amax) amax = a;
+        }
+        float scale = amax / 127.0f;
+        float inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        scales[slot] = scale;
+        for (size_t d = 0; d < d_k; d++) {
+            long q = lrintf(src[d] * inv_scale);
+            if (q > 127L) q = 127L;
+            if (q < -127L) q = -127L;
+            dst[d] = (int8_t)q;
+        }
+    }
+}
+
+static inline float kv_dot_slot(const RCRE_KVCache *cache, int l, int h, int s, const float *q_head) {
+    size_t slot = kv_slot_index(cache, l, h, s);
+    size_t d_k = (size_t)cache->head_dim;
+    size_t elem_off = slot * d_k;
+
+    if (cache->dtype == RCRE_KV_F32) {
+        const float *k_slot = (const float*)cache->k_data + elem_off;
+        return rcre_hal.dot_f32(q_head, k_slot, d_k);
+    }
+    if (cache->dtype == RCRE_KV_F16) {
+        const uint16_t *k_slot = (const uint16_t*)cache->k_data + elem_off;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        float32x4_t acc = vdupq_n_f32(0.0f);
+        size_t d = 0;
+        for (; d + 4 <= d_k; d += 4) {
+            float16x4_t hk = vld1_f16((const float16_t*)(k_slot + d));
+            float32x4_t fk = vcvt_f32_f16(hk);
+            float32x4_t fq = vld1q_f32(q_head + d);
+            acc = vaddq_f32(acc, vmulq_f32(fq, fk));
+        }
+        float sum = vaddvq_f32(acc);
+        for (; d < d_k; d++) {
+            float fk = 0.0f;
+            rcre_f16_to_f32(k_slot + d, &fk, 1);
+            sum += q_head[d] * fk;
+        }
+        return sum;
+#else
+        float tmp[512];
+        if (d_k <= 512) {
+            rcre_f16_to_f32(k_slot, tmp, d_k);
+            return rcre_hal.dot_f32(q_head, tmp, d_k);
+        }
+        float sum = 0.0f;
+        for (size_t off = 0; off < d_k; off += 512) {
+            size_t chunk = (d_k - off < 512) ? (d_k - off) : 512;
+            rcre_f16_to_f32(k_slot + off, tmp, chunk);
+            sum += rcre_hal.dot_f32(q_head + off, tmp, chunk);
+        }
+        return sum;
+#endif
+    }
+
+    const int8_t *k_slot = (const int8_t*)cache->k_data + elem_off;
+    float k_scale = cache->k_scales[slot];
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    size_t d = 0;
+    for (; d + 8 <= d_k; d += 8) {
+        int8x8_t q8 = vld1_s8(k_slot + d);
+        int16x8_t q16 = vmovl_s8(q8);
+        int32x4_t lo = vmovl_s16(vget_low_s16(q16));
+        int32x4_t hi = vmovl_s16(vget_high_s16(q16));
+        acc0 = vaddq_f32(acc0, vmulq_f32(vld1q_f32(q_head + d),     vcvtq_f32_s32(lo)));
+        acc1 = vaddq_f32(acc1, vmulq_f32(vld1q_f32(q_head + d + 4), vcvtq_f32_s32(hi)));
+    }
+    float sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+    for (; d < d_k; d++) {
+        sum += q_head[d] * (float)k_slot[d];
+    }
+    return sum * k_scale;
+#else
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    size_t d = 0;
+    for (; d + 4 <= d_k; d += 4) {
+        s0 += q_head[d]     * (float)k_slot[d];
+        s1 += q_head[d + 1] * (float)k_slot[d + 1];
+        s2 += q_head[d + 2] * (float)k_slot[d + 2];
+        s3 += q_head[d + 3] * (float)k_slot[d + 3];
+    }
+    float sum = (s0 + s1) + (s2 + s3);
+    for (; d < d_k; d++) {
+        sum += q_head[d] * (float)k_slot[d];
+    }
+    return sum * k_scale;
+#endif
+}
+
+static inline void kv_axpy_slot(const RCRE_KVCache *cache, int l, int h, int s, float w, float *out_head) {
+    size_t slot = kv_slot_index(cache, l, h, s);
+    size_t d_k = (size_t)cache->head_dim;
+    size_t elem_off = slot * d_k;
+
+    if (cache->dtype == RCRE_KV_F32) {
+        const float *v_slot = (const float*)cache->v_data + elem_off;
+        rcre_hal.axpy_f32(d_k, w, v_slot, out_head);
+        return;
+    }
+    if (cache->dtype == RCRE_KV_F16) {
+        const uint16_t *v_slot = (const uint16_t*)cache->v_data + elem_off;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        float32x4_t vw = vdupq_n_f32(w);
+        size_t d = 0;
+        for (; d + 4 <= d_k; d += 4) {
+            float16x4_t hv = vld1_f16((const float16_t*)(v_slot + d));
+            float32x4_t fv = vcvt_f32_f16(hv);
+            float32x4_t fo = vld1q_f32(out_head + d);
+            vst1q_f32(out_head + d, vaddq_f32(fo, vmulq_f32(vw, fv)));
+        }
+        for (; d < d_k; d++) {
+            float fv = 0.0f;
+            rcre_f16_to_f32(v_slot + d, &fv, 1);
+            out_head[d] += w * fv;
+        }
+#else
+        float tmp[512];
+        if (d_k <= 512) {
+            rcre_f16_to_f32(v_slot, tmp, d_k);
+            rcre_hal.axpy_f32(d_k, w, tmp, out_head);
+        } else {
+            for (size_t off = 0; off < d_k; off += 512) {
+                size_t chunk = (d_k - off < 512) ? (d_k - off) : 512;
+                rcre_f16_to_f32(v_slot + off, tmp, chunk);
+                rcre_hal.axpy_f32(chunk, w, tmp, out_head + off);
+            }
+        }
+#endif
+        return;
+    }
+
+    const int8_t *v_slot = (const int8_t*)cache->v_data + elem_off;
+    float ws = w * cache->v_scales[slot];
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t vws = vdupq_n_f32(ws);
+    size_t d = 0;
+    for (; d + 8 <= d_k; d += 8) {
+        int8x8_t q8 = vld1_s8(v_slot + d);
+        int16x8_t q16 = vmovl_s8(q8);
+        int32x4_t lo = vmovl_s16(vget_low_s16(q16));
+        int32x4_t hi = vmovl_s16(vget_high_s16(q16));
+        float32x4_t o0 = vld1q_f32(out_head + d);
+        float32x4_t o1 = vld1q_f32(out_head + d + 4);
+        vst1q_f32(out_head + d,     vaddq_f32(o0, vmulq_f32(vws, vcvtq_f32_s32(lo))));
+        vst1q_f32(out_head + d + 4, vaddq_f32(o1, vmulq_f32(vws, vcvtq_f32_s32(hi))));
+    }
+    for (; d < d_k; d++) {
+        out_head[d] += ws * (float)v_slot[d];
+    }
+#else
+    size_t d = 0;
+    for (; d + 4 <= d_k; d += 4) {
+        out_head[d]     += ws * (float)v_slot[d];
+        out_head[d + 1] += ws * (float)v_slot[d + 1];
+        out_head[d + 2] += ws * (float)v_slot[d + 2];
+        out_head[d + 3] += ws * (float)v_slot[d + 3];
+    }
+    for (; d < d_k; d++) {
+        out_head[d] += ws * (float)v_slot[d];
+    }
+#endif
+}
+
+static void kv_dequant_head(const RCRE_KVCache *cache, bool is_val, int l, int h, int total_T, float *dst) {
+    size_t base_slot = kv_slot_index(cache, l, h, 0);
+    size_t d_k = (size_t)cache->head_dim;
+    size_t total_elems = (size_t)total_T * d_k;
+
+    if (cache->dtype == RCRE_KV_F16) {
+        const uint16_t *src = (const uint16_t*)(is_val ? cache->v_data : cache->k_data) + base_slot * d_k;
+        rcre_f16_to_f32(src, dst, total_elems);
+    } else if (cache->dtype == RCRE_KV_Q8) {
+        const int8_t *src = (const int8_t*)(is_val ? cache->v_data : cache->k_data) + base_slot * d_k;
+        const float *scales = (is_val ? cache->v_scales : cache->k_scales) + base_slot;
+        for (int s = 0; s < total_T; s++) {
+            float sc = scales[s];
+            const int8_t *row = src + (size_t)s * d_k;
+            float *out = dst + (size_t)s * d_k;
+            for (size_t d = 0; d < d_k; d++) {
+                out[d] = sc * (float)row[d];
+            }
+        }
+    }
+}
+
+RCRE_KVCache* rcre_kv_cache_create_ex(RCRE_GPTConfig config, RCRE_KVDType dtype, RCRE_Arena *arena) {
     /* The cache layout must match what the attention kernels index with
      * (d_k = embed_dim / num_heads); a mismatched head_dim here would cause
      * out-of-bounds cache writes during forward_token. */
@@ -47387,30 +57617,70 @@ RCRE_KVCache* rcre_kv_cache_create(RCRE_GPTConfig config, RCRE_Arena *arena) {
         config.head_dim != config.embed_dim / config.num_heads) {
         return nullptr;
     }
+    size_t elem_size = 0;
+    switch (dtype) {
+        case RCRE_KV_F32: elem_size = sizeof(float); break;
+        case RCRE_KV_F16: elem_size = sizeof(uint16_t); break;
+        case RCRE_KV_Q8:  elem_size = sizeof(int8_t); break;
+        default: return nullptr;
+    }
+
     bool owns_heap = (arena == nullptr);
     RCRE_KVCache *cache = (RCRE_KVCache*)rcre_transformer_alloc_mem(arena, sizeof(RCRE_KVCache), alignof(RCRE_KVCache));
     if (!cache) return nullptr;
+    memset(cache, 0, sizeof(*cache));
 
     int L = config.num_layers;
     int H = config.num_heads;
     int max_T = config.seq_len;
     int d_k = config.head_dim;
-    size_t size = (size_t)L * H * max_T * d_k;
+    size_t slots = (size_t)L * (size_t)H * (size_t)max_T;
+    size_t elems = slots * (size_t)d_k;
+    size_t data_bytes = elems * elem_size;
+    size_t scale_bytes = (dtype == RCRE_KV_Q8) ? (slots * sizeof(float)) : 0;
 
-    cache->k = (float*)rcre_transformer_alloc_mem(arena, sizeof(float) * size, 64);
-    cache->v = (float*)rcre_transformer_alloc_mem(arena, sizeof(float) * size, 64);
+    cache->dtype = dtype;
+    cache->num_layers = L;
+    cache->num_heads = H;
+    cache->head_dim = d_k;
     cache->max_seq_len = max_T;
     cache->current_pos = 0;
     cache->arena = arena;
     cache->owns_heap = owns_heap;
+    cache->storage_bytes = 2u * (data_bytes + scale_bytes);
 
-    if (!cache->k || !cache->v) {
+    cache->k_data = rcre_transformer_alloc_mem(arena, data_bytes, 64);
+    cache->v_data = rcre_transformer_alloc_mem(arena, data_bytes, 64);
+    if (!cache->k_data || !cache->v_data) {
         rcre_kv_cache_free(cache);
         return nullptr;
     }
-    memset(cache->k, 0, sizeof(float) * size);
-    memset(cache->v, 0, sizeof(float) * size);
+    memset(cache->k_data, 0, data_bytes);
+    memset(cache->v_data, 0, data_bytes);
+
+    if (dtype == RCRE_KV_Q8) {
+        cache->k_scales = (float*)rcre_transformer_alloc_mem(arena, scale_bytes, 64);
+        cache->v_scales = (float*)rcre_transformer_alloc_mem(arena, scale_bytes, 64);
+        if (!cache->k_scales || !cache->v_scales) {
+            rcre_kv_cache_free(cache);
+            return nullptr;
+        }
+        memset(cache->k_scales, 0, scale_bytes);
+        memset(cache->v_scales, 0, scale_bytes);
+    }
+
+    if (dtype == RCRE_KV_F32) {
+        cache->k = (float*)cache->k_data;
+        cache->v = (float*)cache->v_data;
+    } else {
+        cache->k = nullptr;
+        cache->v = nullptr;
+    }
     return cache;
+}
+
+RCRE_KVCache* rcre_kv_cache_create(RCRE_GPTConfig config, RCRE_Arena *arena) {
+    return rcre_kv_cache_create_ex(config, RCRE_KV_F32, arena);
 }
 
 void rcre_kv_cache_reset(RCRE_KVCache *cache) {
@@ -47422,8 +57692,10 @@ void rcre_kv_cache_reset(RCRE_KVCache *cache) {
 void rcre_kv_cache_free(RCRE_KVCache *cache) {
     if (!cache) return;
     if (cache->owns_heap) {
-        if (cache->k) free(cache->k);
-        if (cache->v) free(cache->v);
+        if (cache->k_data) free(cache->k_data);
+        if (cache->v_data) free(cache->v_data);
+        if (cache->k_scales) free(cache->k_scales);
+        if (cache->v_scales) free(cache->v_scales);
         free(cache);
     }
 }
@@ -47439,6 +57711,8 @@ bool rcre_gpt_forward_token(
 #ifdef RCRE_ENABLE_PROFILING
     RCRE_ProfScope prof_z = rcre_prof_scope_begin(rcre_prof_global(), "gpt_forward_token");
 #endif
+    if (!rcre_hal.dot_f32) rcre_hal_init();
+
     const RCRE_GPTConfig *cfg = &model->config;
     int C = cfg->embed_dim;
     int H = cfg->num_heads;
@@ -47449,29 +57723,27 @@ bool rcre_gpt_forward_token(
     int d_k = cfg->head_dim;
     float scale = 1.0f / sqrtf((float)d_k);
 
-    if (pos < 0 || pos >= max_T || token < 0 || token >= V) {
+    if (pos < 0 || pos >= max_T || token < 0 || token >= V ||
+        cache->num_layers != L || cache->num_heads != H || cache->head_dim != d_k ||
+        pos >= cache->max_seq_len) {
 #ifdef RCRE_ENABLE_PROFILING
         rcre_prof_scope_end(&prof_z);
 #endif
         return false;
     }
 
-    /*
-     * Local buffers via the scratch pool: arena-resident models bump the
-     * model's arena (rolled back per token); heap models malloc with checks.
-     */
     GPTScratch scratch = {0};
     gpt_scratch_begin(&scratch, model->arena);
-    float *x        = gpt_scratch_alloc(&scratch, sizeof(float) * C);
-    float *x_norm   = gpt_scratch_alloc(&scratch, sizeof(float) * C);
-    float *q        = gpt_scratch_alloc(&scratch, sizeof(float) * C);
-    float *k        = gpt_scratch_alloc(&scratch, sizeof(float) * C);
-    float *v        = gpt_scratch_alloc(&scratch, sizeof(float) * C);
-    float *att_out  = gpt_scratch_alloc(&scratch, sizeof(float) * C);
-    float *proj_out = gpt_scratch_alloc(&scratch, sizeof(float) * C);
-    float *fc1_out  = gpt_scratch_alloc(&scratch, sizeof(float) * M);
-    float *gelu_out = gpt_scratch_alloc(&scratch, sizeof(float) * M);
-    float *fc2_out  = gpt_scratch_alloc(&scratch, sizeof(float) * C);
+    float *x        = gpt_scratch_alloc(&scratch, sizeof(float) * (size_t)C);
+    float *x_norm   = gpt_scratch_alloc(&scratch, sizeof(float) * (size_t)C);
+    float *q        = gpt_scratch_alloc(&scratch, sizeof(float) * (size_t)C);
+    float *k        = gpt_scratch_alloc(&scratch, sizeof(float) * (size_t)C);
+    float *v        = gpt_scratch_alloc(&scratch, sizeof(float) * (size_t)C);
+    float *att_out  = gpt_scratch_alloc(&scratch, sizeof(float) * (size_t)C);
+    float *proj_out = gpt_scratch_alloc(&scratch, sizeof(float) * (size_t)C);
+    float *fc1_out  = gpt_scratch_alloc(&scratch, sizeof(float) * (size_t)M);
+    float *gelu_out = gpt_scratch_alloc(&scratch, sizeof(float) * (size_t)M);
+    float *fc2_out  = gpt_scratch_alloc(&scratch, sizeof(float) * (size_t)C);
     float *scores   = gpt_scratch_alloc(&scratch, sizeof(float) * (size_t)(pos + 1));
     if (!x || !x_norm || !q || !k || !v || !att_out || !proj_out ||
         !fc1_out || !gelu_out || !fc2_out || !scores) {
@@ -47484,8 +57756,8 @@ bool rcre_gpt_forward_token(
     float mean = 0.0f, rstd = 0.0f;
 
     /* 1. Embedding: wte[token] + wpe[pos] */
-    const float *wte_row = model->wte + token * C;
-    const float *wpe_row = model->wpe + pos * C;
+    const float *wte_row = model->wte + (size_t)token * (size_t)C;
+    const float *wpe_row = model->wpe + (size_t)pos * (size_t)C;
     for (int c = 0; c < C; c++) {
         x[c] = wte_row[c] + wpe_row[c];
     }
@@ -47502,25 +57774,18 @@ bool rcre_gpt_forward_token(
 
         /* Store k and v into KV-cache at position pos */
         for (int h = 0; h < H; h++) {
-            size_t slot_idx = (size_t)l * (H * max_T * d_k) + (size_t)h * (max_T * d_k) + (size_t)pos * d_k;
-            memcpy(cache->k + slot_idx, k + h * d_k, sizeof(float) * d_k);
-            memcpy(cache->v + slot_idx, v + h * d_k, sizeof(float) * d_k);
+            kv_store_vec(cache, false, l, h, pos, k + (size_t)h * (size_t)d_k);
+            kv_store_vec(cache, true,  l, h, pos, v + (size_t)h * (size_t)d_k);
         }
 
-        /* Attention over cached keys and values */
+        /* SIMD Attention over cached keys and values (row-major AXPY over V) */
         for (int h = 0; h < H; h++) {
-            const float *q_head = q + h * d_k;
-            float *out_head = att_out + h * d_k;
+            const float *q_head = q + (size_t)h * (size_t)d_k;
+            float *out_head = att_out + (size_t)h * (size_t)d_k;
 
             float max_s = -1e9f;
             for (int s = 0; s <= pos; s++) {
-                size_t k_idx = (size_t)l * (H * max_T * d_k) + (size_t)h * (max_T * d_k) + (size_t)s * d_k;
-                const float *k_head = cache->k + k_idx;
-                float dot = 0.0f;
-                for (int d = 0; d < d_k; d++) {
-                    dot += q_head[d] * k_head[d];
-                }
-                dot *= scale;
+                float dot = kv_dot_slot(cache, l, h, s, q_head) * scale;
                 scores[s] = dot;
                 if (dot > max_s) max_s = dot;
             }
@@ -47533,21 +57798,14 @@ bool rcre_gpt_forward_token(
             }
             float inv_sum = 1.0f / sum;
 
-            for (int d = 0; d < d_k; d++) {
-                float val = 0.0f;
-                for (int s = 0; s <= pos; s++) {
-                    size_t v_idx = (size_t)l * (H * max_T * d_k) + (size_t)h * (max_T * d_k) + (size_t)s * d_k;
-                    val += (scores[s] * inv_sum) * cache->v[v_idx + d];
-                }
-                out_head[d] = val;
+            memset(out_head, 0, sizeof(float) * (size_t)d_k);
+            for (int s = 0; s <= pos; s++) {
+                kv_axpy_slot(cache, l, h, s, scores[s] * inv_sum, out_head);
             }
         }
 
         rcre_transformer_linear_forward(proj_out, att_out, w->proj_w, w->proj_b, 1, C, C);
-
-        for (int c = 0; c < C; c++) {
-            x[c] += proj_out[c];
-        }
+        rcre_hal.axpy_f32((size_t)C, 1.0f, proj_out, x);
 
         rcre_transformer_layernorm_forward(x_norm, &mean, &rstd, x, w->ln2_w, w->ln2_b, 1, C);
 
@@ -47555,9 +57813,7 @@ bool rcre_gpt_forward_token(
         rcre_transformer_gelu_forward(gelu_out, fc1_out, M);
         rcre_transformer_linear_forward(fc2_out, gelu_out, w->fc2_w, w->fc2_b, 1, M, C);
 
-        for (int c = 0; c < C; c++) {
-            x[c] += fc2_out[c];
-        }
+        rcre_hal.axpy_f32((size_t)C, 1.0f, fc2_out, x);
     }
 
     /* 3. Final LayerNorm */
@@ -47568,6 +57824,203 @@ bool rcre_gpt_forward_token(
 
     gpt_scratch_end(&scratch);
     cache->current_pos = pos + 1;
+#ifdef RCRE_ENABLE_PROFILING
+    rcre_prof_scope_end(&prof_z);
+#endif
+    return true;
+}
+
+bool rcre_gpt_forward_tokens(
+    RCRE_GPTModel *model,
+    RCRE_KVCache *cache,
+    const int *tokens,
+    int num_tokens,
+    int start_pos,
+    float *out_last_logits
+) {
+    if (!model || !cache || !tokens || num_tokens <= 0 || start_pos < 0) return false;
+    if (num_tokens == 1 && out_last_logits != nullptr) {
+        return rcre_gpt_forward_token(model, cache, tokens[0], start_pos, out_last_logits);
+    }
+
+#ifdef RCRE_ENABLE_PROFILING
+    RCRE_ProfScope prof_z = rcre_prof_scope_begin(rcre_prof_global(), "gpt_forward_tokens");
+#endif
+    if (!rcre_hal.dot_f32) rcre_hal_init();
+
+    const RCRE_GPTConfig *cfg = &model->config;
+    int C = cfg->embed_dim;
+    int H = cfg->num_heads;
+    int L = cfg->num_layers;
+    int M = cfg->mlp_dim;
+    int V = cfg->vocab_size;
+    int max_T = cfg->seq_len;
+    int d_k = cfg->head_dim;
+    int N = num_tokens;
+    int total_T = start_pos + N;
+    float scale = 1.0f / sqrtf((float)d_k);
+
+    if (total_T > max_T || total_T > cache->max_seq_len ||
+        cache->num_layers != L || cache->num_heads != H || cache->head_dim != d_k) {
+#ifdef RCRE_ENABLE_PROFILING
+        rcre_prof_scope_end(&prof_z);
+#endif
+        return false;
+    }
+    for (int t = 0; t < N; t++) {
+        if (tokens[t] < 0 || tokens[t] >= V) {
+#ifdef RCRE_ENABLE_PROFILING
+            rcre_prof_scope_end(&prof_z);
+#endif
+            return false;
+        }
+    }
+
+    size_t nc = (size_t)N * (size_t)C;
+    size_t nm = (size_t)N * (size_t)M;
+    GPTScratch scratch = {0};
+    gpt_scratch_begin(&scratch, model->arena);
+    float *x        = gpt_scratch_alloc(&scratch, sizeof(float) * nc);
+    float *x_norm   = gpt_scratch_alloc(&scratch, sizeof(float) * nc);
+    float *q        = gpt_scratch_alloc(&scratch, sizeof(float) * nc);
+    float *k        = gpt_scratch_alloc(&scratch, sizeof(float) * nc);
+    float *v        = gpt_scratch_alloc(&scratch, sizeof(float) * nc);
+    float *att_out  = gpt_scratch_alloc(&scratch, sizeof(float) * nc);
+    float *proj_out = gpt_scratch_alloc(&scratch, sizeof(float) * nc);
+    float *fc1_out  = gpt_scratch_alloc(&scratch, sizeof(float) * nm);
+    float *gelu_out = gpt_scratch_alloc(&scratch, sizeof(float) * nm);
+    float *fc2_out  = gpt_scratch_alloc(&scratch, sizeof(float) * nc);
+    float *scores   = gpt_scratch_alloc(&scratch, sizeof(float) * (size_t)N * (size_t)total_T);
+    float *mean     = gpt_scratch_alloc(&scratch, sizeof(float) * (size_t)N);
+    float *rstd     = gpt_scratch_alloc(&scratch, sizeof(float) * (size_t)N);
+    float *k_panel  = nullptr;
+    float *v_panel  = nullptr;
+    if (cache->dtype != RCRE_KV_F32) {
+        size_t panel_bytes = sizeof(float) * (size_t)total_T * (size_t)d_k;
+        k_panel = gpt_scratch_alloc(&scratch, panel_bytes);
+        v_panel = gpt_scratch_alloc(&scratch, panel_bytes);
+    }
+
+    if (!x || !x_norm || !q || !k || !v || !att_out || !proj_out ||
+        !fc1_out || !gelu_out || !fc2_out || !scores || !mean || !rstd ||
+        (cache->dtype != RCRE_KV_F32 && (!k_panel || !v_panel))) {
+        gpt_scratch_end(&scratch);
+#ifdef RCRE_ENABLE_PROFILING
+        rcre_prof_scope_end(&prof_z);
+#endif
+        return false;
+    }
+
+    /* 1. Batched Embedding: wte[tokens[t]] + wpe[start_pos + t] */
+    for (int t = 0; t < N; t++) {
+        const float *wte_row = model->wte + (size_t)tokens[t] * (size_t)C;
+        const float *wpe_row = model->wpe + (size_t)(start_pos + t) * (size_t)C;
+        float *x_row = x + (size_t)t * (size_t)C;
+        for (int c = 0; c < C; c++) {
+            x_row[c] = wte_row[c] + wpe_row[c];
+        }
+    }
+
+    /* 2. Batched Transformer Blocks via BLIS-style GEMM */
+    for (int l = 0; l < L; l++) {
+        RCRE_GPTBlockWeights *w = &model->blocks[l];
+
+        rcre_transformer_layernorm_forward(x_norm, mean, rstd, x, w->ln1_w, w->ln1_b, N, C);
+        rcre_transformer_linear_forward(q, x_norm, w->q_w, w->q_b, N, C, C);
+        rcre_transformer_linear_forward(k, x_norm, w->k_w, w->k_b, N, C, C);
+        rcre_transformer_linear_forward(v, x_norm, w->v_w, w->v_b, N, C, C);
+
+        /* Populate KV-cache for all N tokens */
+        for (int t = 0; t < N; t++) {
+            const float *k_row = k + (size_t)t * (size_t)C;
+            const float *v_row = v + (size_t)t * (size_t)C;
+            for (int h = 0; h < H; h++) {
+                kv_store_vec(cache, false, l, h, start_pos + t, k_row + (size_t)h * (size_t)d_k);
+                kv_store_vec(cache, true,  l, h, start_pos + t, v_row + (size_t)h * (size_t)d_k);
+            }
+        }
+
+        /* Per-head GEMM Attention: scores = scale * Q_h * K_h^T, att = softmax(scores) * V_h */
+        for (int h = 0; h < H; h++) {
+            const float *K_h = nullptr;
+            const float *V_h = nullptr;
+            if (cache->dtype == RCRE_KV_F32) {
+                size_t base_off = kv_slot_index(cache, l, h, 0) * (size_t)d_k;
+                K_h = (const float*)cache->k_data + base_off;
+                V_h = (const float*)cache->v_data + base_off;
+            } else {
+                kv_dequant_head(cache, false, l, h, total_T, k_panel);
+                kv_dequant_head(cache, true,  l, h, total_T, v_panel);
+                K_h = k_panel;
+                V_h = v_panel;
+            }
+
+            rcre_linalg_gemm_f32_ex(
+                false, true,
+                (size_t)N, (size_t)total_T, (size_t)d_k,
+                scale,
+                q + (size_t)h * (size_t)d_k, (size_t)C,
+                K_h, (size_t)d_k,
+                0.0f,
+                scores, (size_t)total_T,
+                model->arena
+            );
+
+            /* Causal mask + softmax per query row */
+            for (int tq = 0; tq < N; tq++) {
+                int max_k = start_pos + tq;
+                float *row = scores + (size_t)tq * (size_t)total_T;
+                float max_s = -1e9f;
+                for (int tk = 0; tk <= max_k; tk++) {
+                    if (row[tk] > max_s) max_s = row[tk];
+                }
+                float sum = 0.0f;
+                for (int tk = 0; tk <= max_k; tk++) {
+                    float e = expf(row[tk] - max_s);
+                    row[tk] = e;
+                    sum += e;
+                }
+                float inv_sum = 1.0f / sum;
+                for (int tk = 0; tk <= max_k; tk++) {
+                    row[tk] *= inv_sum;
+                }
+                for (int tk = max_k + 1; tk < total_T; tk++) {
+                    row[tk] = 0.0f;
+                }
+            }
+
+            rcre_linalg_gemm_f32_ex(
+                false, false,
+                (size_t)N, (size_t)d_k, (size_t)total_T,
+                1.0f,
+                scores, (size_t)total_T,
+                V_h, (size_t)d_k,
+                0.0f,
+                att_out + (size_t)h * (size_t)d_k, (size_t)C,
+                model->arena
+            );
+        }
+
+        rcre_transformer_linear_forward(proj_out, att_out, w->proj_w, w->proj_b, N, C, C);
+        rcre_hal.axpy_f32(nc, 1.0f, proj_out, x);
+
+        rcre_transformer_layernorm_forward(x_norm, mean, rstd, x, w->ln2_w, w->ln2_b, N, C);
+        rcre_transformer_linear_forward(fc1_out, x_norm, w->fc1_w, w->fc1_b, N, C, M);
+        rcre_transformer_gelu_forward(gelu_out, fc1_out, N * M);
+        rcre_transformer_linear_forward(fc2_out, gelu_out, w->fc2_w, w->fc2_b, N, M, C);
+        rcre_hal.axpy_f32(nc, 1.0f, fc2_out, x);
+    }
+
+    /* 3 & 4. Final LayerNorm + LM Head on last token only (when requested) */
+    if (out_last_logits != nullptr) {
+        float m_last = 0.0f, r_last = 0.0f;
+        const float *x_last = x + (size_t)(N - 1) * (size_t)C;
+        rcre_transformer_layernorm_forward(x_norm, &m_last, &r_last, x_last, model->ln_f_w, model->ln_f_b, 1, C);
+        rcre_transformer_linear_forward(out_last_logits, x_norm, model->head_w, nullptr, 1, C, V);
+    }
+
+    gpt_scratch_end(&scratch);
+    cache->current_pos = total_T;
 #ifdef RCRE_ENABLE_PROFILING
     rcre_prof_scope_end(&prof_z);
 #endif
@@ -48371,15 +58824,13 @@ int rcre_gpt_generate(
         return 0;
     }
 
-    /* 1. Prefill Phase */
-    for (int t = 0; t < prompt_len; t++) {
-        if (!rcre_gpt_forward_token(model, cache, prompt_tokens[t], t, logits)) {
-            printf("\n");
-            free(logits);
-            rcre_kv_cache_free(cache);
-            free(prompt_tokens);
-            return 0;
-        }
+    /* 1. Batched Prefill Phase */
+    if (!rcre_gpt_forward_tokens(model, cache, prompt_tokens, prompt_len, 0, logits)) {
+        printf("\n");
+        free(logits);
+        rcre_kv_cache_free(cache);
+        free(prompt_tokens);
+        return 0;
     }
 
     /* 2. Autoregressive Generation */
@@ -52154,6 +62605,913 @@ RCRE_Tensor* rcre_dit_sample_ddim(
                                 out_arena, scratch, num_samples, ddim_steps, eta, rng, 128);
 }
 
+/* --- Source: text_dit.c --- */
+/**
+ * @file text_dit.c
+ * @brief Text-Conditioned Diffusion Transformer (RCRE_TextDiT) with CFG & Streaming DDIM
+ *        and 4x Spatial Convolutional VAE (RCRE_SpatialVAE) for Latent Diffusion.
+ *
+ * Part of Recep's Code Run Everywhere (RCRE).
+ * Strict ISO C23 compliant, zero external dependencies, zero hot-loop heap allocations.
+ */
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+static const char* gen_td_fmt_label(RCRE_Arena* arena, const char* prefix, size_t layer, const char* name) {
+    char* buf = (char*)rcre_arena_alloc(arena, 56, 8);
+    if (!buf) return nullptr;
+    snprintf(buf, 56, "%s.b%zu.%s", prefix, layer, name);
+    return buf;
+}
+
+/* ========================================================================= */
+/* 1. Text-Conditioned Diffusion Transformer (RCRE_TextDiT)                  */
+/* ========================================================================= */
+
+RCRE_TextDiT* rcre_textdit_create(RCRE_Arena* arena, RCRE_TextDiTConfig cfg, uint64_t* rng) {
+    if (!arena || !rng || cfg.in_channels == 0 || cfg.patch_size == 0 ||
+        cfg.height == 0 || cfg.width == 0 ||
+        (cfg.height % cfg.patch_size) != 0 || (cfg.width % cfg.patch_size) != 0 ||
+        cfg.embed_dim < 2 || (cfg.embed_dim & 1U) != 0 ||
+        cfg.num_heads == 0 || (cfg.embed_dim % cfg.num_heads) != 0 ||
+        cfg.num_layers == 0 || cfg.mlp_dim == 0 ||
+        cfg.vocab_size == 0 || cfg.max_tokens == 0) {
+        return nullptr;
+    }
+
+    RCRE_TextDiT* m = (RCRE_TextDiT*)rcre_arena_alloc(arena, sizeof(RCRE_TextDiT), alignof(RCRE_TextDiT));
+    if (!m) return nullptr;
+    memset(m, 0, sizeof(*m));
+
+    m->cfg         = cfg;
+    m->num_patches = (cfg.height / cfg.patch_size) * (cfg.width / cfg.patch_size);
+    m->patch_dim   = cfg.in_channels * cfg.patch_size * cfg.patch_size;
+    size_t C       = cfg.embed_dim;
+    size_t M       = cfg.mlp_dim;
+
+    /* Image patch embedder */
+    m->patch_w = rcre_tensor_alloc_2d(arena, m->patch_dim, C);
+    m->patch_b = rcre_tensor_alloc_1d(arena, C);
+    m->pos_emb = rcre_tensor_alloc_2d(arena, m->num_patches, C);
+
+    /* Timestep MLP */
+    m->time_fc1_w = rcre_tensor_alloc_2d(arena, C, C);
+    m->time_fc1_b = rcre_tensor_alloc_1d(arena, C);
+    m->time_fc2_w = rcre_tensor_alloc_2d(arena, C, C);
+    m->time_fc2_b = rcre_tensor_alloc_1d(arena, C);
+
+    /* 1-layer Sequence-Aware Transformer Text Encoder */
+    m->txt_tok_emb = rcre_tensor_alloc_2d(arena, cfg.vocab_size, C);
+    m->txt_pos_emb = rcre_tensor_alloc_2d(arena, cfg.max_tokens, C);
+    m->txt_ln1_g   = rcre_tensor_alloc_1d(arena, C);
+    m->txt_ln1_b   = rcre_tensor_alloc_1d(arena, C);
+    m->txt_wq      = rcre_tensor_alloc_2d(arena, C, C);
+    m->txt_bq      = rcre_tensor_alloc_1d(arena, C);
+    m->txt_wk      = rcre_tensor_alloc_2d(arena, C, C);
+    m->txt_bk      = rcre_tensor_alloc_1d(arena, C);
+    m->txt_wv      = rcre_tensor_alloc_2d(arena, C, C);
+    m->txt_bv      = rcre_tensor_alloc_1d(arena, C);
+    m->txt_wo      = rcre_tensor_alloc_2d(arena, C, C);
+    m->txt_bo      = rcre_tensor_alloc_1d(arena, C);
+    m->txt_ln2_g   = rcre_tensor_alloc_1d(arena, C);
+    m->txt_ln2_b   = rcre_tensor_alloc_1d(arena, C);
+    m->txt_fc1_w   = rcre_tensor_alloc_2d(arena, C, M);
+    m->txt_fc1_b   = rcre_tensor_alloc_1d(arena, M);
+    m->txt_fc2_w   = rcre_tensor_alloc_2d(arena, M, C);
+    m->txt_fc2_b   = rcre_tensor_alloc_1d(arena, C);
+    m->txt_ln_f_g  = rcre_tensor_alloc_1d(arena, C);
+    m->txt_ln_f_b  = rcre_tensor_alloc_1d(arena, C);
+    m->txt_proj1_w = rcre_tensor_alloc_2d(arena, C, C);
+    m->txt_proj1_b = rcre_tensor_alloc_1d(arena, C);
+    m->txt_proj2_w = rcre_tensor_alloc_2d(arena, C, C);
+    m->txt_proj2_b = rcre_tensor_alloc_1d(arena, C);
+
+    /* DiT blocks & final head */
+    m->blocks      = (RCRE_DiTBlock*)rcre_arena_alloc(arena, cfg.num_layers * sizeof(RCRE_DiTBlock), alignof(RCRE_DiTBlock));
+    m->final_ada_w = rcre_tensor_alloc_2d(arena, C, 2U * C);
+    m->final_ada_b = rcre_tensor_alloc_1d(arena, 2U * C);
+    m->final_w     = rcre_tensor_alloc_2d(arena, C, m->patch_dim);
+    m->final_b     = rcre_tensor_alloc_1d(arena, m->patch_dim);
+
+    if (!m->patch_w || !m->patch_b || !m->pos_emb ||
+        !m->time_fc1_w || !m->time_fc1_b || !m->time_fc2_w || !m->time_fc2_b ||
+        !m->txt_tok_emb || !m->txt_pos_emb || !m->txt_ln1_g || !m->txt_ln1_b ||
+        !m->txt_wq || !m->txt_bq || !m->txt_wk || !m->txt_bk ||
+        !m->txt_wv || !m->txt_bv || !m->txt_wo || !m->txt_bo ||
+        !m->txt_ln2_g || !m->txt_ln2_b || !m->txt_fc1_w || !m->txt_fc1_b ||
+        !m->txt_fc2_w || !m->txt_fc2_b || !m->txt_ln_f_g || !m->txt_ln_f_b ||
+        !m->txt_proj1_w || !m->txt_proj1_b || !m->txt_proj2_w || !m->txt_proj2_b ||
+        !m->blocks || !m->final_ada_w || !m->final_ada_b || !m->final_w || !m->final_b) {
+        return nullptr;
+    }
+
+    /* Standard DiT / Transformer initializations */
+    rcre_tensor_init_xavier(m->patch_w, m->patch_dim, C, rng);
+    rcre_tensor_fill_normal(m->pos_emb, 0.0f, 0.02f, rng);
+    rcre_tensor_init_xavier(m->time_fc1_w, C, C, rng);
+    rcre_tensor_init_xavier(m->time_fc2_w, C, C, rng);
+
+    rcre_tensor_fill_normal(m->txt_tok_emb, 0.0f, 0.02f, rng);
+    rcre_tensor_fill_normal(m->txt_pos_emb, 0.0f, 0.02f, rng);
+    rcre_tensor_ones(m->txt_ln1_g);
+    rcre_tensor_ones(m->txt_ln2_g);
+    rcre_tensor_ones(m->txt_ln_f_g);
+    rcre_tensor_init_xavier(m->txt_wq, C, C, rng);
+    rcre_tensor_init_xavier(m->txt_wk, C, C, rng);
+    rcre_tensor_init_xavier(m->txt_wv, C, C, rng);
+    rcre_tensor_init_xavier(m->txt_wo, C, C, rng);
+    rcre_tensor_init_xavier(m->txt_fc1_w, C, M, rng);
+    rcre_tensor_init_xavier(m->txt_fc2_w, M, C, rng);
+    rcre_tensor_init_xavier(m->txt_proj1_w, C, C, rng);
+    rcre_tensor_init_xavier(m->txt_proj2_w, C, C, rng);
+
+    /* AdaLN-Zero output head starts at zero */
+    rcre_tensor_zeros(m->final_ada_w);
+    rcre_tensor_zeros(m->final_ada_b);
+    rcre_tensor_zeros(m->final_w);
+    rcre_tensor_zeros(m->final_b);
+
+    m->patch_w->label     = "tdit.patch.w";     m->patch_b->label     = "tdit.patch.b";
+    m->pos_emb->label     = "tdit.pos_emb";
+    m->time_fc1_w->label  = "tdit.time1.w";     m->time_fc1_b->label  = "tdit.time1.b";
+    m->time_fc2_w->label  = "tdit.time2.w";     m->time_fc2_b->label  = "tdit.time2.b";
+    m->txt_tok_emb->label = "tdit.txt.tok_emb"; m->txt_pos_emb->label = "tdit.txt.pos_emb";
+    m->txt_ln1_g->label   = "tdit.txt.ln1.g";   m->txt_ln1_b->label   = "tdit.txt.ln1.b";
+    m->txt_wq->label      = "tdit.txt.wq";      m->txt_bq->label      = "tdit.txt.bq";
+    m->txt_wk->label      = "tdit.txt.wk";      m->txt_bk->label      = "tdit.txt.bk";
+    m->txt_wv->label      = "tdit.txt.wv";      m->txt_bv->label      = "tdit.txt.bv";
+    m->txt_wo->label      = "tdit.txt.wo";      m->txt_bo->label      = "tdit.txt.bo";
+    m->txt_ln2_g->label   = "tdit.txt.ln2.g";   m->txt_ln2_b->label   = "tdit.txt.ln2.b";
+    m->txt_fc1_w->label   = "tdit.txt.fc1.w";   m->txt_fc1_b->label   = "tdit.txt.fc1.b";
+    m->txt_fc2_w->label   = "tdit.txt.fc2.w";   m->txt_fc2_b->label   = "tdit.txt.fc2.b";
+    m->txt_ln_f_g->label  = "tdit.txt.lnf.g";   m->txt_ln_f_b->label  = "tdit.txt.lnf.b";
+    m->txt_proj1_w->label = "tdit.txt.proj1.w"; m->txt_proj1_b->label = "tdit.txt.proj1.b";
+    m->txt_proj2_w->label = "tdit.txt.proj2.w"; m->txt_proj2_b->label = "tdit.txt.proj2.b";
+    m->final_ada_w->label = "tdit.final_ada.w"; m->final_ada_b->label = "tdit.final_ada.b";
+    m->final_w->label     = "tdit.final.w";     m->final_b->label     = "tdit.final.b";
+
+    for (size_t l = 0; l < cfg.num_layers; ++l) {
+        RCRE_DiTBlock* b = &m->blocks[l];
+        b->ada_w = rcre_tensor_alloc_2d(arena, C, 6U * C);
+        b->ada_b = rcre_tensor_alloc_1d(arena, 6U * C);
+        b->wq    = rcre_tensor_alloc_2d(arena, C, C); b->bq = rcre_tensor_alloc_1d(arena, C);
+        b->wk    = rcre_tensor_alloc_2d(arena, C, C); b->bk = rcre_tensor_alloc_1d(arena, C);
+        b->wv    = rcre_tensor_alloc_2d(arena, C, C); b->bv = rcre_tensor_alloc_1d(arena, C);
+        b->wo    = rcre_tensor_alloc_2d(arena, C, C); b->bo = rcre_tensor_alloc_1d(arena, C);
+        b->fc1_w = rcre_tensor_alloc_2d(arena, C, M); b->fc1_b = rcre_tensor_alloc_1d(arena, M);
+        b->fc2_w = rcre_tensor_alloc_2d(arena, M, C); b->fc2_b = rcre_tensor_alloc_1d(arena, C);
+
+        if (!b->ada_w || !b->ada_b || !b->wq || !b->bq || !b->wk || !b->bk ||
+            !b->wv || !b->bv || !b->wo || !b->bo || !b->fc1_w || !b->fc1_b ||
+            !b->fc2_w || !b->fc2_b) {
+            return nullptr;
+        }
+
+        rcre_tensor_zeros(b->ada_w);
+        rcre_tensor_zeros(b->ada_b);
+        rcre_tensor_init_xavier(b->wq, C, C, rng);
+        rcre_tensor_init_xavier(b->wk, C, C, rng);
+        rcre_tensor_init_xavier(b->wv, C, C, rng);
+        rcre_tensor_init_xavier(b->wo, C, C, rng);
+        rcre_tensor_init_xavier(b->fc1_w, C, M, rng);
+        rcre_tensor_init_xavier(b->fc2_w, M, C, rng);
+
+        b->ada_w->label = gen_td_fmt_label(arena, "tdit", l, "ada.w");
+        b->ada_b->label = gen_td_fmt_label(arena, "tdit", l, "ada.b");
+        b->wq->label    = gen_td_fmt_label(arena, "tdit", l, "wq");
+        b->bq->label    = gen_td_fmt_label(arena, "tdit", l, "bq");
+        b->wk->label    = gen_td_fmt_label(arena, "tdit", l, "wk");
+        b->bk->label    = gen_td_fmt_label(arena, "tdit", l, "bk");
+        b->wv->label    = gen_td_fmt_label(arena, "tdit", l, "wv");
+        b->bv->label    = gen_td_fmt_label(arena, "tdit", l, "bv");
+        b->wo->label    = gen_td_fmt_label(arena, "tdit", l, "wo");
+        b->bo->label    = gen_td_fmt_label(arena, "tdit", l, "bo");
+        b->fc1_w->label = gen_td_fmt_label(arena, "tdit", l, "fc1.w");
+        b->fc1_b->label = gen_td_fmt_label(arena, "tdit", l, "fc1.b");
+        b->fc2_w->label = gen_td_fmt_label(arena, "tdit", l, "fc2.w");
+        b->fc2_b->label = gen_td_fmt_label(arena, "tdit", l, "fc2.b");
+    }
+
+    return m;
+}
+
+size_t rcre_textdit_param_count(const RCRE_TextDiT* m) {
+    if (!m) return 0;
+    /* 3 (patch/pos) + 4 (time) + 24 (text encoder) + 4 (final) = 35 base params */
+    return 35U + m->cfg.num_layers * 14U;
+}
+
+size_t rcre_textdit_params(const RCRE_TextDiT* m, RCRE_Tensor** out_params, size_t max_params) {
+    size_t needed = rcre_textdit_param_count(m);
+    if (!m || !out_params || max_params < needed) return 0;
+    size_t pos = 0;
+
+    out_params[pos++] = m->patch_w;
+    out_params[pos++] = m->patch_b;
+    out_params[pos++] = m->pos_emb;
+
+    out_params[pos++] = m->time_fc1_w;
+    out_params[pos++] = m->time_fc1_b;
+    out_params[pos++] = m->time_fc2_w;
+    out_params[pos++] = m->time_fc2_b;
+
+    out_params[pos++] = m->txt_tok_emb;
+    out_params[pos++] = m->txt_pos_emb;
+    out_params[pos++] = m->txt_ln1_g;
+    out_params[pos++] = m->txt_ln1_b;
+    out_params[pos++] = m->txt_wq;
+    out_params[pos++] = m->txt_bq;
+    out_params[pos++] = m->txt_wk;
+    out_params[pos++] = m->txt_bk;
+    out_params[pos++] = m->txt_wv;
+    out_params[pos++] = m->txt_bv;
+    out_params[pos++] = m->txt_wo;
+    out_params[pos++] = m->txt_bo;
+    out_params[pos++] = m->txt_ln2_g;
+    out_params[pos++] = m->txt_ln2_b;
+    out_params[pos++] = m->txt_fc1_w;
+    out_params[pos++] = m->txt_fc1_b;
+    out_params[pos++] = m->txt_fc2_w;
+    out_params[pos++] = m->txt_fc2_b;
+    out_params[pos++] = m->txt_ln_f_g;
+    out_params[pos++] = m->txt_ln_f_b;
+    out_params[pos++] = m->txt_proj1_w;
+    out_params[pos++] = m->txt_proj1_b;
+    out_params[pos++] = m->txt_proj2_w;
+    out_params[pos++] = m->txt_proj2_b;
+
+    for (size_t l = 0; l < m->cfg.num_layers; ++l) {
+        const RCRE_DiTBlock* b = &m->blocks[l];
+        out_params[pos++] = b->ada_w; out_params[pos++] = b->ada_b;
+        out_params[pos++] = b->wq;    out_params[pos++] = b->bq;
+        out_params[pos++] = b->wk;    out_params[pos++] = b->bk;
+        out_params[pos++] = b->wv;    out_params[pos++] = b->bv;
+        out_params[pos++] = b->wo;    out_params[pos++] = b->bo;
+        out_params[pos++] = b->fc1_w; out_params[pos++] = b->fc1_b;
+        out_params[pos++] = b->fc2_w; out_params[pos++] = b->fc2_b;
+    }
+
+    out_params[pos++] = m->final_ada_w;
+    out_params[pos++] = m->final_ada_b;
+    out_params[pos++] = m->final_w;
+    out_params[pos++] = m->final_b;
+    return pos;
+}
+
+RCRE_Tensor* rcre_textdit_encode_text(
+    const RCRE_TextDiT* m, RCRE_TensorTape* tape,
+    const size_t* token_ids, size_t batch_size)
+{
+    if (!m || !tape || !token_ids || batch_size == 0) return nullptr;
+    size_t L = m->cfg.max_tokens;
+    size_t C = m->cfg.embed_dim;
+
+    RCRE_Tensor* flat_emb = rcre_autograd_embed_lookup(tape, m->txt_tok_emb, token_ids, batch_size * L);
+    if (!flat_emb) return nullptr;
+
+    size_t seq_shape[3] = { batch_size, L, C };
+    RCRE_Tensor* h = rcre_autograd_reshape(tape, flat_emb, seq_shape, 3);
+    h = rcre_autograd_add_pos_emb_3d(tape, h, m->txt_pos_emb);
+
+    /* 1-layer Pre-LN Transformer Encoder block */
+    RCRE_Tensor* h1 = rcre_autograd_layernorm(tape, h, m->txt_ln1_g, m->txt_ln1_b, 1e-5f);
+    RCRE_Tensor* q  = rcre_autograd_linear(tape, h1, m->txt_wq, m->txt_bq);
+    RCRE_Tensor* k  = rcre_autograd_linear(tape, h1, m->txt_wk, m->txt_bk);
+    RCRE_Tensor* v  = rcre_autograd_linear(tape, h1, m->txt_wv, m->txt_bv);
+    RCRE_Tensor* a  = rcre_autograd_mhsa(tape, q, k, v, m->cfg.num_heads);
+    a = rcre_autograd_linear(tape, a, m->txt_wo, m->txt_bo);
+    h = rcre_autograd_add(tape, h, a);
+
+    RCRE_Tensor* h2 = rcre_autograd_layernorm(tape, h, m->txt_ln2_g, m->txt_ln2_b, 1e-5f);
+    RCRE_Tensor* mlp = rcre_autograd_linear(tape, h2, m->txt_fc1_w, m->txt_fc1_b);
+    mlp = rcre_autograd_gelu(tape, mlp);
+    mlp = rcre_autograd_linear(tape, mlp, m->txt_fc2_w, m->txt_fc2_b);
+    h = rcre_autograd_add(tape, h, mlp);
+
+    h = rcre_autograd_layernorm(tape, h, m->txt_ln_f_g, m->txt_ln_f_b, 1e-5f);
+    RCRE_Tensor* pooled = rcre_autograd_mean_pool_seq(tape, h);
+    RCRE_Tensor* proj = rcre_autograd_linear(tape, pooled, m->txt_proj1_w, m->txt_proj1_b);
+    proj = rcre_autograd_silu(tape, proj);
+    return rcre_autograd_linear(tape, proj, m->txt_proj2_w, m->txt_proj2_b);
+}
+
+RCRE_Tensor* rcre_textdit_forward_cond(
+    const RCRE_TextDiT* m, RCRE_TensorTape* tape,
+    RCRE_Tensor* x_t, const float* timesteps, RCRE_Tensor* txt_emb)
+{
+    if (!m || !tape || !x_t || !timesteps || !txt_emb ||
+        x_t->ndim != 4 ||
+        x_t->shape[1] != m->cfg.in_channels ||
+        x_t->shape[2] != m->cfg.height ||
+        x_t->shape[3] != m->cfg.width ||
+        txt_emb->ndim != 2 ||
+        txt_emb->shape[0] != x_t->shape[0] ||
+        txt_emb->shape[1] != m->cfg.embed_dim) {
+        return nullptr;
+    }
+
+    size_t N = x_t->shape[0];
+    size_t C = m->cfg.embed_dim;
+
+    /* 1. Patchify + linear projection + positional embedding */
+    RCRE_Tensor* x = rcre_autograd_patchify(tape, x_t, m->cfg.patch_size);
+    x = rcre_autograd_linear(tape, x, m->patch_w, m->patch_b);
+    x = rcre_autograd_add_pos_emb_3d(tape, x, m->pos_emb);
+
+    /* 2. Conditioning vector c = silu(time_mlp(sin(t)) + txt_emb) */
+    RCRE_Tensor* t_emb = rcre_sinusoidal_timestep_embed(tape->arena, timesteps, N, C);
+    t_emb = rcre_autograd_linear(tape, t_emb, m->time_fc1_w, m->time_fc1_b);
+    t_emb = rcre_autograd_silu(tape, t_emb);
+    t_emb = rcre_autograd_linear(tape, t_emb, m->time_fc2_w, m->time_fc2_b);
+
+    RCRE_Tensor* c = rcre_autograd_add(tape, t_emb, txt_emb);
+    RCRE_Tensor* c_act = rcre_autograd_silu(tape, c);
+
+    /* 3. DiT Blocks with AdaLN-Zero modulation */
+    for (size_t l = 0; l < m->cfg.num_layers; ++l) {
+        const RCRE_DiTBlock* b = &m->blocks[l];
+        RCRE_Tensor* mod       = rcre_autograd_linear(tape, c_act, b->ada_w, b->ada_b);
+        RCRE_Tensor* shift_msa = rcre_autograd_slice_cols(tape, mod, 0U * C, C);
+        RCRE_Tensor* scale_msa = rcre_autograd_slice_cols(tape, mod, 1U * C, C);
+        RCRE_Tensor* gate_msa  = rcre_autograd_slice_cols(tape, mod, 2U * C, C);
+        RCRE_Tensor* shift_mlp = rcre_autograd_slice_cols(tape, mod, 3U * C, C);
+        RCRE_Tensor* scale_mlp = rcre_autograd_slice_cols(tape, mod, 4U * C, C);
+        RCRE_Tensor* gate_mlp  = rcre_autograd_slice_cols(tape, mod, 5U * C, C);
+
+        RCRE_Tensor* h1 = rcre_autograd_layernorm(tape, x, nullptr, nullptr, 1e-5f);
+        h1 = rcre_autograd_adaln_3d(tape, h1, scale_msa, shift_msa);
+        RCRE_Tensor* q = rcre_autograd_linear(tape, h1, b->wq, b->bq);
+        RCRE_Tensor* k = rcre_autograd_linear(tape, h1, b->wk, b->bk);
+        RCRE_Tensor* v = rcre_autograd_linear(tape, h1, b->wv, b->bv);
+        RCRE_Tensor* a = rcre_autograd_mhsa(tape, q, k, v, m->cfg.num_heads);
+        a = rcre_autograd_linear(tape, a, b->wo, b->bo);
+        x = rcre_autograd_add(tape, x, rcre_autograd_gate_3d(tape, a, gate_msa));
+
+        RCRE_Tensor* h2 = rcre_autograd_layernorm(tape, x, nullptr, nullptr, 1e-5f);
+        h2 = rcre_autograd_adaln_3d(tape, h2, scale_mlp, shift_mlp);
+        RCRE_Tensor* mlp = rcre_autograd_linear(tape, h2, b->fc1_w, b->fc1_b);
+        mlp = rcre_autograd_gelu(tape, mlp);
+        mlp = rcre_autograd_linear(tape, mlp, b->fc2_w, b->fc2_b);
+        x = rcre_autograd_add(tape, x, rcre_autograd_gate_3d(tape, mlp, gate_mlp));
+    }
+
+    /* 4. Final AdaLN-Zero + unpatchify */
+    RCRE_Tensor* fmod    = rcre_autograd_linear(tape, c_act, m->final_ada_w, m->final_ada_b);
+    RCRE_Tensor* shift_f = rcre_autograd_slice_cols(tape, fmod, 0, C);
+    RCRE_Tensor* scale_f = rcre_autograd_slice_cols(tape, fmod, C, C);
+
+    RCRE_Tensor* hf = rcre_autograd_layernorm(tape, x, nullptr, nullptr, 1e-5f);
+    hf = rcre_autograd_adaln_3d(tape, hf, scale_f, shift_f);
+    RCRE_Tensor* patches = rcre_autograd_linear(tape, hf, m->final_w, m->final_b);
+    return rcre_autograd_unpatchify(tape, patches, m->cfg.in_channels, m->cfg.height, m->cfg.width, m->cfg.patch_size);
+}
+
+RCRE_Tensor* rcre_textdit_forward(
+    const RCRE_TextDiT* m, RCRE_TensorTape* tape,
+    RCRE_Tensor* x_t, const float* timesteps, const size_t* token_ids)
+{
+    if (!m || !tape || !x_t || !timesteps || !token_ids) return nullptr;
+    RCRE_Tensor* txt_emb = rcre_textdit_encode_text(m, tape, token_ids, x_t->shape[0]);
+    if (!txt_emb) return nullptr;
+    return rcre_textdit_forward_cond(m, tape, x_t, timesteps, txt_emb);
+}
+
+int rcre_textdit_ddim_init(
+    RCRE_TextDiTDdimState* st,
+    const RCRE_TextDiT* m,
+    const RCRE_DiffSchedule* sched,
+    RCRE_Arena* state_arena,
+    RCRE_Arena* scratch,
+    const size_t* prompt_tokens,
+    size_t ddim_steps,
+    float guidance_scale,
+    float eta,
+    float clip_limit,
+    uint64_t seed)
+{
+    if (!st || !m || !sched || !state_arena || !scratch || !prompt_tokens ||
+        ddim_steps == 0 || ddim_steps > sched->num_steps) {
+        return RCRE_ERR_INVALID_ARG;
+    }
+
+    memset(st, 0, sizeof(*st));
+    st->model          = m;
+    st->sched          = sched;
+    st->total_steps    = ddim_steps;
+    st->cur_step       = 0;
+    st->guidance_scale = guidance_scale;
+    st->eta            = eta;
+    st->clip_limit     = (clip_limit > 0.0f) ? clip_limit : 1.0f;
+    st->rng_state      = (seed != 0) ? seed : 0x9E3779B97F4A7C15ULL;
+
+    st->x = rcre_tensor_alloc_4d(state_arena, 1, m->cfg.in_channels, m->cfg.height, m->cfg.width);
+    st->x0_pred = rcre_tensor_alloc_4d(state_arena, 1, m->cfg.in_channels, m->cfg.height, m->cfg.width);
+    st->txt_cond = rcre_tensor_alloc_2d(state_arena, 1, m->cfg.embed_dim);
+    st->txt_uncond = rcre_tensor_alloc_2d(state_arena, 1, m->cfg.embed_dim);
+    if (!st->x || !st->x0_pred || !st->txt_cond || !st->txt_uncond) {
+        return RCRE_ERR_OUT_OF_MEMORY;
+    }
+
+    /* Initial Gaussian noise x_T ~ N(0, I) */
+    rcre_tensor_fill_normal(st->x, 0.0f, 1.0f, &st->rng_state);
+    memcpy(st->x0_pred->data, st->x->data, st->x->numel * sizeof(float));
+
+    /* Precompute conditional & unconditional text embeddings ONCE */
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    RCRE_TensorTape* tape = rcre_tensor_tape_create(scratch, 256);
+    if (!tape) {
+        rcre_arena_temp_end(tmp);
+        return RCRE_ERR_OUT_OF_MEMORY;
+    }
+
+    size_t L = m->cfg.max_tokens;
+    size_t* null_tokens = (size_t*)rcre_arena_alloc(scratch, L * sizeof(size_t), alignof(size_t));
+    if (!null_tokens) {
+        rcre_tensor_tape_destroy(tape);
+        rcre_arena_temp_end(tmp);
+        return RCRE_ERR_OUT_OF_MEMORY;
+    }
+    memset(null_tokens, 0, L * sizeof(size_t));
+
+    RCRE_Tensor* tc = rcre_textdit_encode_text(m, tape, prompt_tokens, 1);
+    if (!tc) {
+        rcre_tensor_tape_destroy(tape);
+        rcre_arena_temp_end(tmp);
+        return RCRE_ERR_INVALID_ARG;
+    }
+    memcpy(st->txt_cond->data, tc->data, m->cfg.embed_dim * sizeof(float));
+
+    rcre_tensor_tape_reset(tape);
+    RCRE_Tensor* tu = rcre_textdit_encode_text(m, tape, null_tokens, 1);
+    if (!tu) {
+        rcre_tensor_tape_destroy(tape);
+        rcre_arena_temp_end(tmp);
+        return RCRE_ERR_INVALID_ARG;
+    }
+    memcpy(st->txt_uncond->data, tu->data, m->cfg.embed_dim * sizeof(float));
+
+    rcre_tensor_tape_destroy(tape);
+    rcre_arena_temp_end(tmp);
+    return RCRE_OK;
+}
+
+int rcre_textdit_ddim_step(RCRE_TextDiTDdimState* st, RCRE_Arena* scratch) {
+    if (!st || !st->model || !st->sched || !st->x || !scratch) return RCRE_ERR_INVALID_ARG;
+    if (st->cur_step >= st->total_steps) return 0;
+
+    const RCRE_TextDiT* m = st->model;
+    const RCRE_DiffSchedule* sched = st->sched;
+    size_t k = st->cur_step;
+    size_t K = st->total_steps;
+    size_t T = sched->num_steps;
+
+    size_t t = (K == 1) ? (T - 1U) : ((T - 1U) * (K - 1U - k)) / (K - 1U);
+    bool is_last = (k + 1U == K);
+    size_t t_prev = is_last ? 0U : ((T - 1U) * (K - 2U - k)) / (K - 1U);
+
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    RCRE_TensorTape* tape = rcre_tensor_tape_create(scratch, 2048);
+    if (!tape) {
+        rcre_arena_temp_end(tmp);
+        return RCRE_ERR_OUT_OF_MEMORY;
+    }
+
+    size_t numel = st->x->numel;
+    float* eps_buf = (float*)rcre_arena_alloc(scratch, numel * sizeof(float), 64);
+    if (!eps_buf) {
+        rcre_tensor_tape_destroy(tape);
+        rcre_arena_temp_end(tmp);
+        return RCRE_ERR_OUT_OF_MEMORY;
+    }
+
+    bool use_cfg = (fabsf(st->guidance_scale - 1.0f) > 1e-4f);
+    if (!use_cfg) {
+        float t_arr[1] = { (float)t };
+        RCRE_Tensor* eps_c = rcre_textdit_forward_cond(m, tape, st->x, t_arr, st->txt_cond);
+        if (!eps_c) {
+            rcre_tensor_tape_destroy(tape);
+            rcre_arena_temp_end(tmp);
+            return RCRE_ERR_INVALID_ARG;
+        }
+        memcpy(eps_buf, eps_c->data, numel * sizeof(float));
+    } else {
+        /* Batched N=2 pass: [0] = unconditional, [1] = conditional */
+        RCRE_Tensor* x2 = rcre_tensor_alloc_4d(scratch, 2, m->cfg.in_channels, m->cfg.height, m->cfg.width);
+        RCRE_Tensor* c2 = rcre_tensor_alloc_2d(scratch, 2, m->cfg.embed_dim);
+        if (!x2 || !c2) {
+            rcre_tensor_tape_destroy(tape);
+            rcre_arena_temp_end(tmp);
+            return RCRE_ERR_OUT_OF_MEMORY;
+        }
+        float* x2d = rcre_tensor_f32_data(x2);
+        memcpy(x2d,         st->x->data, numel * sizeof(float));
+        memcpy(x2d + numel, st->x->data, numel * sizeof(float));
+
+        float* c2d = rcre_tensor_f32_data(c2);
+        memcpy(c2d,                     st->txt_uncond->data, m->cfg.embed_dim * sizeof(float));
+        memcpy(c2d + m->cfg.embed_dim,  st->txt_cond->data,   m->cfg.embed_dim * sizeof(float));
+
+        float t_arr[2] = { (float)t, (float)t };
+        RCRE_Tensor* eps2 = rcre_textdit_forward_cond(m, tape, x2, t_arr, c2);
+        if (!eps2) {
+            rcre_tensor_tape_destroy(tape);
+            rcre_arena_temp_end(tmp);
+            return RCRE_ERR_INVALID_ARG;
+        }
+        const float* eu = rcre_tensor_f32_data(eps2);
+        const float* ec = eu + numel;
+        float gs = st->guidance_scale;
+        for (size_t i = 0; i < numel; ++i) {
+            eps_buf[i] = eu[i] + gs * (ec[i] - eu[i]);
+        }
+    }
+
+    /* DDIM update */
+    float ab_t    = sched->alpha_bar[t];
+    float ab_prev = is_last ? 1.0f : sched->alpha_bar[t_prev];
+    float sa_t    = sqrtf(ab_t);
+    float som_t   = sqrtf(fmaxf(0.0f, 1.0f - ab_t));
+    float sa_prev = sqrtf(ab_prev);
+
+    float sigma = 0.0f;
+    if (!is_last && st->eta > 0.0f) {
+        float ratio = (1.0f - ab_prev) / fmaxf(1e-12f, 1.0f - ab_t);
+        float inner = ratio * fmaxf(0.0f, 1.0f - ab_t / fmaxf(1e-12f, ab_prev));
+        sigma = st->eta * sqrtf(fmaxf(0.0f, inner));
+    }
+    float dir_coeff = sqrtf(fmaxf(0.0f, 1.0f - ab_prev - sigma * sigma));
+    float lim = st->clip_limit;
+
+    float* xd  = rcre_tensor_f32_data(st->x);
+    float* x0d = rcre_tensor_f32_data(st->x0_pred);
+    for (size_t i = 0; i < numel; ++i) {
+        float x0_hat = (xd[i] - som_t * eps_buf[i]) / fmaxf(1e-12f, sa_t);
+        if (x0_hat < -lim) x0_hat = -lim;
+        if (x0_hat >  lim) x0_hat =  lim;
+        x0d[i] = x0_hat;
+        float nxt = sa_prev * x0_hat + dir_coeff * eps_buf[i];
+        if (sigma > 0.0f) nxt += sigma * rcre_rng_gaussian_f32(&st->rng_state, 0.0f, 1.0f);
+        xd[i] = nxt;
+    }
+
+    rcre_tensor_tape_destroy(tape);
+    rcre_arena_temp_end(tmp);
+
+    st->cur_step++;
+    return (st->cur_step < st->total_steps) ? 1 : 0;
+}
+
+int rcre_textdit_flow_init(
+    RCRE_TextDiTDdimState* st,
+    const RCRE_TextDiT* m,
+    RCRE_Arena* state_arena,
+    RCRE_Arena* scratch,
+    const size_t* prompt_tokens,
+    size_t flow_steps,
+    float guidance_scale,
+    float clip_limit,
+    uint64_t seed)
+{
+    if (!st || !m || !state_arena || !scratch || !prompt_tokens || flow_steps == 0) {
+        return RCRE_ERR_INVALID_ARG;
+    }
+
+    memset(st, 0, sizeof(*st));
+    st->model          = m;
+    st->sched          = nullptr;
+    st->total_steps    = flow_steps;
+    st->cur_step       = 0;
+    st->guidance_scale = guidance_scale;
+    st->eta            = 0.0f;
+    st->clip_limit     = (clip_limit > 0.0f) ? clip_limit : 1.0f;
+    st->rng_state      = (seed != 0) ? seed : 0x9E3779B97F4A7C15ULL;
+
+    st->x          = rcre_tensor_alloc_4d(state_arena, 1, m->cfg.in_channels, m->cfg.height, m->cfg.width);
+    st->x0_pred    = rcre_tensor_alloc_4d(state_arena, 1, m->cfg.in_channels, m->cfg.height, m->cfg.width);
+    st->txt_cond   = rcre_tensor_alloc_2d(state_arena, 1, m->cfg.embed_dim);
+    st->txt_uncond = rcre_tensor_alloc_2d(state_arena, 1, m->cfg.embed_dim);
+    if (!st->x || !st->x0_pred || !st->txt_cond || !st->txt_uncond) {
+        return RCRE_ERR_OUT_OF_MEMORY;
+    }
+
+    rcre_tensor_fill_normal(st->x, 0.0f, 1.0f, &st->rng_state);
+    memcpy(st->x0_pred->data, st->x->data, st->x->numel * sizeof(float));
+
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    RCRE_TensorTape* tape = rcre_tensor_tape_create(scratch, 256);
+    if (!tape) {
+        rcre_arena_temp_end(tmp);
+        return RCRE_ERR_OUT_OF_MEMORY;
+    }
+
+    size_t L = m->cfg.max_tokens;
+    size_t* null_tokens = (size_t*)rcre_arena_alloc(scratch, L * sizeof(size_t), alignof(size_t));
+    if (!null_tokens) {
+        rcre_tensor_tape_destroy(tape);
+        rcre_arena_temp_end(tmp);
+        return RCRE_ERR_OUT_OF_MEMORY;
+    }
+    memset(null_tokens, 0, L * sizeof(size_t));
+
+    RCRE_Tensor* tc = rcre_textdit_encode_text(m, tape, prompt_tokens, 1);
+    if (!tc) {
+        rcre_tensor_tape_destroy(tape);
+        rcre_arena_temp_end(tmp);
+        return RCRE_ERR_INVALID_ARG;
+    }
+    memcpy(st->txt_cond->data, tc->data, m->cfg.embed_dim * sizeof(float));
+
+    rcre_tensor_tape_reset(tape);
+    RCRE_Tensor* tu = rcre_textdit_encode_text(m, tape, null_tokens, 1);
+    if (!tu) {
+        rcre_tensor_tape_destroy(tape);
+        rcre_arena_temp_end(tmp);
+        return RCRE_ERR_INVALID_ARG;
+    }
+    memcpy(st->txt_uncond->data, tu->data, m->cfg.embed_dim * sizeof(float));
+
+    rcre_tensor_tape_destroy(tape);
+    rcre_arena_temp_end(tmp);
+    return RCRE_OK;
+}
+
+int rcre_textdit_flow_step(RCRE_TextDiTDdimState* st, RCRE_Arena* scratch) {
+    if (!st || !st->model || !st->x || !scratch) return RCRE_ERR_INVALID_ARG;
+    if (st->cur_step >= st->total_steps) return 0;
+
+    const RCRE_TextDiT* m = st->model;
+    float dt = 1.0f / (float)st->total_steps;
+    float t_val = 1.0f - (float)st->cur_step * dt;
+    float t_emb_in = t_val * 100.0f;
+    bool is_last = (st->cur_step + 1U == st->total_steps);
+
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    RCRE_TensorTape* tape = rcre_tensor_tape_create(scratch, 2048);
+    if (!tape) {
+        rcre_arena_temp_end(tmp);
+        return RCRE_ERR_OUT_OF_MEMORY;
+    }
+
+    size_t numel = st->x->numel;
+    float* v_buf = (float*)rcre_arena_alloc(scratch, numel * sizeof(float), 64);
+    if (!v_buf) {
+        rcre_tensor_tape_destroy(tape);
+        rcre_arena_temp_end(tmp);
+        return RCRE_ERR_OUT_OF_MEMORY;
+    }
+
+    bool use_cfg = (fabsf(st->guidance_scale - 1.0f) > 1e-4f);
+    if (!use_cfg) {
+        float t_arr[1] = { t_emb_in };
+        RCRE_Tensor* vc = rcre_textdit_forward_cond(m, tape, st->x, t_arr, st->txt_cond);
+        if (!vc) {
+            rcre_tensor_tape_destroy(tape);
+            rcre_arena_temp_end(tmp);
+            return RCRE_ERR_INVALID_ARG;
+        }
+        memcpy(v_buf, vc->data, numel * sizeof(float));
+    } else {
+        RCRE_Tensor* x2 = rcre_tensor_alloc_4d(scratch, 2, m->cfg.in_channels, m->cfg.height, m->cfg.width);
+        RCRE_Tensor* c2 = rcre_tensor_alloc_2d(scratch, 2, m->cfg.embed_dim);
+        if (!x2 || !c2) {
+            rcre_tensor_tape_destroy(tape);
+            rcre_arena_temp_end(tmp);
+            return RCRE_ERR_OUT_OF_MEMORY;
+        }
+        float* x2d = rcre_tensor_f32_data(x2);
+        memcpy(x2d,         st->x->data, numel * sizeof(float));
+        memcpy(x2d + numel, st->x->data, numel * sizeof(float));
+
+        float* c2d = rcre_tensor_f32_data(c2);
+        memcpy(c2d,                    st->txt_uncond->data, m->cfg.embed_dim * sizeof(float));
+        memcpy(c2d + m->cfg.embed_dim, st->txt_cond->data,   m->cfg.embed_dim * sizeof(float));
+
+        float t_arr[2] = { t_emb_in, t_emb_in };
+        RCRE_Tensor* v2 = rcre_textdit_forward_cond(m, tape, x2, t_arr, c2);
+        if (!v2) {
+            rcre_tensor_tape_destroy(tape);
+            rcre_arena_temp_end(tmp);
+            return RCRE_ERR_INVALID_ARG;
+        }
+        const float* vu = rcre_tensor_f32_data(v2);
+        const float* vc = vu + numel;
+        float gs = st->guidance_scale;
+        for (size_t i = 0; i < numel; ++i) {
+            v_buf[i] = vu[i] + gs * (vc[i] - vu[i]);
+        }
+    }
+
+    float lim = st->clip_limit;
+    float* xd  = rcre_tensor_f32_data(st->x);
+    float* x0d = rcre_tensor_f32_data(st->x0_pred);
+    for (size_t i = 0; i < numel; ++i) {
+        float x0_hat = xd[i] - t_val * v_buf[i];
+        if (x0_hat < -lim) x0_hat = -lim;
+        if (x0_hat >  lim) x0_hat =  lim;
+        x0d[i] = x0_hat;
+
+        float nxt = xd[i] - dt * v_buf[i];
+        if (is_last) {
+            if (nxt < -lim) nxt = -lim;
+            if (nxt >  lim) nxt =  lim;
+        }
+        xd[i] = nxt;
+    }
+
+    rcre_tensor_tape_destroy(tape);
+    rcre_arena_temp_end(tmp);
+
+    st->cur_step++;
+    return (st->cur_step < st->total_steps) ? 1 : 0;
+}
+
+/* ========================================================================= */
+/* 2. Spatial Convolutional VAE (RCRE_SpatialVAE)                            */
+/* ========================================================================= */
+
+RCRE_SpatialVAE* rcre_spatialvae_create(RCRE_Arena* arena, RCRE_SpatialVAEConfig cfg, uint64_t* rng) {
+    if (!arena || !rng || cfg.in_channels == 0 || cfg.base_channels == 0 ||
+        cfg.latent_channels == 0 || cfg.height < 4 || cfg.width < 4 ||
+        (cfg.height % 4U) != 0 || (cfg.width % 4U) != 0) {
+        return nullptr;
+    }
+
+    RCRE_SpatialVAE* m = (RCRE_SpatialVAE*)rcre_arena_alloc(arena, sizeof(RCRE_SpatialVAE), alignof(RCRE_SpatialVAE));
+    if (!m) return nullptr;
+    memset(m, 0, sizeof(*m));
+
+    if (cfg.latent_scale <= 0.0f) cfg.latent_scale = 1.0f;
+    m->cfg      = cfg;
+    m->latent_h = cfg.height / 4U;
+    m->latent_w = cfg.width / 4U;
+
+    size_t C  = cfg.base_channels;
+    size_t C2 = cfg.base_channels * 2U;
+    size_t Z  = cfg.latent_channels;
+    size_t IC = cfg.in_channels;
+
+    /* Encoder */
+    m->enc_conv1_w = rcre_tensor_alloc_4d(arena, C,  IC, 3, 3);
+    m->enc_conv1_b = rcre_tensor_alloc_1d(arena, C);
+    m->enc_conv2_w = rcre_tensor_alloc_4d(arena, C2, C,  3, 3);
+    m->enc_conv2_b = rcre_tensor_alloc_1d(arena, C2);
+    m->enc_res1_w  = rcre_tensor_alloc_4d(arena, C2, C2, 3, 3);
+    m->enc_res1_b  = rcre_tensor_alloc_1d(arena, C2);
+    m->enc_mu_w    = rcre_tensor_alloc_4d(arena, Z,  C2, 3, 3);
+    m->enc_mu_b    = rcre_tensor_alloc_1d(arena, Z);
+    m->enc_lv_w    = rcre_tensor_alloc_4d(arena, Z,  C2, 3, 3);
+    m->enc_lv_b    = rcre_tensor_alloc_1d(arena, Z);
+
+    /* Decoder */
+    m->dec_in_w    = rcre_tensor_alloc_4d(arena, C2, Z,  3, 3);
+    m->dec_in_b    = rcre_tensor_alloc_1d(arena, C2);
+    m->dec_res1_w  = rcre_tensor_alloc_4d(arena, C2, C2, 3, 3);
+    m->dec_res1_b  = rcre_tensor_alloc_1d(arena, C2);
+    m->dec_up1_w   = rcre_tensor_alloc_4d(arena, C,  C2, 3, 3);
+    m->dec_up1_b   = rcre_tensor_alloc_1d(arena, C);
+    m->dec_res2_w  = rcre_tensor_alloc_4d(arena, C,  C,  3, 3);
+    m->dec_res2_b  = rcre_tensor_alloc_1d(arena, C);
+    m->dec_up2_w   = rcre_tensor_alloc_4d(arena, C,  C,  3, 3);
+    m->dec_up2_b   = rcre_tensor_alloc_1d(arena, C);
+    m->dec_out_w   = rcre_tensor_alloc_4d(arena, IC, C,  3, 3);
+    m->dec_out_b   = rcre_tensor_alloc_1d(arena, IC);
+
+    if (!m->enc_conv1_w || !m->enc_conv1_b || !m->enc_conv2_w || !m->enc_conv2_b ||
+        !m->enc_res1_w  || !m->enc_res1_b  || !m->enc_mu_w    || !m->enc_mu_b    ||
+        !m->enc_lv_w    || !m->enc_lv_b    || !m->dec_in_w    || !m->dec_in_b    ||
+        !m->dec_res1_w  || !m->dec_res1_b  || !m->dec_up1_w   || !m->dec_up1_b   ||
+        !m->dec_res2_w  || !m->dec_res2_b  || !m->dec_up2_w   || !m->dec_up2_b   ||
+        !m->dec_out_w   || !m->dec_out_b) {
+        return nullptr;
+    }
+
+    rcre_tensor_init_he(m->enc_conv1_w, IC * 9U, rng);
+    rcre_tensor_init_he(m->enc_conv2_w, C  * 9U, rng);
+    rcre_tensor_init_he(m->enc_res1_w,  C2 * 9U, rng);
+    rcre_tensor_init_xavier(m->enc_mu_w, C2 * 9U, Z, rng);
+    rcre_tensor_fill_normal(m->enc_lv_w, 0.0f, 0.02f, rng);
+    rcre_tensor_fill(m->enc_lv_b, -0.5f);
+
+    rcre_tensor_init_he(m->dec_in_w,   Z  * 9U, rng);
+    rcre_tensor_init_he(m->dec_res1_w, C2 * 9U, rng);
+    rcre_tensor_init_he(m->dec_up1_w,  C2 * 9U, rng);
+    rcre_tensor_init_he(m->dec_res2_w, C  * 9U, rng);
+    rcre_tensor_init_he(m->dec_up2_w,  C  * 9U, rng);
+    rcre_tensor_init_xavier(m->dec_out_w, C * 9U, IC, rng);
+
+    m->enc_conv1_w->label = "svae.enc1.w"; m->enc_conv1_b->label = "svae.enc1.b";
+    m->enc_conv2_w->label = "svae.enc2.w"; m->enc_conv2_b->label = "svae.enc2.b";
+    m->enc_res1_w->label  = "svae.eres.w"; m->enc_res1_b->label  = "svae.eres.b";
+    m->enc_mu_w->label    = "svae.mu.w";   m->enc_mu_b->label    = "svae.mu.b";
+    m->enc_lv_w->label    = "svae.lv.w";   m->enc_lv_b->label    = "svae.lv.b";
+    m->dec_in_w->label    = "svae.din.w";  m->dec_in_b->label    = "svae.din.b";
+    m->dec_res1_w->label  = "svae.dres1.w";m->dec_res1_b->label  = "svae.dres1.b";
+    m->dec_up1_w->label   = "svae.dup1.w"; m->dec_up1_b->label   = "svae.dup1.b";
+    m->dec_res2_w->label  = "svae.dres2.w";m->dec_res2_b->label  = "svae.dres2.b";
+    m->dec_up2_w->label   = "svae.dup2.w"; m->dec_up2_b->label   = "svae.dup2.b";
+    m->dec_out_w->label   = "svae.dout.w"; m->dec_out_b->label   = "svae.dout.b";
+
+    return m;
+}
+
+size_t rcre_spatialvae_params(const RCRE_SpatialVAE* m, RCRE_Tensor** out_params, size_t max_params) {
+    if (!m || !out_params || max_params < RCRE_SPATIALVAE_NUM_PARAMS) return 0;
+    size_t pos = 0;
+    out_params[pos++] = m->enc_conv1_w; out_params[pos++] = m->enc_conv1_b;
+    out_params[pos++] = m->enc_conv2_w; out_params[pos++] = m->enc_conv2_b;
+    out_params[pos++] = m->enc_res1_w;  out_params[pos++] = m->enc_res1_b;
+    out_params[pos++] = m->enc_mu_w;    out_params[pos++] = m->enc_mu_b;
+    out_params[pos++] = m->enc_lv_w;    out_params[pos++] = m->enc_lv_b;
+    out_params[pos++] = m->dec_in_w;    out_params[pos++] = m->dec_in_b;
+    out_params[pos++] = m->dec_res1_w;  out_params[pos++] = m->dec_res1_b;
+    out_params[pos++] = m->dec_up1_w;   out_params[pos++] = m->dec_up1_b;
+    out_params[pos++] = m->dec_res2_w;  out_params[pos++] = m->dec_res2_b;
+    out_params[pos++] = m->dec_up2_w;   out_params[pos++] = m->dec_up2_b;
+    out_params[pos++] = m->dec_out_w;   out_params[pos++] = m->dec_out_b;
+    return pos;
+}
+
+int rcre_spatialvae_encode(
+    const RCRE_SpatialVAE* m, RCRE_TensorTape* tape, RCRE_Tensor* x,
+    RCRE_Tensor** out_mu, RCRE_Tensor** out_logvar)
+{
+    if (!m || !tape || !x || !out_mu || !out_logvar || x->ndim != 4 ||
+        x->shape[1] != m->cfg.in_channels ||
+        x->shape[2] != m->cfg.height ||
+        x->shape[3] != m->cfg.width) {
+        return RCRE_ERR_INVALID_ARG;
+    }
+
+    RCRE_Tensor* h = rcre_autograd_conv2d(tape, x, m->enc_conv1_w, 2, 1);
+    h = rcre_autograd_add_bias_4d(tape, h, m->enc_conv1_b);
+    h = rcre_autograd_silu(tape, h);
+
+    h = rcre_autograd_conv2d(tape, h, m->enc_conv2_w, 2, 1);
+    h = rcre_autograd_add_bias_4d(tape, h, m->enc_conv2_b);
+    h = rcre_autograd_silu(tape, h);
+
+    RCRE_Tensor* r = rcre_autograd_conv2d(tape, h, m->enc_res1_w, 1, 1);
+    r = rcre_autograd_add_bias_4d(tape, r, m->enc_res1_b);
+    r = rcre_autograd_silu(tape, r);
+    h = rcre_autograd_add(tape, h, r);
+
+    RCRE_Tensor* mu = rcre_autograd_conv2d(tape, h, m->enc_mu_w, 1, 1);
+    mu = rcre_autograd_add_bias_4d(tape, mu, m->enc_mu_b);
+    RCRE_Tensor* lv = rcre_autograd_conv2d(tape, h, m->enc_lv_w, 1, 1);
+    lv = rcre_autograd_add_bias_4d(tape, lv, m->enc_lv_b);
+    if (!mu || !lv) return RCRE_ERR_OUT_OF_MEMORY;
+
+    *out_mu     = mu;
+    *out_logvar = lv;
+    return RCRE_OK;
+}
+
+RCRE_Tensor* rcre_spatialvae_decode(
+    const RCRE_SpatialVAE* m, RCRE_TensorTape* tape, RCRE_Tensor* z)
+{
+    if (!m || !tape || !z || z->ndim != 4 ||
+        z->shape[1] != m->cfg.latent_channels ||
+        z->shape[2] != m->latent_h ||
+        z->shape[3] != m->latent_w) {
+        return nullptr;
+    }
+
+    RCRE_Tensor* z_in = z;
+    if (m->cfg.latent_scale > 0.0f && fabsf(m->cfg.latent_scale - 1.0f) > 1e-6f) {
+        z_in = rcre_autograd_scale(tape, z, 1.0f / m->cfg.latent_scale);
+    }
+
+    RCRE_Tensor* h = rcre_autograd_conv2d(tape, z_in, m->dec_in_w, 1, 1);
+    h = rcre_autograd_add_bias_4d(tape, h, m->dec_in_b);
+    h = rcre_autograd_silu(tape, h);
+
+    RCRE_Tensor* r1 = rcre_autograd_conv2d(tape, h, m->dec_res1_w, 1, 1);
+    r1 = rcre_autograd_add_bias_4d(tape, r1, m->dec_res1_b);
+    r1 = rcre_autograd_silu(tape, r1);
+    h = rcre_autograd_add(tape, h, r1);
+
+    h = rcre_autograd_upsample2d_nearest(tape, h, 2);
+    h = rcre_autograd_conv2d(tape, h, m->dec_up1_w, 1, 1);
+    h = rcre_autograd_add_bias_4d(tape, h, m->dec_up1_b);
+    h = rcre_autograd_silu(tape, h);
+
+    RCRE_Tensor* r2 = rcre_autograd_conv2d(tape, h, m->dec_res2_w, 1, 1);
+    r2 = rcre_autograd_add_bias_4d(tape, r2, m->dec_res2_b);
+    r2 = rcre_autograd_silu(tape, r2);
+    h = rcre_autograd_add(tape, h, r2);
+
+    h = rcre_autograd_upsample2d_nearest(tape, h, 2);
+    h = rcre_autograd_conv2d(tape, h, m->dec_up2_w, 1, 1);
+    h = rcre_autograd_add_bias_4d(tape, h, m->dec_up2_b);
+    h = rcre_autograd_silu(tape, h);
+
+    h = rcre_autograd_conv2d(tape, h, m->dec_out_w, 1, 1);
+    h = rcre_autograd_add_bias_4d(tape, h, m->dec_out_b);
+    return rcre_autograd_tanh(tape, h);
+}
+
 /* --- Source: lifecycle.c --- */
 /**
  * @file lifecycle.c
@@ -52581,6 +63939,77 @@ int rcre_gen_save_quantized(
     return RCRE_OK;
 }
 
+int rcre_gen_load_quantized_mem(
+    RCRE_Tensor* const* params,
+    size_t num_params,
+    const uint8_t* data,
+    size_t nbytes,
+    RCRE_GenQuantType* out_qtype)
+{
+    if (!params || num_params == 0 || !data || nbytes < sizeof(GenRgq1Header)) {
+        return RCRE_ERR_INVALID_ARG;
+    }
+    size_t total = gen_lc_count_total(params, num_params);
+    if (total == 0) return RCRE_ERR_INVALID_ARG;
+
+    GenRgq1Header hdr;
+    memcpy(&hdr, data, sizeof(hdr));
+    if (memcmp(hdr.magic, "RGQ1", 4) != 0 ||
+        hdr.version != 1U ||
+        hdr.num_params != (uint32_t)num_params ||
+        hdr.total_floats != (uint64_t)total ||
+        hdr.padded_floats < (uint64_t)total) {
+        return RCRE_ERR_INVALID_ARG;
+    }
+
+    RCRE_GenQuantType qtype = (RCRE_GenQuantType)hdr.qtype;
+    size_t expected_bytes = gen_lc_quant_payload_bytes(qtype, (size_t)hdr.padded_floats);
+    if (expected_bytes == 0 || hdr.payload_nbytes != (uint64_t)expected_bytes) {
+        return RCRE_ERR_INVALID_ARG;
+    }
+
+    size_t numels_bytes = num_params * sizeof(uint64_t);
+    size_t min_bytes = sizeof(hdr) + numels_bytes + expected_bytes;
+    if (nbytes < min_bytes) {
+        return RCRE_ERR_IO;
+    }
+
+    const uint8_t* numels_ptr  = data + sizeof(hdr);
+    const uint8_t* payload_ptr = numels_ptr + numels_bytes;
+    for (size_t p = 0; p < num_params; ++p) {
+        uint64_t numel_val = 0;
+        memcpy(&numel_val, numels_ptr + p * sizeof(uint64_t), sizeof(uint64_t));
+        if (numel_val != (uint64_t)params[p]->numel) {
+            return RCRE_ERR_SHAPE_MISMATCH;
+        }
+    }
+
+    size_t need = (size_t)hdr.padded_floats * sizeof(float) + 4096U;
+    RCRE_Arena* tmp_arena = rcre_arena_create(need);
+    if (!tmp_arena) return RCRE_ERR_OUT_OF_MEMORY;
+
+    float* deq = (float*)rcre_arena_alloc(tmp_arena, (size_t)hdr.padded_floats * sizeof(float), 64);
+    if (!deq) {
+        rcre_arena_destroy(tmp_arena);
+        return RCRE_ERR_OUT_OF_MEMORY;
+    }
+
+    if (qtype == RCRE_GEN_QUANT_F16)       rcre_f16_to_f32(payload_ptr, deq, (size_t)hdr.padded_floats);
+    else if (qtype == RCRE_GEN_QUANT_BF16) rcre_bf16_to_f32(payload_ptr, deq, (size_t)hdr.padded_floats);
+    else if (qtype == RCRE_GEN_QUANT_Q8_0) rcre_dequantize_q8_0(payload_ptr, deq, (size_t)hdr.padded_floats);
+    else                                   rcre_dequantize_q4_0(payload_ptr, deq, (size_t)hdr.padded_floats);
+
+    size_t pos = 0;
+    for (size_t p = 0; p < num_params; ++p) {
+        memcpy(params[p]->data, deq + pos, params[p]->numel * sizeof(float));
+        pos += params[p]->numel;
+    }
+
+    rcre_arena_destroy(tmp_arena);
+    if (out_qtype) *out_qtype = qtype;
+    return RCRE_OK;
+}
+
 int rcre_gen_load_quantized(
     RCRE_Tensor* const* params,
     size_t num_params,
@@ -52694,6 +64123,5420 @@ int rcre_gen_load_any(
 
     if (out_format && max_fmt > 0) snprintf(out_format, max_fmt, "SafeTensors/F32");
     return rcre_gen_load_safetensors(params, num_params, filepath);
+}
+
+/* --- Source: recon_ops.c --- */
+/*
+ * RCRE — Recep's Code Run Everywhere
+ * Copyright (c) 2026 Recep Erol
+ * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RCRE-Commercial
+ */
+
+/**
+ * @file recon_ops.c
+ * @brief Phase R0: Linear Forward/Adjoint Operators, Quality Metrics & Phantoms
+ */
+
+#include <math.h>
+#include <string.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+/* ========================================================================= */
+/* Internal Boundary Mapping Helpers (unique prefix: recon_ops_)             */
+/* ========================================================================= */
+
+static inline ptrdiff_t recon_ops_reflect_index(ptrdiff_t idx, ptrdiff_t n) {
+    if (n <= 1) return 0;
+    while (idx < 0 || idx >= n) {
+        if (idx < 0) idx = -idx - 1;
+        if (idx >= n) idx = 2 * n - idx - 1;
+    }
+    return idx;
+}
+
+static inline ptrdiff_t recon_ops_circular_index(ptrdiff_t idx, ptrdiff_t n) {
+    if (n <= 1) return 0;
+    ptrdiff_t m = idx % n;
+    return m < 0 ? m + n : m;
+}
+
+static inline bool recon_ops_map_coord(
+    ptrdiff_t idx,
+    ptrdiff_t n,
+    RCRE_ReconBoundary boundary,
+    size_t* out_idx
+) {
+    if (boundary == RCRE_RECON_BOUNDARY_ZERO) {
+        if (idx < 0 || idx >= n) return false;
+        *out_idx = (size_t)idx;
+        return true;
+    }
+    if (boundary == RCRE_RECON_BOUNDARY_CIRCULAR) {
+        *out_idx = (size_t)recon_ops_circular_index(idx, n);
+        return true;
+    }
+    *out_idx = (size_t)recon_ops_reflect_index(idx, n);
+    return true;
+}
+
+/* ========================================================================= */
+/* Identity Operator                                                         */
+/* ========================================================================= */
+
+static bool recon_ops_identity_apply(
+    const void* ctx_ptr,
+    RCRE_Arena* scratch,
+    const float* x,
+    float* y
+) {
+    (void)scratch;
+    if (!ctx_ptr || !x || !y) return false;
+    const RCRE_ReconIdentityCtx* ctx = (const RCRE_ReconIdentityCtx*)ctx_ptr;
+    size_t n = ctx->channels * ctx->height * ctx->width;
+    if (x != y) memcpy(y, x, n * sizeof(float));
+    return true;
+}
+
+bool rcre_recon_op_identity_init(
+    RCRE_ReconOp* op,
+    RCRE_ReconIdentityCtx* ctx,
+    size_t channels,
+    size_t height,
+    size_t width
+) {
+    if (!op || !ctx || channels == 0 || height == 0 || width == 0) return false;
+    ctx->channels = channels;
+    ctx->height = height;
+    ctx->width = width;
+    size_t n = channels * height * width;
+    op->channels = channels;
+    op->in_h = height;
+    op->in_w = width;
+    op->out_h = height;
+    op->out_w = width;
+    op->in_size = n;
+    op->out_size = n;
+    op->ctx = ctx;
+    op->apply = recon_ops_identity_apply;
+    op->adjoint = recon_ops_identity_apply;
+    op->pinv = recon_ops_identity_apply;
+    return true;
+}
+
+/* ========================================================================= */
+/* 2D Blur / PSF Convolution Operator (Exact Adjoint for all Boundary Modes) */
+/* ========================================================================= */
+
+static void recon_ops_conv2d_forward_plane(
+    const float* x,
+    float* y,
+    size_t h,
+    size_t w,
+    const float* psf,
+    size_t kh,
+    size_t kw,
+    RCRE_ReconBoundary boundary
+) {
+    ptrdiff_t ry = (ptrdiff_t)(kh / 2);
+    ptrdiff_t rx = (ptrdiff_t)(kw / 2);
+    ptrdiff_t H = (ptrdiff_t)h;
+    ptrdiff_t W = (ptrdiff_t)w;
+
+    for (ptrdiff_t iy = 0; iy < H; ++iy) {
+        for (ptrdiff_t ix = 0; ix < W; ++ix) {
+            double acc = 0.0;
+            for (ptrdiff_t ky = 0; ky < (ptrdiff_t)kh; ++ky) {
+                size_t sy = 0;
+                if (!recon_ops_map_coord(iy + ky - ry, H, boundary, &sy)) continue;
+                const float* xrow = x + sy * w;
+                const float* krow = psf + (size_t)ky * kw;
+                for (ptrdiff_t kx = 0; kx < (ptrdiff_t)kw; ++kx) {
+                    size_t sx = 0;
+                    if (!recon_ops_map_coord(ix + kx - rx, W, boundary, &sx)) continue;
+                    acc += (double)xrow[sx] * (double)krow[kx];
+                }
+            }
+            y[(size_t)iy * w + (size_t)ix] = (float)acc;
+        }
+    }
+}
+
+/**
+ * Exact adjoint of recon_ops_conv2d_forward_plane:
+ * Since y[iy, ix] = sum_{ky,kx} psf[ky, kx] * x[map(iy+ky-ry), map(ix+kx-rx)],
+ * scattering r[iy, ix] * psf[ky, kx] into x_adj[map(iy+ky-ry), map(ix+kx-rx)]
+ * guarantees <Ax, r> == <x, A^T r> identically for ZERO, CIRCULAR, AND REFLECT.
+ */
+static void recon_ops_conv2d_adjoint_plane(
+    const float* r,
+    float* x_adj,
+    double* acc_buf,
+    size_t h,
+    size_t w,
+    const float* psf,
+    size_t kh,
+    size_t kw,
+    RCRE_ReconBoundary boundary
+) {
+    size_t hw = h * w;
+    memset(acc_buf, 0, hw * sizeof(double));
+    ptrdiff_t ry = (ptrdiff_t)(kh / 2);
+    ptrdiff_t rx = (ptrdiff_t)(kw / 2);
+    ptrdiff_t H = (ptrdiff_t)h;
+    ptrdiff_t W = (ptrdiff_t)w;
+
+    for (ptrdiff_t iy = 0; iy < H; ++iy) {
+        const float* rrow = r + (size_t)iy * w;
+        for (ptrdiff_t ix = 0; ix < W; ++ix) {
+            double rv = (double)rrow[ix];
+            if (rv == 0.0) continue;
+            for (ptrdiff_t ky = 0; ky < (ptrdiff_t)kh; ++ky) {
+                size_t sy = 0;
+                if (!recon_ops_map_coord(iy + ky - ry, H, boundary, &sy)) continue;
+                double* arow = acc_buf + sy * w;
+                const float* krow = psf + (size_t)ky * kw;
+                for (ptrdiff_t kx = 0; kx < (ptrdiff_t)kw; ++kx) {
+                    size_t sx = 0;
+                    if (!recon_ops_map_coord(ix + kx - rx, W, boundary, &sx)) continue;
+                    arow[sx] += rv * (double)krow[kx];
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < hw; ++i) x_adj[i] = (float)acc_buf[i];
+}
+
+static bool recon_ops_blur_apply(
+    const void* ctx_ptr,
+    RCRE_Arena* scratch,
+    const float* x,
+    float* y
+) {
+    if (!ctx_ptr || !x || !y) return false;
+    const RCRE_ReconBlurCtx* ctx = (const RCRE_ReconBlurCtx*)ctx_ptr;
+    size_t hw = ctx->height * ctx->width;
+    const float* src = x;
+    RCRE_ArenaTemp tmp = {0};
+    if (x == y) {
+        if (!scratch) return false;
+        tmp = rcre_arena_temp_begin(scratch);
+        float* copy = (float*)rcre_arena_alloc(scratch, ctx->channels * hw * sizeof(float), 64);
+        if (!copy) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+        memcpy(copy, x, ctx->channels * hw * sizeof(float));
+        src = copy;
+    }
+    for (size_t c = 0; c < ctx->channels; ++c) {
+        recon_ops_conv2d_forward_plane(
+            src + c * hw, y + c * hw, ctx->height, ctx->width,
+            ctx->psf, ctx->kh, ctx->kw, ctx->boundary
+        );
+    }
+    if (x == y) rcre_arena_temp_end(tmp);
+    return true;
+}
+
+static bool recon_ops_blur_adjoint(
+    const void* ctx_ptr,
+    RCRE_Arena* scratch,
+    const float* r,
+    float* x_adj
+) {
+    if (!ctx_ptr || !scratch || !r || !x_adj) return false;
+    const RCRE_ReconBlurCtx* ctx = (const RCRE_ReconBlurCtx*)ctx_ptr;
+    size_t hw = ctx->height * ctx->width;
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    double* acc_buf = (double*)rcre_arena_alloc(scratch, hw * sizeof(double), 64);
+    if (!acc_buf) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+    const float* src = r;
+    if (r == x_adj) {
+        float* copy = (float*)rcre_arena_alloc(scratch, ctx->channels * hw * sizeof(float), 64);
+        if (!copy) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+        memcpy(copy, r, ctx->channels * hw * sizeof(float));
+        src = copy;
+    }
+    for (size_t c = 0; c < ctx->channels; ++c) {
+        recon_ops_conv2d_adjoint_plane(
+            src + c * hw, x_adj + c * hw, acc_buf, ctx->height, ctx->width,
+            ctx->psf, ctx->kh, ctx->kw, ctx->boundary
+        );
+    }
+    rcre_arena_temp_end(tmp);
+    return true;
+}
+
+bool rcre_recon_op_blur_init(
+    RCRE_ReconOp* op,
+    RCRE_ReconBlurCtx* ctx,
+    size_t channels,
+    size_t height,
+    size_t width,
+    const float* psf,
+    size_t kh,
+    size_t kw,
+    RCRE_ReconBoundary boundary
+) {
+    if (!op || !ctx || !psf || channels == 0 || height == 0 || width == 0) return false;
+    if (kh == 0 || kw == 0 || (kh % 2) == 0 || (kw % 2) == 0) return false;
+    ctx->channels = channels;
+    ctx->height = height;
+    ctx->width = width;
+    ctx->psf = psf;
+    ctx->kh = kh;
+    ctx->kw = kw;
+    ctx->boundary = boundary;
+
+    size_t n = channels * height * width;
+    op->channels = channels;
+    op->in_h = height;
+    op->in_w = width;
+    op->out_h = height;
+    op->out_w = width;
+    op->in_size = n;
+    op->out_size = n;
+    op->ctx = ctx;
+    op->apply = recon_ops_blur_apply;
+    op->adjoint = recon_ops_blur_adjoint;
+    op->pinv = nullptr;
+    return true;
+}
+
+/* ========================================================================= */
+/* 2D Inpainting Mask Operator                                               */
+/* ========================================================================= */
+
+static bool recon_ops_mask_apply(
+    const void* ctx_ptr,
+    RCRE_Arena* scratch,
+    const float* x,
+    float* y
+) {
+    (void)scratch;
+    if (!ctx_ptr || !x || !y) return false;
+    const RCRE_ReconMaskCtx* ctx = (const RCRE_ReconMaskCtx*)ctx_ptr;
+    size_t hw = ctx->height * ctx->width;
+    for (size_t c = 0; c < ctx->channels; ++c) {
+        const float* xc = x + c * hw;
+        float* yc = y + c * hw;
+        for (size_t i = 0; i < hw; ++i) {
+            yc[i] = xc[i] * ctx->mask[i];
+        }
+    }
+    return true;
+}
+
+static bool recon_ops_mask_pinv(
+    const void* ctx_ptr,
+    RCRE_Arena* scratch,
+    const float* y,
+    float* x_pinv
+) {
+    (void)scratch;
+    if (!ctx_ptr || !y || !x_pinv) return false;
+    const RCRE_ReconMaskCtx* ctx = (const RCRE_ReconMaskCtx*)ctx_ptr;
+    size_t hw = ctx->height * ctx->width;
+    for (size_t c = 0; c < ctx->channels; ++c) {
+        const float* yc = y + c * hw;
+        float* xc = x_pinv + c * hw;
+        for (size_t i = 0; i < hw; ++i) {
+            float m = ctx->mask[i];
+            xc[i] = (fabsf(m) > 1e-12f) ? (yc[i] / m) : 0.0f;
+        }
+    }
+    return true;
+}
+
+bool rcre_recon_op_mask_init(
+    RCRE_ReconOp* op,
+    RCRE_ReconMaskCtx* ctx,
+    size_t channels,
+    size_t height,
+    size_t width,
+    const float* mask
+) {
+    if (!op || !ctx || !mask || channels == 0 || height == 0 || width == 0) return false;
+    ctx->channels = channels;
+    ctx->height = height;
+    ctx->width = width;
+    ctx->mask = mask;
+
+    size_t n = channels * height * width;
+    op->channels = channels;
+    op->in_h = height;
+    op->in_w = width;
+    op->out_h = height;
+    op->out_w = width;
+    op->in_size = n;
+    op->out_size = n;
+    op->ctx = ctx;
+    op->apply = recon_ops_mask_apply;
+    op->adjoint = recon_ops_mask_apply;
+    op->pinv = recon_ops_mask_pinv;
+    return true;
+}
+
+/* ========================================================================= */
+/* 2D Downsampling / Decimation Operator                                     */
+/* ========================================================================= */
+
+static bool recon_ops_downsample_apply(
+    const void* ctx_ptr,
+    RCRE_Arena* scratch,
+    const float* x,
+    float* y
+) {
+    if (!ctx_ptr || !x || !y) return false;
+    const RCRE_ReconDownsampleCtx* ctx = (const RCRE_ReconDownsampleCtx*)ctx_ptr;
+    size_t s = ctx->scale;
+    size_t oh = ctx->in_h / s;
+    size_t ow = ctx->in_w / s;
+    size_t in_hw = ctx->in_h * ctx->in_w;
+    size_t out_hw = oh * ow;
+
+    if (!ctx->psf) {
+        double inv_area = 1.0 / (double)(s * s);
+        for (size_t c = 0; c < ctx->channels; ++c) {
+            const float* xc = x + c * in_hw;
+            float* yc = y + c * out_hw;
+            for (size_t oy = 0; oy < oh; ++oy) {
+                for (size_t ox = 0; ox < ow; ++ox) {
+                    double sum = 0.0;
+                    for (size_t dy = 0; dy < s; ++dy) {
+                        const float* row = xc + (oy * s + dy) * ctx->in_w + ox * s;
+                        for (size_t dx = 0; dx < s; ++dx) sum += (double)row[dx];
+                    }
+                    yc[oy * ow + ox] = (float)(sum * inv_area);
+                }
+            }
+        }
+        return true;
+    }
+
+    if (!scratch) return false;
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    float* blurred = (float*)rcre_arena_alloc(scratch, in_hw * sizeof(float), 64);
+    if (!blurred) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+    for (size_t c = 0; c < ctx->channels; ++c) {
+        recon_ops_conv2d_forward_plane(
+            x + c * in_hw, blurred, ctx->in_h, ctx->in_w,
+            ctx->psf, ctx->kh, ctx->kw, ctx->boundary
+        );
+        float* yc = y + c * out_hw;
+        for (size_t oy = 0; oy < oh; ++oy) {
+            for (size_t ox = 0; ox < ow; ++ox) {
+                yc[oy * ow + ox] = blurred[(oy * s) * ctx->in_w + (ox * s)];
+            }
+        }
+    }
+    rcre_arena_temp_end(tmp);
+    return true;
+}
+
+static bool recon_ops_downsample_adjoint(
+    const void* ctx_ptr,
+    RCRE_Arena* scratch,
+    const float* r,
+    float* x_adj
+) {
+    if (!ctx_ptr || !r || !x_adj) return false;
+    const RCRE_ReconDownsampleCtx* ctx = (const RCRE_ReconDownsampleCtx*)ctx_ptr;
+    size_t s = ctx->scale;
+    size_t oh = ctx->in_h / s;
+    size_t ow = ctx->in_w / s;
+    size_t in_hw = ctx->in_h * ctx->in_w;
+    size_t out_hw = oh * ow;
+
+    if (!ctx->psf) {
+        float inv_area = (float)(1.0 / (double)(s * s));
+        memset(x_adj, 0, ctx->channels * in_hw * sizeof(float));
+        for (size_t c = 0; c < ctx->channels; ++c) {
+            const float* rc = r + c * out_hw;
+            float* xc = x_adj + c * in_hw;
+            for (size_t oy = 0; oy < oh; ++oy) {
+                for (size_t ox = 0; ox < ow; ++ox) {
+                    float val = rc[oy * ow + ox] * inv_area;
+                    for (size_t dy = 0; dy < s; ++dy) {
+                        float* row = xc + (oy * s + dy) * ctx->in_w + ox * s;
+                        for (size_t dx = 0; dx < s; ++dx) row[dx] = val;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    if (!scratch) return false;
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    float* upsampled = (float*)rcre_arena_alloc(scratch, in_hw * sizeof(float), 64);
+    double* acc_buf = (double*)rcre_arena_alloc(scratch, in_hw * sizeof(double), 64);
+    if (!upsampled || !acc_buf) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+    for (size_t c = 0; c < ctx->channels; ++c) {
+        memset(upsampled, 0, in_hw * sizeof(float));
+        const float* rc = r + c * out_hw;
+        for (size_t oy = 0; oy < oh; ++oy) {
+            for (size_t ox = 0; ox < ow; ++ox) {
+                upsampled[(oy * s) * ctx->in_w + (ox * s)] = rc[oy * ow + ox];
+            }
+        }
+        recon_ops_conv2d_adjoint_plane(
+            upsampled, x_adj + c * in_hw, acc_buf, ctx->in_h, ctx->in_w,
+            ctx->psf, ctx->kh, ctx->kw, ctx->boundary
+        );
+    }
+    rcre_arena_temp_end(tmp);
+    return true;
+}
+
+static bool recon_ops_downsample_box_pinv(
+    const void* ctx_ptr,
+    RCRE_Arena* scratch,
+    const float* y,
+    float* x_pinv
+) {
+    (void)scratch;
+    if (!ctx_ptr || !y || !x_pinv) return false;
+    const RCRE_ReconDownsampleCtx* ctx = (const RCRE_ReconDownsampleCtx*)ctx_ptr;
+    size_t s = ctx->scale;
+    size_t oh = ctx->in_h / s;
+    size_t ow = ctx->in_w / s;
+    size_t in_hw = ctx->in_h * ctx->in_w;
+    size_t out_hw = oh * ow;
+
+    memset(x_pinv, 0, ctx->channels * in_hw * sizeof(float));
+    for (size_t c = 0; c < ctx->channels; ++c) {
+        const float* yc = y + c * out_hw;
+        float* xc = x_pinv + c * in_hw;
+        for (size_t oy = 0; oy < oh; ++oy) {
+            for (size_t ox = 0; ox < ow; ++ox) {
+                float val = yc[oy * ow + ox];
+                for (size_t dy = 0; dy < s; ++dy) {
+                    float* row = xc + (oy * s + dy) * ctx->in_w + ox * s;
+                    for (size_t dx = 0; dx < s; ++dx) row[dx] = val;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool rcre_recon_op_downsample_init(
+    RCRE_ReconOp* op,
+    RCRE_ReconDownsampleCtx* ctx,
+    size_t channels,
+    size_t in_h,
+    size_t in_w,
+    size_t scale,
+    const float* psf,
+    size_t kh,
+    size_t kw,
+    RCRE_ReconBoundary boundary
+) {
+    if (!op || !ctx || channels == 0 || scale == 0) return false;
+    if (in_h < scale || in_w < scale || (in_h % scale) != 0 || (in_w % scale) != 0) return false;
+    if (psf && (kh == 0 || kw == 0 || (kh % 2) == 0 || (kw % 2) == 0)) return false;
+
+    ctx->channels = channels;
+    ctx->in_h = in_h;
+    ctx->in_w = in_w;
+    ctx->scale = scale;
+    ctx->psf = psf;
+    ctx->kh = kh;
+    ctx->kw = kw;
+    ctx->boundary = boundary;
+
+    size_t oh = in_h / scale;
+    size_t ow = in_w / scale;
+    op->channels = channels;
+    op->in_h = in_h;
+    op->in_w = in_w;
+    op->out_h = oh;
+    op->out_w = ow;
+    op->in_size = channels * in_h * in_w;
+    op->out_size = channels * oh * ow;
+    op->ctx = ctx;
+    op->apply = recon_ops_downsample_apply;
+    op->adjoint = recon_ops_downsample_adjoint;
+    op->pinv = psf ? nullptr : recon_ops_downsample_box_pinv;
+    return true;
+}
+
+/* ========================================================================= */
+/* Operator Dispatch & Adjointness Check                                     */
+/* ========================================================================= */
+
+bool rcre_recon_op_apply(
+    const RCRE_ReconOp* op,
+    RCRE_Arena* scratch,
+    const float* x,
+    float* y
+) {
+    if (!op || !op->apply || !x || !y) return false;
+    return op->apply(op->ctx, scratch, x, y);
+}
+
+bool rcre_recon_op_adjoint(
+    const RCRE_ReconOp* op,
+    RCRE_Arena* scratch,
+    const float* r,
+    float* x_adj
+) {
+    if (!op || !op->adjoint || !r || !x_adj) return false;
+    return op->adjoint(op->ctx, scratch, r, x_adj);
+}
+
+bool rcre_recon_op_pinv(
+    const RCRE_ReconOp* op,
+    RCRE_Arena* scratch,
+    const float* y,
+    float* x_pinv
+) {
+    if (!op || !op->pinv || !y || !x_pinv) return false;
+    return op->pinv(op->ctx, scratch, y, x_pinv);
+}
+
+double rcre_recon_check_adjoint(
+    const RCRE_ReconOp* op,
+    RCRE_Arena* scratch,
+    uint64_t seed
+) {
+    if (!op || !scratch || !op->apply || !op->adjoint) return -1.0;
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    float* x = (float*)rcre_arena_alloc(scratch, op->in_size * sizeof(float), 64);
+    float* y = (float*)rcre_arena_alloc(scratch, op->out_size * sizeof(float), 64);
+    float* Ax = (float*)rcre_arena_alloc(scratch, op->out_size * sizeof(float), 64);
+    float* ATy = (float*)rcre_arena_alloc(scratch, op->in_size * sizeof(float), 64);
+    if (!x || !y || !Ax || !ATy) {
+        rcre_arena_temp_end(tmp);
+        return -1.0;
+    }
+
+    RCRE_RNG rng;
+    rcre_rng_pcg_init(&rng, seed);
+    for (size_t i = 0; i < op->in_size; ++i) x[i] = (float)(2.0 * rcre_rng_pcg_next_f64(&rng) - 1.0);
+    for (size_t i = 0; i < op->out_size; ++i) y[i] = (float)(2.0 * rcre_rng_pcg_next_f64(&rng) - 1.0);
+
+    if (!rcre_recon_op_apply(op, scratch, x, Ax) ||
+        !rcre_recon_op_adjoint(op, scratch, y, ATy)) {
+        rcre_arena_temp_end(tmp);
+        return -1.0;
+    }
+
+    double lhs = 0.0;
+    double rhs = 0.0;
+    for (size_t i = 0; i < op->out_size; ++i) lhs += (double)Ax[i] * (double)y[i];
+    for (size_t i = 0; i < op->in_size; ++i) rhs += (double)x[i] * (double)ATy[i];
+
+    rcre_arena_temp_end(tmp);
+    double denom = fabs(lhs) > 1.0 ? fabs(lhs) : 1.0;
+    return fabs(lhs - rhs) / denom;
+}
+
+/* ========================================================================= */
+/* PSF Builders                                                              */
+/* ========================================================================= */
+
+bool rcre_recon_psf_gaussian(float* out_psf, size_t kh, size_t kw, float sigma) {
+    if (!out_psf || kh == 0 || kw == 0 || (kh % 2) == 0 || (kw % 2) == 0) return false;
+    if (sigma <= 0.0f) {
+        memset(out_psf, 0, kh * kw * sizeof(float));
+        out_psf[(kh / 2) * kw + (kw / 2)] = 1.0f;
+        return true;
+    }
+    double cy = 0.5 * (double)(kh - 1);
+    double cx = 0.5 * (double)(kw - 1);
+    double inv_2s2 = 1.0 / (2.0 * (double)sigma * (double)sigma);
+    double sum = 0.0;
+    for (size_t y = 0; y < kh; ++y) {
+        double dy = (double)y - cy;
+        for (size_t x = 0; x < kw; ++x) {
+            double dx = (double)x - cx;
+            double v = exp(-(dx * dx + dy * dy) * inv_2s2);
+            out_psf[y * kw + x] = (float)v;
+            sum += v;
+        }
+    }
+    if (sum <= 0.0) return false;
+    double inv = 1.0 / sum;
+    for (size_t i = 0; i < kh * kw; ++i) out_psf[i] = (float)((double)out_psf[i] * inv);
+    return true;
+}
+
+bool rcre_recon_psf_motion(float* out_psf, size_t ksize, float angle_deg) {
+    if (!out_psf || ksize == 0 || (ksize % 2) == 0) return false;
+    memset(out_psf, 0, ksize * ksize * sizeof(float));
+    if (ksize == 1) {
+        out_psf[0] = 1.0f;
+        return true;
+    }
+    double rad = (double)angle_deg * M_PI / 180.0;
+    double ca = cos(rad);
+    double sa = sin(rad);
+    double c = 0.5 * (double)(ksize - 1);
+    size_t samples = ksize * 8;
+    double half_len = c;
+    double sum = 0.0;
+    for (size_t s = 0; s <= samples; ++s) {
+        double t = -half_len + (2.0 * half_len * (double)s) / (double)samples;
+        double fx = c + t * ca;
+        double fy = c + t * sa;
+        ptrdiff_t x0 = (ptrdiff_t)floor(fx);
+        ptrdiff_t y0 = (ptrdiff_t)floor(fy);
+        double wx = fx - (double)x0;
+        double wy = fy - (double)y0;
+        for (ptrdiff_t dy = 0; dy <= 1; ++dy) {
+            ptrdiff_t py = y0 + dy;
+            if (py < 0 || py >= (ptrdiff_t)ksize) continue;
+            double wyv = dy == 0 ? (1.0 - wy) : wy;
+            for (ptrdiff_t dx = 0; dx <= 1; ++dx) {
+                ptrdiff_t px = x0 + dx;
+                if (px < 0 || px >= (ptrdiff_t)ksize) continue;
+                double wxv = dx == 0 ? (1.0 - wx) : wx;
+                double wv = wxv * wyv;
+                out_psf[(size_t)py * ksize + (size_t)px] += (float)wv;
+                sum += wv;
+            }
+        }
+    }
+    if (sum <= 0.0) {
+        out_psf[(ksize / 2) * ksize + (ksize / 2)] = 1.0f;
+        return true;
+    }
+    double inv = 1.0 / sum;
+    for (size_t i = 0; i < ksize * ksize; ++i) out_psf[i] = (float)((double)out_psf[i] * inv);
+    return true;
+}
+
+bool rcre_recon_psf_disk(float* out_psf, size_t ksize, float radius) {
+    if (!out_psf || ksize == 0 || (ksize % 2) == 0 || radius < 0.0f) return false;
+    memset(out_psf, 0, ksize * ksize * sizeof(float));
+    if (radius <= 0.0f || ksize == 1) {
+        out_psf[(ksize / 2) * ksize + (ksize / 2)] = 1.0f;
+        return true;
+    }
+    double c = 0.5 * (double)(ksize - 1);
+    double r2 = (double)radius * (double)radius;
+    double sum = 0.0;
+    /* 4x4 subpixel antialiasing per tap for smooth pillbox PSF */
+    for (size_t y = 0; y < ksize; ++y) {
+        for (size_t x = 0; x < ksize; ++x) {
+            int inside = 0;
+            for (int sy = 0; sy < 4; ++sy) {
+                double dy = ((double)y - c) + ((double)sy - 1.5) * 0.25;
+                for (int sx = 0; sx < 4; ++sx) {
+                    double dx = ((double)x - c) + ((double)sx - 1.5) * 0.25;
+                    if (dx * dx + dy * dy <= r2) inside++;
+                }
+            }
+            double v = (double)inside / 16.0;
+            out_psf[y * ksize + x] = (float)v;
+            sum += v;
+        }
+    }
+    if (sum <= 0.0) {
+        out_psf[(ksize / 2) * ksize + (ksize / 2)] = 1.0f;
+        return true;
+    }
+    double inv = 1.0 / sum;
+    for (size_t i = 0; i < ksize * ksize; ++i) out_psf[i] = (float)((double)out_psf[i] * inv);
+    return true;
+}
+
+/* ========================================================================= */
+/* Reconstruction Quality Metrics (PSNR, SSIM, NRMSE, Residual)              */
+/* ========================================================================= */
+
+double rcre_recon_mse_f64(const float* ref, const float* est, size_t n) {
+    if (!ref || !est || n == 0) return -1.0;
+    double sum = 0.0;
+    double c = 0.0; /* Neumaier compensation */
+    for (size_t i = 0; i < n; ++i) {
+        double d = (double)ref[i] - (double)est[i];
+        double v = d * d;
+        double t = sum + v;
+        if (fabs(sum) >= fabs(v)) c += (sum - t) + v;
+        else c += (v - t) + sum;
+        sum = t;
+    }
+    return (sum + c) / (double)n;
+}
+
+double rcre_recon_psnr_f64(const float* ref, const float* est, size_t n, float max_val) {
+    if (!ref || !est || n == 0 || max_val <= 0.0f) return -1.0;
+    double mse = rcre_recon_mse_f64(ref, est, n);
+    if (mse <= 1e-18) return 100.0;
+    double mv = (double)max_val;
+    return 10.0 * log10((mv * mv) / mse);
+}
+
+static void recon_ops_sep_gauss_f64(
+    const double* in,
+    double* tmp_buf,
+    double* out,
+    size_t h,
+    size_t w,
+    const double* w1d,
+    size_t ksize
+) {
+    ptrdiff_t rad = (ptrdiff_t)(ksize / 2);
+    ptrdiff_t H = (ptrdiff_t)h;
+    ptrdiff_t W = (ptrdiff_t)w;
+    for (ptrdiff_t y = 0; y < H; ++y) {
+        const double* irow = in + (size_t)y * w;
+        double* trow = tmp_buf + (size_t)y * w;
+        for (ptrdiff_t x = 0; x < W; ++x) {
+            double acc = 0.0;
+            for (ptrdiff_t k = -rad; k <= rad; ++k) {
+                size_t sx = (size_t)recon_ops_reflect_index(x + k, W);
+                acc += irow[sx] * w1d[(size_t)(k + rad)];
+            }
+            trow[x] = acc;
+        }
+    }
+    for (ptrdiff_t y = 0; y < H; ++y) {
+        double* orow = out + (size_t)y * w;
+        for (ptrdiff_t x = 0; x < W; ++x) {
+            double acc = 0.0;
+            for (ptrdiff_t k = -rad; k <= rad; ++k) {
+                size_t sy = (size_t)recon_ops_reflect_index(y + k, H);
+                acc += tmp_buf[sy * w + (size_t)x] * w1d[(size_t)(k + rad)];
+            }
+            orow[x] = acc;
+        }
+    }
+}
+
+double rcre_recon_ssim_f64(
+    RCRE_Arena* scratch,
+    const float* ref,
+    const float* est,
+    size_t channels,
+    size_t height,
+    size_t width,
+    float max_val
+) {
+    if (!scratch || !ref || !est || channels == 0 || height == 0 || width == 0 || max_val <= 0.0f) {
+        return -2.0;
+    }
+    size_t min_dim = height < width ? height : width;
+    size_t win = min_dim >= 11 ? 11 : (min_dim % 2 == 1 ? min_dim : (min_dim > 1 ? min_dim - 1 : 1));
+    double w1d[11];
+    double sigma = 1.5;
+    double wsum = 0.0;
+    double half = 0.5 * (double)(win - 1);
+    for (size_t i = 0; i < win; ++i) {
+        double d = (double)i - half;
+        w1d[i] = (win == 1) ? 1.0 : exp(-(d * d) / (2.0 * sigma * sigma));
+        wsum += w1d[i];
+    }
+    for (size_t i = 0; i < win; ++i) w1d[i] /= wsum;
+
+    size_t hw = height * width;
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    double* a = (double*)rcre_arena_alloc(scratch, hw * sizeof(double), 64);
+    double* b = (double*)rcre_arena_alloc(scratch, hw * sizeof(double), 64);
+    double* tmp_buf = (double*)rcre_arena_alloc(scratch, hw * sizeof(double), 64);
+    double* mu_x = (double*)rcre_arena_alloc(scratch, hw * sizeof(double), 64);
+    double* mu_y = (double*)rcre_arena_alloc(scratch, hw * sizeof(double), 64);
+    double* sig_x2 = (double*)rcre_arena_alloc(scratch, hw * sizeof(double), 64);
+    double* sig_y2 = (double*)rcre_arena_alloc(scratch, hw * sizeof(double), 64);
+    double* sig_xy = (double*)rcre_arena_alloc(scratch, hw * sizeof(double), 64);
+    if (!a || !b || !tmp_buf || !mu_x || !mu_y || !sig_x2 || !sig_y2 || !sig_xy) {
+        rcre_arena_temp_end(tmp);
+        return -2.0;
+    }
+
+    double L = (double)max_val;
+    double C1 = (0.01 * L) * (0.01 * L);
+    double C2 = (0.03 * L) * (0.03 * L);
+    double total_ssim = 0.0;
+
+    for (size_t c = 0; c < channels; ++c) {
+        const float* rc = ref + c * hw;
+        const float* ec = est + c * hw;
+        for (size_t i = 0; i < hw; ++i) {
+            a[i] = (double)rc[i];
+            b[i] = (double)ec[i];
+        }
+        recon_ops_sep_gauss_f64(a, tmp_buf, mu_x, height, width, w1d, win);
+        recon_ops_sep_gauss_f64(b, tmp_buf, mu_y, height, width, w1d, win);
+
+        for (size_t i = 0; i < hw; ++i) a[i] = (double)rc[i] * (double)rc[i];
+        recon_ops_sep_gauss_f64(a, tmp_buf, sig_x2, height, width, w1d, win);
+
+        for (size_t i = 0; i < hw; ++i) b[i] = (double)ec[i] * (double)ec[i];
+        recon_ops_sep_gauss_f64(b, tmp_buf, sig_y2, height, width, w1d, win);
+
+        for (size_t i = 0; i < hw; ++i) a[i] = (double)rc[i] * (double)ec[i];
+        recon_ops_sep_gauss_f64(a, tmp_buf, sig_xy, height, width, w1d, win);
+
+        double ch_ssim = 0.0;
+        for (size_t i = 0; i < hw; ++i) {
+            double mx = mu_x[i];
+            double my = mu_y[i];
+            double vx = sig_x2[i] - mx * mx;
+            double vy = sig_y2[i] - my * my;
+            double vxy = sig_xy[i] - mx * my;
+            if (vx < 0.0) vx = 0.0;
+            if (vy < 0.0) vy = 0.0;
+            double num = (2.0 * mx * my + C1) * (2.0 * vxy + C2);
+            double den = (mx * mx + my * my + C1) * (vx + vy + C2);
+            ch_ssim += num / den;
+        }
+        total_ssim += ch_ssim / (double)hw;
+    }
+
+    rcre_arena_temp_end(tmp);
+    return total_ssim / (double)channels;
+}
+
+bool rcre_recon_evaluate(
+    RCRE_Arena* scratch,
+    const float* ref,
+    const float* est,
+    size_t channels,
+    size_t height,
+    size_t width,
+    float max_val,
+    RCRE_ReconMetrics* out_metrics
+) {
+    if (!scratch || !ref || !est || !out_metrics || channels == 0 || height == 0 || width == 0 || max_val <= 0.0f) {
+        return false;
+    }
+    size_t n = channels * height * width;
+    double mse = rcre_recon_mse_f64(ref, est, n);
+    double ref_sq = 0.0;
+    for (size_t i = 0; i < n; ++i) ref_sq += (double)ref[i] * (double)ref[i];
+    double rmse = sqrt(mse > 0.0 ? mse : 0.0);
+    double ref_rms = sqrt(ref_sq / (double)n);
+
+    out_metrics->mse = mse;
+    out_metrics->rmse = rmse;
+    out_metrics->nrmse = (ref_rms > 1e-12) ? (rmse / ref_rms) : rmse;
+    out_metrics->psnr = rcre_recon_psnr_f64(ref, est, n, max_val);
+    out_metrics->ssim = rcre_recon_ssim_f64(scratch, ref, est, channels, height, width, max_val);
+    return out_metrics->ssim >= -1.0;
+}
+
+double rcre_recon_relative_residual_f64(
+    const RCRE_ReconOp* op,
+    RCRE_Arena* scratch,
+    const float* x,
+    const float* y
+) {
+    if (!op || !scratch || !x || !y) return -1.0;
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    float* Ax = (float*)rcre_arena_alloc(scratch, op->out_size * sizeof(float), 64);
+    if (!Ax || !rcre_recon_op_apply(op, scratch, x, Ax)) {
+        rcre_arena_temp_end(tmp);
+        return -1.0;
+    }
+    double diff_sq = 0.0;
+    double y_sq = 0.0;
+    for (size_t i = 0; i < op->out_size; ++i) {
+        double d = (double)Ax[i] - (double)y[i];
+        diff_sq += d * d;
+        y_sq += (double)y[i] * (double)y[i];
+    }
+    rcre_arena_temp_end(tmp);
+    double denom = sqrt(y_sq);
+    if (denom < 1e-12) denom = 1e-12;
+    return sqrt(diff_sq) / denom;
+}
+
+/* ========================================================================= */
+/* Deterministic Synthetic Phantoms & Noise Models                           */
+/* ========================================================================= */
+
+bool rcre_recon_phantom_shepp_logan(float* out, size_t height, size_t width) {
+    if (!out || height == 0 || width == 0) return false;
+    /* Modified Shepp-Logan parameters: {A, a, b, x0, y0, phi_deg} */
+    static const double ellipses[10][6] = {
+        { 1.00, 0.6900, 0.9200,  0.0000,  0.0000,   0.0 },
+        {-0.80, 0.6624, 0.8740,  0.0000, -0.0184,   0.0 },
+        {-0.20, 0.1100, 0.3100,  0.2200,  0.0000, -18.0 },
+        {-0.20, 0.1600, 0.4100, -0.2200,  0.0000,  18.0 },
+        { 0.10, 0.2100, 0.2500,  0.0000,  0.3500,   0.0 },
+        { 0.10, 0.0460, 0.0460,  0.0000,  0.1000,   0.0 },
+        { 0.10, 0.0460, 0.0460,  0.0000, -0.1000,   0.0 },
+        { 0.10, 0.0460, 0.0230, -0.0800, -0.6050,   0.0 },
+        { 0.10, 0.0230, 0.0230,  0.0000, -0.6060,   0.0 },
+        { 0.10, 0.0230, 0.0460,  0.0600, -0.6050,   0.0 }
+    };
+
+    double cos_t[10], sin_t[10];
+    for (int e = 0; e < 10; ++e) {
+        double rad = ellipses[e][5] * M_PI / 180.0;
+        cos_t[e] = cos(rad);
+        sin_t[e] = sin(rad);
+    }
+
+    for (size_t iy = 0; iy < height; ++iy) {
+        double y = 1.0 - 2.0 * ((double)iy + 0.5) / (double)height;
+        for (size_t ix = 0; ix < width; ++ix) {
+            double x = -1.0 + 2.0 * ((double)ix + 0.5) / (double)width;
+            double v = 0.0;
+            for (int e = 0; e < 10; ++e) {
+                double dx = x - ellipses[e][3];
+                double dy = y - ellipses[e][4];
+                double rx = dx * cos_t[e] + dy * sin_t[e];
+                double ry = -dx * sin_t[e] + dy * cos_t[e];
+                double u = rx / ellipses[e][1];
+                double w = ry / ellipses[e][2];
+                if (u * u + w * w <= 1.0) v += ellipses[e][0];
+            }
+            if (v < 0.0) v = 0.0;
+            if (v > 1.0) v = 1.0;
+            out[iy * width + ix] = (float)v;
+        }
+    }
+    return true;
+}
+
+bool rcre_recon_phantom_geometric(
+    float* out,
+    size_t channels,
+    size_t height,
+    size_t width
+) {
+    if (!out || (channels != 1 && channels != 3) || height == 0 || width == 0) return false;
+    size_t hw = height * width;
+    for (size_t iy = 0; iy < height; ++iy) {
+        double v = ((double)iy + 0.5) / (double)height;
+        for (size_t ix = 0; ix < width; ++ix) {
+            double u = ((double)ix + 0.5) / (double)width;
+            double base = 0.12 + 0.25 * u + 0.18 * v;
+            double r = base, g = base, b = base;
+
+            /* Sharp bright circle (top-left) */
+            double dc = hypot(u - 0.28, v - 0.30);
+            if (dc < 0.16) {
+                r = 0.92; g = 0.32; b = 0.24;
+            }
+            /* Sharp high-contrast square (top-right) */
+            if (u > 0.58 && u < 0.86 && v > 0.14 && v < 0.42) {
+                r = 0.20; g = 0.78; b = 0.88;
+            }
+            /* Sinusoidal stripe patch (bottom-left) for texture/SR tests */
+            if (u > 0.10 && u < 0.46 && v > 0.56 && v < 0.88) {
+                double s = 0.5 + 0.42 * sin(2.0 * M_PI * (u * 10.0 + v * 4.0));
+                r = s; g = 0.85 * s + 0.10; b = 0.55 * s + 0.20;
+            }
+            /* Concentric ring target (bottom-right) */
+            double dr = hypot(u - 0.72, v - 0.72);
+            if (dr < 0.18) {
+                double ring = (fmod(dr * 28.0, 2.0) < 1.0) ? 0.95 : 0.12;
+                r = ring; g = ring * 0.92; b = ring * 0.70;
+            }
+
+            if (channels == 1) {
+                out[iy * width + ix] = (float)(0.299 * r + 0.587 * g + 0.114 * b);
+            } else {
+                out[0 * hw + iy * width + ix] = (float)r;
+                out[1 * hw + iy * width + ix] = (float)g;
+                out[2 * hw + iy * width + ix] = (float)b;
+            }
+        }
+    }
+    return true;
+}
+
+static inline double recon_ops_pcg_normal(RCRE_RNG* rng) {
+    double u1 = rcre_rng_pcg_next_f64(rng);
+    double u2 = rcre_rng_pcg_next_f64(rng);
+    if (u1 < 1e-15) u1 = 1e-15;
+    return sqrt(-2.0 * log(u1)) * cos(2.0 * M_PI * u2);
+}
+
+bool rcre_recon_add_gaussian_noise(
+    const float* in,
+    float* out,
+    size_t n,
+    float sigma,
+    uint64_t seed,
+    bool clamp_unit
+) {
+    if (!in || !out || n == 0 || sigma < 0.0f) return false;
+    RCRE_RNG rng;
+    rcre_rng_pcg_init(&rng, seed);
+    for (size_t i = 0; i < n; ++i) {
+        double v = (double)in[i] + (double)sigma * recon_ops_pcg_normal(&rng);
+        if (clamp_unit) {
+            if (v < 0.0) v = 0.0;
+            if (v > 1.0) v = 1.0;
+        }
+        out[i] = (float)v;
+    }
+    return true;
+}
+
+bool rcre_recon_add_poisson_noise(
+    const float* in,
+    float* out,
+    size_t n,
+    float peak_photons,
+    uint64_t seed,
+    bool clamp_unit
+) {
+    if (!in || !out || n == 0 || peak_photons <= 0.0f) return false;
+    RCRE_RNG rng;
+    rcre_rng_pcg_init(&rng, seed);
+    double peak = (double)peak_photons;
+    double inv_peak = 1.0 / peak;
+
+    for (size_t i = 0; i < n; ++i) {
+        double lam = (double)in[i] * peak;
+        double sample = 0.0;
+        if (lam <= 0.0) {
+            sample = 0.0;
+        } else if (lam < 30.0) {
+            /* Exact Knuth algorithm for small lambda */
+            double L = exp(-lam);
+            double p = 1.0;
+            int k = 0;
+            do {
+                k++;
+                p *= rcre_rng_pcg_next_f64(&rng);
+            } while (p > L);
+            sample = (double)(k - 1);
+        } else {
+            /* Normal approximation with continuity correction for large lambda */
+            double z = lam + sqrt(lam) * recon_ops_pcg_normal(&rng);
+            sample = z > 0.0 ? floor(z + 0.5) : 0.0;
+        }
+        double v = sample * inv_peak;
+        if (clamp_unit) {
+            if (v < 0.0) v = 0.0;
+            if (v > 1.0) v = 1.0;
+        }
+        out[i] = (float)v;
+    }
+    return true;
+}
+
+/* --- Source: deconv.c --- */
+/*
+ * RCRE — Recep's Code Run Everywhere
+ * Copyright (c) 2026 Recep Erol
+ * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RCRE-Commercial
+ */
+
+/**
+ * @file deconv.c
+ * @brief Phase R1: Richardson-Lucy (with optional TV damping) & Alternating Blind Deconvolution
+ */
+
+#include <math.h>
+#include <string.h>
+
+/* ========================================================================= */
+/* Internal Helpers (unique prefix: recon_deconv_)                           */
+/* ========================================================================= */
+
+static inline ptrdiff_t recon_deconv_reflect(ptrdiff_t idx, ptrdiff_t n) {
+    if (n <= 1) return 0;
+    while (idx < 0 || idx >= n) {
+        if (idx < 0) idx = -idx - 1;
+        if (idx >= n) idx = 2 * n - idx - 1;
+    }
+    return idx;
+}
+
+static inline ptrdiff_t recon_deconv_circular(ptrdiff_t idx, ptrdiff_t n) {
+    if (n <= 1) return 0;
+    ptrdiff_t m = idx % n;
+    return m < 0 ? m + n : m;
+}
+
+static inline bool recon_deconv_map(ptrdiff_t idx, ptrdiff_t n, RCRE_ReconBoundary b, size_t* out) {
+    if (b == RCRE_RECON_BOUNDARY_ZERO) {
+        if (idx < 0 || idx >= n) return false;
+        *out = (size_t)idx;
+        return true;
+    }
+    if (b == RCRE_RECON_BOUNDARY_CIRCULAR) {
+        *out = (size_t)recon_deconv_circular(idx, n);
+        return true;
+    }
+    *out = (size_t)recon_deconv_reflect(idx, n);
+    return true;
+}
+
+/**
+ * Computes isotropic Total Variation divergence div(grad(u) / |grad(u)|_eps)
+ * per channel into `div_out` for Dey et al. (2006) RL-TV damping.
+ */
+static void recon_deconv_tv_div(
+    const float* u,
+    float* gx,
+    float* gy,
+    float* div_out,
+    size_t channels,
+    size_t h,
+    size_t w
+) {
+    size_t hw = h * w;
+    const double eps = 1e-6;
+    for (size_t c = 0; c < channels; ++c) {
+        const float* uc = u + c * hw;
+        float* dc = div_out + c * hw;
+        for (size_t y = 0; y < h; ++y) {
+            for (size_t x = 0; x < w; ++x) {
+                size_t i = y * w + x;
+                double dx = (x + 1 < w) ? ((double)uc[i + 1] - (double)uc[i]) : 0.0;
+                double dy = (y + 1 < h) ? ((double)uc[i + w] - (double)uc[i]) : 0.0;
+                double norm = sqrt(dx * dx + dy * dy + eps * eps);
+                gx[i] = (float)(dx / norm);
+                gy[i] = (float)(dy / norm);
+            }
+        }
+        for (size_t y = 0; y < h; ++y) {
+            for (size_t x = 0; x < w; ++x) {
+                size_t i = y * w + x;
+                double px = (x + 1 < w) ? (double)gx[i] : 0.0;
+                double px_prev = (x > 0) ? (double)gx[i - 1] : 0.0;
+                double py = (y + 1 < h) ? (double)gy[i] : 0.0;
+                double py_prev = (y > 0) ? (double)gy[i - w] : 0.0;
+                dc[i] = (float)((px - px_prev) + (py - py_prev));
+            }
+        }
+    }
+}
+
+/* ========================================================================= */
+/* Richardson-Lucy Deconvolution (with optional Dey-2006 TV Damping)         */
+/* ========================================================================= */
+
+bool rcre_recon_richardson_lucy(
+    const RCRE_ReconOp* op,
+    RCRE_Arena* scratch,
+    const float* y,
+    const float* x_init,
+    float* out_x,
+    const RCRE_ReconRLConfig* cfg_in,
+    RCRE_ReconSolverStats* out_stats
+) {
+    if (!op || !scratch || !y || !out_x || !op->apply || !op->adjoint) return false;
+
+    RCRE_ReconRLConfig cfg = {
+        .max_iters = 30,
+        .tv_lambda = 0.0f,
+        .eps = 1e-6f,
+        .clip_max = 0.0f,
+        .tol_rel_change = 0.0
+    };
+    if (cfg_in) cfg = *cfg_in;
+    if (cfg.max_iters == 0) cfg.max_iters = 30;
+    if (cfg.eps <= 0.0f) cfg.eps = 1e-6f;
+
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    float* ones = (float*)rcre_arena_alloc(scratch, op->out_size * sizeof(float), 64);
+    float* sens = (float*)rcre_arena_alloc(scratch, op->in_size * sizeof(float), 64);
+    float* ax = (float*)rcre_arena_alloc(scratch, op->out_size * sizeof(float), 64);
+    float* ratio = (float*)rcre_arena_alloc(scratch, op->out_size * sizeof(float), 64);
+    float* corr = (float*)rcre_arena_alloc(scratch, op->in_size * sizeof(float), 64);
+    float* x_cur = (float*)rcre_arena_alloc(scratch, op->in_size * sizeof(float), 64);
+    float* gx = nullptr;
+    float* gy = nullptr;
+    float* tv_div = nullptr;
+    if (cfg.tv_lambda > 0.0f) {
+        size_t hw = op->in_h * op->in_w;
+        gx = (float*)rcre_arena_alloc(scratch, hw * sizeof(float), 64);
+        gy = (float*)rcre_arena_alloc(scratch, hw * sizeof(float), 64);
+        tv_div = (float*)rcre_arena_alloc(scratch, op->in_size * sizeof(float), 64);
+    }
+
+    if (!ones || !sens || !ax || !ratio || !corr || !x_cur ||
+        (cfg.tv_lambda > 0.0f && (!gx || !gy || !tv_div))) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+
+    /* Sensitivity map: A^T(1) */
+    for (size_t i = 0; i < op->out_size; ++i) ones[i] = 1.0f;
+    if (!rcre_recon_op_adjoint(op, scratch, ones, sens)) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+
+    /* Initialize x_cur strictly positive */
+    if (x_init) {
+        for (size_t i = 0; i < op->in_size; ++i) {
+            x_cur[i] = x_init[i] > cfg.eps ? x_init[i] : cfg.eps;
+        }
+    } else if (op->in_size == op->out_size) {
+        for (size_t i = 0; i < op->in_size; ++i) {
+            x_cur[i] = y[i] > cfg.eps ? y[i] : cfg.eps;
+        }
+    } else {
+        double mean_y = 0.0;
+        for (size_t i = 0; i < op->out_size; ++i) mean_y += (double)(y[i] > 0.0f ? y[i] : 0.0f);
+        float init_v = (float)(mean_y / (double)op->out_size);
+        if (init_v < 0.1f) init_v = 0.1f;
+        for (size_t i = 0; i < op->in_size; ++i) x_cur[i] = init_v;
+    }
+
+    size_t iters_done = 0;
+    double rel_change = 0.0;
+
+    for (size_t it = 0; it < cfg.max_iters; ++it) {
+        if (!rcre_recon_op_apply(op, scratch, x_cur, ax)) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+        for (size_t i = 0; i < op->out_size; ++i) {
+            double yi = y[i] > 0.0f ? (double)y[i] : 0.0;
+            double denom = ax[i] > cfg.eps ? (double)ax[i] : (double)cfg.eps;
+            ratio[i] = (float)(yi / denom);
+        }
+        if (!rcre_recon_op_adjoint(op, scratch, ratio, corr)) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+        if (cfg.tv_lambda > 0.0f) {
+            recon_deconv_tv_div(x_cur, gx, gy, tv_div, op->channels, op->in_h, op->in_w);
+        }
+
+        double diff_sq = 0.0;
+        double norm_sq = 0.0;
+        for (size_t i = 0; i < op->in_size; ++i) {
+            double denom = sens[i] > cfg.eps ? (double)sens[i] : (double)cfg.eps;
+            if (cfg.tv_lambda > 0.0f) {
+                double reg = 1.0 - (double)cfg.tv_lambda * (double)tv_div[i];
+                if (reg < 0.1) reg = 0.1;
+                denom *= reg;
+            }
+            double x_next = ((double)x_cur[i] * (double)corr[i]) / denom;
+            if (x_next < 0.0) x_next = 0.0;
+            if (cfg.clip_max > 0.0f && x_next > (double)cfg.clip_max) x_next = (double)cfg.clip_max;
+            double d = x_next - (double)x_cur[i];
+            diff_sq += d * d;
+            norm_sq += x_next * x_next;
+            x_cur[i] = (float)x_next;
+        }
+        iters_done = it + 1;
+        rel_change = sqrt(diff_sq) / (sqrt(norm_sq) > 1e-12 ? sqrt(norm_sq) : 1e-12);
+        if (cfg.tol_rel_change > 0.0 && rel_change < cfg.tol_rel_change) break;
+    }
+
+    memcpy(out_x, x_cur, op->in_size * sizeof(float));
+
+    if (out_stats) {
+        out_stats->iters_run = iters_done;
+        out_stats->final_rel_change = rel_change;
+        out_stats->final_rel_residual = rcre_recon_relative_residual_f64(op, scratch, out_x, y);
+    }
+
+    rcre_arena_temp_end(tmp);
+    return true;
+}
+
+/* ========================================================================= */
+/* Alternating Blind Deconvolution (Image + PSF Simplex Estimation)          */
+/* ========================================================================= */
+
+static void recon_deconv_project_psf_simplex(float* psf, size_t n) {
+    double sum = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        if (psf[i] < 0.0f) psf[i] = 0.0f;
+        sum += (double)psf[i];
+    }
+    if (sum <= 1e-12) {
+        for (size_t i = 0; i < n; ++i) psf[i] = 0.0f;
+        psf[n / 2] = 1.0f;
+        return;
+    }
+    double inv = 1.0 / sum;
+    for (size_t i = 0; i < n; ++i) psf[i] = (float)((double)psf[i] * inv);
+}
+
+static void recon_deconv_center_psf(float* psf, float* tmp_psf, size_t kh, size_t kw) {
+    double cy = 0.0, cx = 0.0, sum = 0.0;
+    for (size_t y = 0; y < kh; ++y) {
+        for (size_t x = 0; x < kw; ++x) {
+            double v = (double)psf[y * kw + x];
+            cy += (double)y * v;
+            cx += (double)x * v;
+            sum += v;
+        }
+    }
+    if (sum <= 1e-12) return;
+    cy /= sum;
+    cx /= sum;
+    double target_y = 0.5 * (double)(kh - 1);
+    double target_x = 0.5 * (double)(kw - 1);
+    double dy = cy - target_y;
+    double dx = cx - target_x;
+    if (fabs(dy) < 0.25 && fabs(dx) < 0.25) return;
+
+    /* Bilinear shift to recenter center of mass */
+    memset(tmp_psf, 0, kh * kw * sizeof(float));
+    for (size_t y = 0; y < kh; ++y) {
+        double sy = (double)y + dy;
+        ptrdiff_t y0 = (ptrdiff_t)floor(sy);
+        double wy = sy - (double)y0;
+        for (size_t x = 0; x < kw; ++x) {
+            double sx = (double)x + dx;
+            ptrdiff_t x0 = (ptrdiff_t)floor(sx);
+            double wx = sx - (double)x0;
+            double acc = 0.0;
+            for (ptrdiff_t oy = 0; oy <= 1; ++oy) {
+                ptrdiff_t py = y0 + oy;
+                if (py < 0 || py >= (ptrdiff_t)kh) continue;
+                double wyv = oy == 0 ? (1.0 - wy) : wy;
+                for (ptrdiff_t ox = 0; ox <= 1; ++ox) {
+                    ptrdiff_t px = x0 + ox;
+                    if (px < 0 || px >= (ptrdiff_t)kw) continue;
+                    double wxv = ox == 0 ? (1.0 - wx) : wx;
+                    acc += wyv * wxv * (double)psf[(size_t)py * kw + (size_t)px];
+                }
+            }
+            tmp_psf[y * kw + x] = (float)acc;
+        }
+    }
+    memcpy(psf, tmp_psf, kh * kw * sizeof(float));
+    recon_deconv_project_psf_simplex(psf, kh * kw);
+}
+
+bool rcre_recon_deconv_blind(
+    RCRE_Arena* scratch,
+    const float* y,
+    size_t channels,
+    size_t height,
+    size_t width,
+    const float* psf_init,
+    size_t kh,
+    size_t kw,
+    float* out_x,
+    float* out_psf,
+    const RCRE_ReconBlindDeconvConfig* cfg_in,
+    RCRE_ReconSolverStats* out_stats
+) {
+    if (!scratch || !y || !out_x || !out_psf || channels == 0 || height == 0 || width == 0) return false;
+    if (kh == 0 || kw == 0 || (kh % 2) == 0 || (kw % 2) == 0) return false;
+
+    RCRE_ReconBlindDeconvConfig cfg = {
+        .outer_iters = 12,
+        .img_iters = 5,
+        .psf_iters = 5,
+        .tv_lambda = 0.002f,
+        .boundary = RCRE_RECON_BOUNDARY_REFLECT,
+        .center_psf = true
+    };
+    if (cfg_in) cfg = *cfg_in;
+    if (cfg.outer_iters == 0) cfg.outer_iters = 12;
+    if (cfg.img_iters == 0) cfg.img_iters = 5;
+    if (cfg.psf_iters == 0) cfg.psf_iters = 5;
+
+    size_t hw = height * width;
+    size_t n = channels * hw;
+    size_t kn = kh * kw;
+
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    float* x_cur = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* k_cur = (float*)rcre_arena_alloc(scratch, kn * sizeof(float), 64);
+    float* k_tmp = (float*)rcre_arena_alloc(scratch, kn * sizeof(float), 64);
+    float* kx = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* ratio = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    double* k_num = (double*)rcre_arena_alloc(scratch, kn * sizeof(double), 64);
+    double* k_den = (double*)rcre_arena_alloc(scratch, kn * sizeof(double), 64);
+    if (!x_cur || !k_cur || !k_tmp || !kx || !ratio || !k_num || !k_den) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+
+    for (size_t i = 0; i < n; ++i) x_cur[i] = y[i] > 1e-4f ? y[i] : 1e-4f;
+    if (psf_init) {
+        memcpy(k_cur, psf_init, kn * sizeof(float));
+        recon_deconv_project_psf_simplex(k_cur, kn);
+    } else {
+        float sigma0 = 0.25f * (float)(kh < kw ? kh : kw);
+        if (sigma0 < 0.7f) sigma0 = 0.7f;
+        if (!rcre_recon_psf_gaussian(k_cur, kh, kw, sigma0)) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+    }
+
+    ptrdiff_t ry = (ptrdiff_t)(kh / 2);
+    ptrdiff_t rx = (ptrdiff_t)(kw / 2);
+    ptrdiff_t H = (ptrdiff_t)height;
+    ptrdiff_t W = (ptrdiff_t)width;
+    const double eps = 1e-6;
+
+    RCRE_ReconOp blur_op;
+    RCRE_ReconBlurCtx blur_ctx;
+
+    for (size_t outer = 0; outer < cfg.outer_iters; ++outer) {
+        /* 1. Update image x given current PSF k_cur via RL-TV */
+        if (!rcre_recon_op_blur_init(&blur_op, &blur_ctx, channels, height, width, k_cur, kh, kw, cfg.boundary)) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+        RCRE_ReconRLConfig rl_cfg = {
+            .max_iters = cfg.img_iters,
+            .tv_lambda = cfg.tv_lambda,
+            .eps = 1e-6f,
+            .clip_max = 1.0f,
+            .tol_rel_change = 0.0
+        };
+        if (!rcre_recon_richardson_lucy(&blur_op, scratch, y, x_cur, x_cur, &rl_cfg, nullptr)) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+
+        /* 2. Update PSF k_cur given current image x_cur via multiplicative RL */
+        for (size_t kit = 0; kit < cfg.psf_iters; ++kit) {
+            if (!rcre_recon_op_apply(&blur_op, scratch, x_cur, kx)) {
+                rcre_arena_temp_end(tmp);
+                return false;
+            }
+            for (size_t i = 0; i < n; ++i) {
+                double yi = y[i] > 0.0f ? (double)y[i] : 0.0;
+                double d = kx[i] > eps ? (double)kx[i] : eps;
+                ratio[i] = (float)(yi / d);
+            }
+            memset(k_num, 0, kn * sizeof(double));
+            memset(k_den, 0, kn * sizeof(double));
+
+            for (size_t c = 0; c < channels; ++c) {
+                const float* xc = x_cur + c * hw;
+                const float* rc = ratio + c * hw;
+                for (ptrdiff_t ky = 0; ky < (ptrdiff_t)kh; ++ky) {
+                    for (ptrdiff_t kxp = 0; kxp < (ptrdiff_t)kw; ++kxp) {
+                        double num = 0.0, den = 0.0;
+                        for (ptrdiff_t iy = 0; iy < H; ++iy) {
+                            size_t sy = 0;
+                            if (!recon_deconv_map(iy + ky - ry, H, cfg.boundary, &sy)) continue;
+                            const float* xrow = xc + sy * width;
+                            const float* rrow = rc + (size_t)iy * width;
+                            for (ptrdiff_t ix = 0; ix < W; ++ix) {
+                                size_t sx = 0;
+                                if (!recon_deconv_map(ix + kxp - rx, W, cfg.boundary, &sx)) continue;
+                                double xv = (double)xrow[sx];
+                                num += (double)rrow[ix] * xv;
+                                den += xv;
+                            }
+                        }
+                        size_t ki = (size_t)ky * kw + (size_t)kxp;
+                        k_num[ki] += num;
+                        k_den[ki] += den;
+                    }
+                }
+            }
+            for (size_t ki = 0; ki < kn; ++ki) {
+                double den = k_den[ki] > eps ? k_den[ki] : eps;
+                k_cur[ki] = (float)(((double)k_cur[ki] * k_num[ki]) / den);
+            }
+            recon_deconv_project_psf_simplex(k_cur, kn);
+        }
+        if (cfg.center_psf) {
+            recon_deconv_center_psf(k_cur, k_tmp, kh, kw);
+        }
+    }
+
+    memcpy(out_x, x_cur, n * sizeof(float));
+    memcpy(out_psf, k_cur, kn * sizeof(float));
+
+    if (out_stats) {
+        out_stats->iters_run = cfg.outer_iters;
+        out_stats->final_rel_change = 0.0;
+        if (rcre_recon_op_blur_init(&blur_op, &blur_ctx, channels, height, width, out_psf, kh, kw, cfg.boundary)) {
+            out_stats->final_rel_residual = rcre_recon_relative_residual_f64(&blur_op, scratch, out_x, y);
+        } else {
+            out_stats->final_rel_residual = -1.0;
+        }
+    }
+
+    rcre_arena_temp_end(tmp);
+    return true;
+}
+
+/* --- Source: denoise.c --- */
+/*
+ * RCRE — Recep's Code Run Everywhere
+ * Copyright (c) 2026 Recep Erol
+ * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RCRE-Commercial
+ */
+
+/**
+ * @file denoise.c
+ * @brief Phase R1: Integral-Image (SAT) Non-Local Means & 2-Stage BM3D/CBM3D
+ */
+
+#include <math.h>
+#include <string.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+/* ========================================================================= */
+/* Internal Helpers (unique prefix: recon_denoise_)                          */
+/* ========================================================================= */
+
+static inline ptrdiff_t recon_denoise_reflect(ptrdiff_t idx, ptrdiff_t n) {
+    if (n <= 1) return 0;
+    while (idx < 0 || idx >= n) {
+        if (idx < 0) idx = -idx - 1;
+        if (idx >= n) idx = 2 * n - idx - 1;
+    }
+    return idx;
+}
+
+/* ========================================================================= */
+/* 1. Integral-Image (SAT) Accelerated Non-Local Means (Bit-Identical MT)    */
+/* ========================================================================= */
+
+typedef struct {
+    const float*  in;
+    const double* sat;       /* [(H + 2*p + 1) * (W + 2*p + 1)]              */
+    double*       acc_num;   /* [C * H * W]                                  */
+    double*       acc_den;   /* [H * W]                                      */
+    size_t        channels;
+    size_t        h;
+    size_t        w;
+    size_t        p;         /* patch_rad                                    */
+    size_t        sat_w;     /* W + 2*p + 1                                  */
+    ptrdiff_t     dy;
+    ptrdiff_t     dx;
+    double        inv_patch_elems;
+    double        bias_2sig2;
+    double        inv_h2;
+} ReconNLMPassCtx;
+
+static void recon_denoise_nlm_row_task(void* arg, size_t y) {
+    ReconNLMPassCtx* ctx = (ReconNLMPassCtx*)arg;
+    size_t H = ctx->h, W = ctx->w, C = ctx->channels, p = ctx->p;
+    size_t sw = ctx->sat_w;
+    size_t hw = H * W;
+    size_t k = 2 * p + 1;
+    size_t sy = (size_t)recon_denoise_reflect((ptrdiff_t)y + ctx->dy, (ptrdiff_t)H);
+
+    const double* row_top = ctx->sat + y * sw;
+    const double* row_bot = ctx->sat + (y + k) * sw;
+    double* den_row = ctx->acc_den + y * W;
+
+    for (size_t x = 0; x < W; ++x) {
+        double patch_sum = row_bot[x + k] - row_top[x + k] - row_bot[x] + row_top[x];
+        double mse = patch_sum * ctx->inv_patch_elems;
+        double adj = mse - ctx->bias_2sig2;
+        if (adj < 0.0) adj = 0.0;
+        double wgt = exp(-adj * ctx->inv_h2);
+        den_row[x] += wgt;
+        size_t sx = (size_t)recon_denoise_reflect((ptrdiff_t)x + ctx->dx, (ptrdiff_t)W);
+        for (size_t c = 0; c < C; ++c) {
+            ctx->acc_num[c * hw + y * W + x] += wgt * (double)ctx->in[c * hw + sy * W + sx];
+        }
+    }
+}
+
+bool rcre_recon_denoise_nlm(
+    RCRE_Arena* scratch,
+    const float* in,
+    float* out,
+    size_t channels,
+    size_t height,
+    size_t width,
+    const RCRE_ReconNLMConfig* cfg_in
+) {
+    if (!scratch || !in || !out || channels == 0 || height == 0 || width == 0) return false;
+
+    RCRE_ReconNLMConfig cfg = {
+        .patch_rad = 2,
+        .search_rad = 7,
+        .h = 0.08f,
+        .sigma = 0.0f,
+        .pool = nullptr
+    };
+    if (cfg_in) cfg = *cfg_in;
+    if (cfg.h <= 1e-6f) cfg.h = 0.05f;
+
+    size_t p = cfg.patch_rad;
+    size_t s = cfg.search_rad;
+    size_t hw = height * width;
+    size_t pad_h = height + 2 * p;
+    size_t pad_w = width + 2 * p;
+    size_t sat_h = pad_h + 1;
+    size_t sat_w = pad_w + 1;
+
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    double* sat = (double*)rcre_arena_alloc(scratch, sat_h * sat_w * sizeof(double), 64);
+    double* acc_num = (double*)rcre_arena_alloc(scratch, channels * hw * sizeof(double), 64);
+    double* acc_den = (double*)rcre_arena_alloc(scratch, hw * sizeof(double), 64);
+    if (!sat || !acc_num || !acc_den) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+
+    memset(acc_num, 0, channels * hw * sizeof(double));
+    memset(acc_den, 0, hw * sizeof(double));
+
+    double patch_elems = (double)((2 * p + 1) * (2 * p + 1) * channels);
+    ReconNLMPassCtx pass = {
+        .in = in,
+        .sat = sat,
+        .acc_num = acc_num,
+        .acc_den = acc_den,
+        .channels = channels,
+        .h = height,
+        .w = width,
+        .p = p,
+        .sat_w = sat_w,
+        .dy = 0,
+        .dx = 0,
+        .inv_patch_elems = 1.0 / patch_elems,
+        .bias_2sig2 = 2.0 * (double)cfg.sigma * (double)cfg.sigma,
+        .inv_h2 = 1.0 / ((double)cfg.h * (double)cfg.h)
+    };
+
+    /* Iterate displacements in fixed deterministic order; parallelize across output rows */
+    for (ptrdiff_t dy = -(ptrdiff_t)s; dy <= (ptrdiff_t)s; ++dy) {
+        for (ptrdiff_t dx = -(ptrdiff_t)s; dx <= (ptrdiff_t)s; ++dx) {
+            /* Build 2D SAT of squared pixel differences for displacement (dy, dx) */
+            memset(sat, 0, sat_w * sizeof(double));
+            for (size_t py = 0; py < pad_h; ++py) {
+                ptrdiff_t iy = (ptrdiff_t)py - (ptrdiff_t)p;
+                size_t y0 = (size_t)recon_denoise_reflect(iy, (ptrdiff_t)height);
+                size_t y1 = (size_t)recon_denoise_reflect(iy + dy, (ptrdiff_t)height);
+                double* s_cur = sat + (py + 1) * sat_w;
+                const double* s_prev = sat + py * sat_w;
+                s_cur[0] = 0.0;
+                double row_sum = 0.0;
+                for (size_t px = 0; px < pad_w; ++px) {
+                    ptrdiff_t ix = (ptrdiff_t)px - (ptrdiff_t)p;
+                    size_t x0 = (size_t)recon_denoise_reflect(ix, (ptrdiff_t)width);
+                    size_t x1 = (size_t)recon_denoise_reflect(ix + dx, (ptrdiff_t)width);
+                    double d2 = 0.0;
+                    for (size_t c = 0; c < channels; ++c) {
+                        double d = (double)in[c * hw + y0 * width + x0] -
+                                   (double)in[c * hw + y1 * width + x1];
+                        d2 += d * d;
+                    }
+                    row_sum += d2;
+                    s_cur[px + 1] = s_prev[px + 1] + row_sum;
+                }
+            }
+
+            pass.dy = dy;
+            pass.dx = dx;
+            if (cfg.pool) {
+                rcre_threadpool_parallel_for(cfg.pool, height, recon_denoise_nlm_row_task, &pass);
+            } else {
+                for (size_t y = 0; y < height; ++y) {
+                    recon_denoise_nlm_row_task(&pass, y);
+                }
+            }
+        }
+    }
+
+    for (size_t c = 0; c < channels; ++c) {
+        for (size_t i = 0; i < hw; ++i) {
+            double d = acc_den[i] > 1e-12 ? acc_den[i] : 1.0;
+            out[c * hw + i] = (float)(acc_num[c * hw + i] / d);
+        }
+    }
+
+    rcre_arena_temp_end(tmp);
+    return true;
+}
+
+/* ========================================================================= */
+/* 2. 2-Stage BM3D / CBM3D Collaborative Filtering (Dabov et al., 2007)      */
+/* ========================================================================= */
+
+#define RECON_BM3D_MAX_N1 8
+#define RECON_BM3D_MAX_N2 16
+
+typedef struct {
+    size_t y;
+    size_t x;
+    double dist;
+} ReconBM3DMatch;
+
+static void recon_denoise_build_dct_mat(double* C, size_t n) {
+    double s0 = sqrt(1.0 / (double)n);
+    double sk = sqrt(2.0 / (double)n);
+    for (size_t k = 0; k < n; ++k) {
+        double scale = (k == 0) ? s0 : sk;
+        for (size_t i = 0; i < n; ++i) {
+            C[k * n + i] = scale * cos(M_PI * (2.0 * (double)i + 1.0) * (double)k / (2.0 * (double)n));
+        }
+    }
+}
+
+static void recon_denoise_dct2d_fwd(const double* C, const double* in, double* out, size_t n) {
+    double tmp[RECON_BM3D_MAX_N1 * RECON_BM3D_MAX_N1];
+    /* tmp = C * in */
+    for (size_t r = 0; r < n; ++r) {
+        for (size_t c = 0; c < n; ++c) {
+            double acc = 0.0;
+            for (size_t k = 0; k < n; ++k) acc += C[r * n + k] * in[k * n + c];
+            tmp[r * n + c] = acc;
+        }
+    }
+    /* out = tmp * C^T */
+    for (size_t r = 0; r < n; ++r) {
+        for (size_t c = 0; c < n; ++c) {
+            double acc = 0.0;
+            for (size_t k = 0; k < n; ++k) acc += tmp[r * n + k] * C[c * n + k];
+            out[r * n + c] = acc;
+        }
+    }
+}
+
+static void recon_denoise_dct2d_inv(const double* C, const double* in, double* out, size_t n) {
+    double tmp[RECON_BM3D_MAX_N1 * RECON_BM3D_MAX_N1];
+    /* tmp = C^T * in */
+    for (size_t r = 0; r < n; ++r) {
+        for (size_t c = 0; c < n; ++c) {
+            double acc = 0.0;
+            for (size_t k = 0; k < n; ++k) acc += C[k * n + r] * in[k * n + c];
+            tmp[r * n + c] = acc;
+        }
+    }
+    /* out = tmp * C */
+    for (size_t r = 0; r < n; ++r) {
+        for (size_t c = 0; c < n; ++c) {
+            double acc = 0.0;
+            for (size_t k = 0; k < n; ++k) acc += tmp[r * n + k] * C[k * n + c];
+            out[r * n + c] = acc;
+        }
+    }
+}
+
+/** Orthonormal 1D Walsh-Hadamard Transform (self-inverse!) for power-of-2 m <= 16 */
+static void recon_denoise_wht1d_ortho(double* v, size_t m) {
+    if (m <= 1) return;
+    for (size_t len = 1; len < m; len <<= 1) {
+        for (size_t i = 0; i < m; i += (len << 1)) {
+            for (size_t j = 0; j < len; ++j) {
+                double a = v[i + j];
+                double b = v[i + j + len];
+                v[i + j] = a + b;
+                v[i + j + len] = a - b;
+            }
+        }
+    }
+    double inv_sqrt = 1.0 / sqrt((double)m);
+    for (size_t i = 0; i < m; ++i) v[i] *= inv_sqrt;
+}
+
+static double recon_denoise_bessel_i0(double x) {
+    double sum = 1.0;
+    double term = 1.0;
+    double half_x = 0.5 * x;
+    for (int k = 1; k <= 16; ++k) {
+        term *= (half_x / (double)k) * (half_x / (double)k);
+        sum += term;
+    }
+    return sum;
+}
+
+static void recon_denoise_build_kaiser2d(double* win, size_t n, double beta) {
+    double w1d[RECON_BM3D_MAX_N1];
+    double denom = recon_denoise_bessel_i0(beta);
+    for (size_t i = 0; i < n; ++i) {
+        double t = (n > 1) ? (2.0 * (double)i / (double)(n - 1) - 1.0) : 0.0;
+        double arg = 1.0 - t * t;
+        w1d[i] = recon_denoise_bessel_i0(beta * sqrt(arg > 0.0 ? arg : 0.0)) / denom;
+    }
+    for (size_t y = 0; y < n; ++y) {
+        for (size_t x = 0; x < n; ++x) {
+            win[y * n + x] = w1d[y] * w1d[x];
+        }
+    }
+}
+
+static size_t recon_denoise_floor_pow2(size_t n) {
+    size_t p = 1;
+    while ((p << 1) <= n) p <<= 1;
+    return p;
+}
+
+static size_t recon_denoise_find_matches(
+    const float* ref_plane,
+    size_t h,
+    size_t w,
+    size_t ry,
+    size_t rx,
+    size_t n1,
+    size_t search_rad,
+    size_t max_group,
+    double tau_match,
+    ReconBM3DMatch* out_matches
+) {
+    size_t max_y = h - n1;
+    size_t max_x = w - n1;
+    size_t y0 = (ry > search_rad) ? (ry - search_rad) : 0;
+    size_t y1 = (ry + search_rad < max_y) ? (ry + search_rad) : max_y;
+    size_t x0 = (rx > search_rad) ? (rx - search_rad) : 0;
+    size_t x1 = (rx + search_rad < max_x) ? (rx + search_rad) : max_x;
+
+    size_t count = 0;
+    double inv_n1_sq = 1.0 / (double)(n1 * n1);
+
+    /* Reference patch is always match 0 with distance 0 */
+    out_matches[count++] = (ReconBM3DMatch){ .y = ry, .x = rx, .dist = 0.0 };
+
+    for (size_t cy = y0; cy <= y1; ++cy) {
+        for (size_t cx = x0; cx <= x1; ++cx) {
+            if (cy == ry && cx == rx) continue;
+            double d2 = 0.0;
+            for (size_t py = 0; py < n1; ++py) {
+                const float* rp = ref_plane + (ry + py) * w + rx;
+                const float* cp = ref_plane + (cy + py) * w + cx;
+                for (size_t px = 0; px < n1; ++px) {
+                    double d = (double)rp[px] - (double)cp[px];
+                    d2 += d * d;
+                }
+            }
+            double mse = d2 * inv_n1_sq;
+            if (mse > tau_match) continue;
+
+            if (count < max_group) {
+                /* Insertion sort by ascending distance */
+                size_t pos = count++;
+                while (pos > 1 && out_matches[pos - 1].dist > mse) {
+                    out_matches[pos] = out_matches[pos - 1];
+                    pos--;
+                }
+                out_matches[pos] = (ReconBM3DMatch){ .y = cy, .x = cx, .dist = mse };
+            } else if (mse < out_matches[max_group - 1].dist) {
+                size_t pos = max_group - 1;
+                while (pos > 1 && out_matches[pos - 1].dist > mse) {
+                    out_matches[pos] = out_matches[pos - 1];
+                    pos--;
+                }
+                out_matches[pos] = (ReconBM3DMatch){ .y = cy, .x = cx, .dist = mse };
+            }
+        }
+    }
+    return recon_denoise_floor_pow2(count);
+}
+
+static void recon_denoise_bm3d_stage1_channel(
+    const float* noisy_ch,
+    const float* guide_ch,
+    float* basic_ch,
+    double* num_buf,
+    double* den_buf,
+    size_t h,
+    size_t w,
+    size_t n1,
+    size_t search_rad,
+    size_t step,
+    size_t max_group,
+    double sigma,
+    double hard_thresh,
+    const double* dct_c,
+    const double* kaiser
+) {
+    size_t hw = h * w;
+    size_t n1_sq = n1 * n1;
+    memset(num_buf, 0, hw * sizeof(double));
+    memset(den_buf, 0, hw * sizeof(double));
+
+    double tau_match = 2.5 * sigma * sigma + 0.03;
+    double thresh = hard_thresh * sigma;
+    double inv_sig2 = 1.0 / (sigma * sigma > 1e-12 ? sigma * sigma : 1e-12);
+
+    double group_dct[RECON_BM3D_MAX_N2 * RECON_BM3D_MAX_N1 * RECON_BM3D_MAX_N1];
+    double patch_in[RECON_BM3D_MAX_N1 * RECON_BM3D_MAX_N1];
+    double patch_out[RECON_BM3D_MAX_N1 * RECON_BM3D_MAX_N1];
+    double z_vec[RECON_BM3D_MAX_N2];
+    ReconBM3DMatch matches[RECON_BM3D_MAX_N2];
+
+    size_t max_y = h - n1;
+    size_t max_x = w - n1;
+
+    for (size_t ry = 0; ; ry += step) {
+        if (ry > max_y) ry = max_y;
+        for (size_t rx = 0; ; rx += step) {
+            if (rx > max_x) rx = max_x;
+
+            size_t M = recon_denoise_find_matches(
+                guide_ch, h, w, ry, rx, n1, search_rad, max_group, tau_match, matches
+            );
+
+            /* 2D DCT of every patch in group */
+            for (size_t m = 0; m < M; ++m) {
+                for (size_t py = 0; py < n1; ++py) {
+                    const float* row = noisy_ch + (matches[m].y + py) * w + matches[m].x;
+                    for (size_t px = 0; px < n1; ++px) patch_in[py * n1 + px] = (double)row[px];
+                }
+                recon_denoise_dct2d_fwd(dct_c, patch_in, group_dct + m * n1_sq, n1);
+            }
+
+            /* 1D WHT along 3rd dimension + hard thresholding + inverse 1D WHT */
+            size_t nz_count = 0;
+            for (size_t p = 0; p < n1_sq; ++p) {
+                for (size_t m = 0; m < M; ++m) z_vec[m] = group_dct[m * n1_sq + p];
+                recon_denoise_wht1d_ortho(z_vec, M);
+                for (size_t m = 0; m < M; ++m) {
+                    /* Preserve 3D DC coefficient (p == 0 && m == 0) */
+                    if ((p == 0 && m == 0) || fabs(z_vec[m]) >= thresh) {
+                        nz_count++;
+                    } else {
+                        z_vec[m] = 0.0;
+                    }
+                }
+                recon_denoise_wht1d_ortho(z_vec, M);
+                for (size_t m = 0; m < M; ++m) group_dct[m * n1_sq + p] = z_vec[m];
+            }
+
+            double group_w = (nz_count > 0) ? (inv_sig2 / (double)nz_count) : inv_sig2;
+
+            /* Inverse 2D DCT + Kaiser-weighted aggregation */
+            for (size_t m = 0; m < M; ++m) {
+                recon_denoise_dct2d_inv(dct_c, group_dct + m * n1_sq, patch_out, n1);
+                for (size_t py = 0; py < n1; ++py) {
+                    size_t dst_row = (matches[m].y + py) * w + matches[m].x;
+                    for (size_t px = 0; px < n1; ++px) {
+                        double wk = group_w * kaiser[py * n1 + px];
+                        num_buf[dst_row + px] += wk * patch_out[py * n1 + px];
+                        den_buf[dst_row + px] += wk;
+                    }
+                }
+            }
+
+            if (rx == max_x) break;
+        }
+        if (ry == max_y) break;
+    }
+
+    for (size_t i = 0; i < hw; ++i) {
+        basic_ch[i] = (den_buf[i] > 1e-12) ? (float)(num_buf[i] / den_buf[i]) : noisy_ch[i];
+    }
+}
+
+static void recon_denoise_bm3d_stage2_channel(
+    const float* noisy_ch,
+    const float* basic_ch,
+    const float* guide_basic,
+    float* out_ch,
+    double* num_buf,
+    double* den_buf,
+    size_t h,
+    size_t w,
+    size_t n1,
+    size_t search_rad,
+    size_t step,
+    size_t max_group,
+    double sigma,
+    const double* dct_c,
+    const double* kaiser
+) {
+    size_t hw = h * w;
+    size_t n1_sq = n1 * n1;
+    memset(num_buf, 0, hw * sizeof(double));
+    memset(den_buf, 0, hw * sizeof(double));
+
+    double sig2 = sigma * sigma > 1e-12 ? sigma * sigma : 1e-12;
+    double tau_match = 1.5 * sig2 + 0.004;
+
+    double g_noisy[RECON_BM3D_MAX_N2 * RECON_BM3D_MAX_N1 * RECON_BM3D_MAX_N1];
+    double g_basic[RECON_BM3D_MAX_N2 * RECON_BM3D_MAX_N1 * RECON_BM3D_MAX_N1];
+    double patch_in[RECON_BM3D_MAX_N1 * RECON_BM3D_MAX_N1];
+    double patch_out[RECON_BM3D_MAX_N1 * RECON_BM3D_MAX_N1];
+    double zn[RECON_BM3D_MAX_N2];
+    double zb[RECON_BM3D_MAX_N2];
+    ReconBM3DMatch matches[RECON_BM3D_MAX_N2];
+
+    size_t max_y = h - n1;
+    size_t max_x = w - n1;
+
+    for (size_t ry = 0; ; ry += step) {
+        if (ry > max_y) ry = max_y;
+        for (size_t rx = 0; ; rx += step) {
+            if (rx > max_x) rx = max_x;
+
+            size_t M = recon_denoise_find_matches(
+                guide_basic, h, w, ry, rx, n1, search_rad, max_group, tau_match, matches
+            );
+
+            for (size_t m = 0; m < M; ++m) {
+                for (size_t py = 0; py < n1; ++py) {
+                    const float* rn = noisy_ch + (matches[m].y + py) * w + matches[m].x;
+                    for (size_t px = 0; px < n1; ++px) patch_in[py * n1 + px] = (double)rn[px];
+                }
+                recon_denoise_dct2d_fwd(dct_c, patch_in, g_noisy + m * n1_sq, n1);
+
+                for (size_t py = 0; py < n1; ++py) {
+                    const float* rb = basic_ch + (matches[m].y + py) * w + matches[m].x;
+                    for (size_t px = 0; px < n1; ++px) patch_in[py * n1 + px] = (double)rb[px];
+                }
+                recon_denoise_dct2d_fwd(dct_c, patch_in, g_basic + m * n1_sq, n1);
+            }
+
+            /* Empirical 3D Wiener shrinkage */
+            double wie_sum_sq = 0.0;
+            for (size_t p = 0; p < n1_sq; ++p) {
+                for (size_t m = 0; m < M; ++m) {
+                    zn[m] = g_noisy[m * n1_sq + p];
+                    zb[m] = g_basic[m * n1_sq + p];
+                }
+                recon_denoise_wht1d_ortho(zn, M);
+                recon_denoise_wht1d_ortho(zb, M);
+                for (size_t m = 0; m < M; ++m) {
+                    double b2 = zb[m] * zb[m];
+                    double w_wie = (p == 0 && m == 0) ? 1.0 : (b2 / (b2 + sig2));
+                    zn[m] *= w_wie;
+                    wie_sum_sq += w_wie * w_wie;
+                }
+                recon_denoise_wht1d_ortho(zn, M);
+                for (size_t m = 0; m < M; ++m) g_noisy[m * n1_sq + p] = zn[m];
+            }
+
+            double group_w = (wie_sum_sq > 1e-12) ? (1.0 / (sig2 * wie_sum_sq)) : (1.0 / sig2);
+
+            for (size_t m = 0; m < M; ++m) {
+                recon_denoise_dct2d_inv(dct_c, g_noisy + m * n1_sq, patch_out, n1);
+                for (size_t py = 0; py < n1; ++py) {
+                    size_t dst_row = (matches[m].y + py) * w + matches[m].x;
+                    for (size_t px = 0; px < n1; ++px) {
+                        double wk = group_w * kaiser[py * n1 + px];
+                        num_buf[dst_row + px] += wk * patch_out[py * n1 + px];
+                        den_buf[dst_row + px] += wk;
+                    }
+                }
+            }
+
+            if (rx == max_x) break;
+        }
+        if (ry == max_y) break;
+    }
+
+    for (size_t i = 0; i < hw; ++i) {
+        out_ch[i] = (den_buf[i] > 1e-12) ? (float)(num_buf[i] / den_buf[i]) : basic_ch[i];
+    }
+}
+
+bool rcre_recon_denoise_bm3d(
+    RCRE_Arena* scratch,
+    const float* in,
+    float* out,
+    size_t channels,
+    size_t height,
+    size_t width,
+    const RCRE_ReconBM3DConfig* cfg_in
+) {
+    if (!scratch || !in || !out || channels == 0 || height == 0 || width == 0) return false;
+
+    RCRE_ReconBM3DConfig cfg = {
+        .sigma = 0.05f,
+        .patch_size = 8,
+        .search_rad = 10,
+        .step = 3,
+        .max_group = 16,
+        .hard_thresh = 2.7f
+    };
+    if (cfg_in) cfg = *cfg_in;
+    if (cfg.sigma <= 0.0f) {
+        memcpy(out, in, channels * height * width * sizeof(float));
+        return true;
+    }
+
+    size_t n1 = cfg.patch_size == 4 ? 4 : 8;
+    if (height < n1 || width < n1) n1 = 4;
+    if (height < n1 || width < n1) return false;
+
+    size_t step = cfg.step > 0 ? cfg.step : 3;
+    size_t max_group = cfg.max_group;
+    if (max_group == 0 || max_group > RECON_BM3D_MAX_N2) max_group = RECON_BM3D_MAX_N2;
+    max_group = recon_denoise_floor_pow2(max_group);
+    double hard_thresh = cfg.hard_thresh > 0.0f ? (double)cfg.hard_thresh : 2.7;
+
+    double dct_c[RECON_BM3D_MAX_N1 * RECON_BM3D_MAX_N1];
+    double kaiser[RECON_BM3D_MAX_N1 * RECON_BM3D_MAX_N1];
+    recon_denoise_build_dct_mat(dct_c, n1);
+    recon_denoise_build_kaiser2d(kaiser, n1, 2.0);
+
+    size_t hw = height * width;
+    size_t n = channels * hw;
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    float* work_in = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* basic = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* work_out = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    double* num_buf = (double*)rcre_arena_alloc(scratch, hw * sizeof(double), 64);
+    double* den_buf = (double*)rcre_arena_alloc(scratch, hw * sizeof(double), 64);
+    if (!work_in || !basic || !work_out || !num_buf || !den_buf) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+
+    if (channels == 3) {
+        /* Exact orthonormal Opponent Color Transform (Q^T Q = I) for CBM3D:
+         * preserves IID N(0, sigma^2) noise independence & variance across all 3 channels. */
+        const double inv_s3 = 1.0 / sqrt(3.0);
+        const double inv_s2 = 1.0 / sqrt(2.0);
+        const double inv_s6 = 1.0 / sqrt(6.0);
+        const float* R = in;
+        const float* G = in + hw;
+        const float* B = in + 2 * hw;
+        float* Y = work_in;
+        float* U = work_in + hw;
+        float* V = work_in + 2 * hw;
+        for (size_t i = 0; i < hw; ++i) {
+            double r = R[i], g = G[i], b = B[i];
+            Y[i] = (float)(inv_s3 * (r + g + b));
+            U[i] = (float)(inv_s2 * (r - b));
+            V[i] = (float)(inv_s6 * (r - 2.0 * g + b));
+        }
+        /* Collaboratively filter decorrelated Opponent channels (Y, U, V) with exact sigma */
+        for (size_t c = 0; c < 3; ++c) {
+            recon_denoise_bm3d_stage1_channel(
+                work_in + c * hw, work_in + c * hw, basic + c * hw, num_buf, den_buf,
+                height, width, n1, cfg.search_rad, step, max_group,
+                (double)cfg.sigma, hard_thresh, dct_c, kaiser
+            );
+        }
+        for (size_t c = 0; c < 3; ++c) {
+            recon_denoise_bm3d_stage2_channel(
+                work_in + c * hw, basic + c * hw, basic + c * hw, work_out + c * hw, num_buf, den_buf,
+                height, width, n1, cfg.search_rad, step, max_group,
+                (double)cfg.sigma, dct_c, kaiser
+            );
+        }
+        /* Exact transpose inverse Q^T -> RGB */
+        float* Ro = out;
+        float* Go = out + hw;
+        float* Bo = out + 2 * hw;
+        const float* Yo = work_out;
+        const float* Uo = work_out + hw;
+        const float* Vo = work_out + 2 * hw;
+        for (size_t i = 0; i < hw; ++i) {
+            double yv = Yo[i], uv = Uo[i], vv = Vo[i];
+            Ro[i] = (float)(inv_s3 * yv + inv_s2 * uv + inv_s6 * vv);
+            Go[i] = (float)(inv_s3 * yv - 2.0 * inv_s6 * vv);
+            Bo[i] = (float)(inv_s3 * yv - inv_s2 * uv + inv_s6 * vv);
+        }
+    } else {
+        for (size_t c = 0; c < channels; ++c) {
+            recon_denoise_bm3d_stage1_channel(
+                in + c * hw, in + c * hw, basic + c * hw, num_buf, den_buf,
+                height, width, n1, cfg.search_rad, step, max_group,
+                (double)cfg.sigma, hard_thresh, dct_c, kaiser
+            );
+            recon_denoise_bm3d_stage2_channel(
+                in + c * hw, basic + c * hw, basic + c * hw, out + c * hw, num_buf, den_buf,
+                height, width, n1, cfg.search_rad, step, max_group,
+                (double)cfg.sigma, dct_c, kaiser
+            );
+        }
+    }
+
+    rcre_arena_temp_end(tmp);
+    return true;
+}
+
+/* --- Source: inpaint.c --- */
+/*
+ * RCRE — Recep's Code Run Everywhere
+ * Copyright (c) 2026 Recep Erol
+ * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RCRE-Commercial
+ */
+
+/**
+ * @file inpaint.c
+ * @brief Phase R2: Telea FMM, Harmonic/Biharmonic PDE, Criminisi Exemplar & PatchMatch Inpainting
+ */
+
+#include <math.h>
+#include <string.h>
+
+/* ========================================================================= */
+/* Internal Helpers (unique prefix: recon_inpaint_)                          */
+/* ========================================================================= */
+
+enum {
+    RECON_FMM_KNOWN   = 0,
+    RECON_FMM_BAND    = 1,
+    RECON_FMM_UNKNOWN = 2
+};
+
+typedef struct {
+    size_t idx;
+    float  t;
+} ReconFMMNode;
+
+typedef struct {
+    ReconFMMNode* data;
+    size_t        size;
+    size_t        cap;
+} ReconFMMHeap;
+
+static void recon_inpaint_heap_push(ReconFMMHeap* h, size_t idx, float t) {
+    if (h->size >= h->cap) return;
+    size_t i = h->size++;
+    h->data[i] = (ReconFMMNode){ .idx = idx, .t = t };
+    while (i > 0) {
+        size_t p = (i - 1) >> 1;
+        if (h->data[p].t <= h->data[i].t) break;
+        ReconFMMNode tmp = h->data[p];
+        h->data[p] = h->data[i];
+        h->data[i] = tmp;
+        i = p;
+    }
+}
+
+static ReconFMMNode recon_inpaint_heap_pop(ReconFMMHeap* h) {
+    ReconFMMNode top = h->data[0];
+    h->data[0] = h->data[--h->size];
+    size_t i = 0;
+    for (;;) {
+        size_t l = (i << 1) + 1;
+        size_t r = l + 1;
+        size_t s = i;
+        if (l < h->size && h->data[l].t < h->data[s].t) s = l;
+        if (r < h->size && h->data[r].t < h->data[s].t) s = r;
+        if (s == i) break;
+        ReconFMMNode tmp = h->data[i];
+        h->data[i] = h->data[s];
+        h->data[s] = tmp;
+        i = s;
+    }
+    return top;
+}
+
+static float recon_inpaint_solve_eikonal(
+    const float* T,
+    const uint8_t* flag,
+    size_t h,
+    size_t w,
+    size_t y1,
+    size_t x1,
+    size_t y2,
+    size_t x2
+) {
+    const float big = 1e6f;
+    bool k1 = (y1 < h && x1 < w && flag[y1 * w + x1] == RECON_FMM_KNOWN);
+    bool k2 = (y2 < h && x2 < w && flag[y2 * w + x2] == RECON_FMM_KNOWN);
+    if (k1 && k2) {
+        float t1 = T[y1 * w + x1];
+        float t2 = T[y2 * w + x2];
+        float r = sqrtf(fmaxf(2.0f - (t1 - t2) * (t1 - t2), 0.0f));
+        float s = 0.5f * (t1 + t2 + r);
+        if (s >= t1 && s >= t2) return s;
+        return (t1 < t2 ? t1 : t2) + 1.0f;
+    }
+    if (k1) return T[y1 * w + x1] + 1.0f;
+    if (k2) return T[y2 * w + x2] + 1.0f;
+    return big;
+}
+
+static float recon_inpaint_fmm_distance(
+    const float* T,
+    const uint8_t* flag,
+    size_t h,
+    size_t w,
+    size_t y,
+    size_t x
+) {
+    size_t ym = (y > 0) ? (y - 1) : h;
+    size_t yp = (y + 1 < h) ? (y + 1) : h;
+    size_t xm = (x > 0) ? (x - 1) : w;
+    size_t xp = (x + 1 < w) ? (x + 1) : w;
+
+    float d0 = recon_inpaint_solve_eikonal(T, flag, h, w, ym, x, y, xm);
+    float d1 = recon_inpaint_solve_eikonal(T, flag, h, w, yp, x, y, xm);
+    float d2 = recon_inpaint_solve_eikonal(T, flag, h, w, ym, x, y, xp);
+    float d3 = recon_inpaint_solve_eikonal(T, flag, h, w, yp, x, y, xp);
+    float m01 = d0 < d1 ? d0 : d1;
+    float m23 = d2 < d3 ? d2 : d3;
+    return m01 < m23 ? m01 : m23;
+}
+
+/* ========================================================================= */
+/* 1. Telea Fast Marching Method (FMM) Inpainting                            */
+/* ========================================================================= */
+
+bool rcre_recon_inpaint_telea(
+    RCRE_Arena* scratch,
+    const float* in,
+    const float* mask,
+    float* out,
+    size_t channels,
+    size_t height,
+    size_t width,
+    size_t radius
+) {
+    if (!scratch || !in || !mask || !out || channels == 0 || height == 0 || width == 0) return false;
+    if (radius == 0) radius = 3;
+
+    size_t hw = height * width;
+    if (out != in) memcpy(out, in, channels * hw * sizeof(float));
+
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    uint8_t* flag = (uint8_t*)rcre_arena_alloc(scratch, hw * sizeof(uint8_t), 64);
+    float* T = (float*)rcre_arena_alloc(scratch, hw * sizeof(float), 64);
+    /* Allow duplicate heap entries on decrease-key up to 8*hw */
+    size_t heap_cap = hw * 8 + 64;
+    ReconFMMNode* heap_buf = (ReconFMMNode*)rcre_arena_alloc(scratch, heap_cap * sizeof(ReconFMMNode), 64);
+    if (!flag || !T || !heap_buf) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+
+    for (size_t i = 0; i < hw; ++i) {
+        if (mask[i] > 0.5f) {
+            flag[i] = RECON_FMM_KNOWN;
+            T[i] = 0.0f;
+        } else {
+            flag[i] = RECON_FMM_UNKNOWN;
+            T[i] = 1e6f;
+        }
+    }
+
+    ReconFMMHeap heap = { .data = heap_buf, .size = 0, .cap = heap_cap };
+    static const ptrdiff_t dy4[4] = { -1, 1, 0, 0 };
+    static const ptrdiff_t dx4[4] = { 0, 0, -1, 1 };
+
+    /* Seed narrow band with unknown pixels 4-adjacent to known pixels */
+    for (size_t y = 0; y < height; ++y) {
+        for (size_t x = 0; x < width; ++x) {
+            size_t idx = y * width + x;
+            if (flag[idx] != RECON_FMM_UNKNOWN) continue;
+            bool touches_known = false;
+            for (int d = 0; d < 4; ++d) {
+                ptrdiff_t ny = (ptrdiff_t)y + dy4[d];
+                ptrdiff_t nx = (ptrdiff_t)x + dx4[d];
+                if (ny >= 0 && ny < (ptrdiff_t)height && nx >= 0 && nx < (ptrdiff_t)width) {
+                    if (flag[(size_t)ny * width + (size_t)nx] == RECON_FMM_KNOWN) {
+                        touches_known = true;
+                        break;
+                    }
+                }
+            }
+            if (touches_known) {
+                flag[idx] = RECON_FMM_BAND;
+                T[idx] = recon_inpaint_fmm_distance(T, flag, height, width, y, x);
+                recon_inpaint_heap_push(&heap, idx, T[idx]);
+            }
+        }
+    }
+
+    ptrdiff_t rad = (ptrdiff_t)radius;
+    double rad2 = (double)(radius * radius);
+
+    while (heap.size > 0) {
+        ReconFMMNode cur = recon_inpaint_heap_pop(&heap);
+        size_t idx = cur.idx;
+        if (flag[idx] == RECON_FMM_KNOWN) continue;
+
+        size_t y = idx / width;
+        size_t x = idx % width;
+
+        /* Estimate normal grad(T) at (y, x) */
+        double grad_tx = 0.0, grad_ty = 0.0;
+        if (x > 0 && x + 1 < width && flag[y * width + x - 1] == RECON_FMM_KNOWN && flag[y * width + x + 1] == RECON_FMM_KNOWN) {
+            grad_tx = 0.5 * ((double)T[y * width + x + 1] - (double)T[y * width + x - 1]);
+        } else if (x > 0 && flag[y * width + x - 1] == RECON_FMM_KNOWN) {
+            grad_tx = (double)T[idx] - (double)T[y * width + x - 1];
+        } else if (x + 1 < width && flag[y * width + x + 1] == RECON_FMM_KNOWN) {
+            grad_tx = (double)T[y * width + x + 1] - (double)T[idx];
+        }
+        if (y > 0 && y + 1 < height && flag[(y - 1) * width + x] == RECON_FMM_KNOWN && flag[(y + 1) * width + x] == RECON_FMM_KNOWN) {
+            grad_ty = 0.5 * ((double)T[(y + 1) * width + x] - (double)T[(y - 1) * width + x]);
+        } else if (y > 0 && flag[(y - 1) * width + x] == RECON_FMM_KNOWN) {
+            grad_ty = (double)T[idx] - (double)T[(y - 1) * width + x];
+        } else if (y + 1 < height && flag[(y + 1) * width + x] == RECON_FMM_KNOWN) {
+            grad_ty = (double)T[(y + 1) * width + x] - (double)T[idx];
+        }
+        double gn = hypot(grad_tx, grad_ty);
+        if (gn > 1e-8) { grad_tx /= gn; grad_ty /= gn; }
+
+        /* Telea weighted gradient transport over known neighbors within radius */
+        for (size_t c = 0; c < channels; ++c) {
+            float* oc = out + c * hw;
+            double ia_num = 0.0;
+            double w_sum = 0.0;
+
+            for (ptrdiff_t dy = -rad; dy <= rad; ++dy) {
+                ptrdiff_t qy = (ptrdiff_t)y + dy;
+                if (qy < 0 || qy >= (ptrdiff_t)height) continue;
+                for (ptrdiff_t dx = -rad; dx <= rad; ++dx) {
+                    ptrdiff_t qx = (ptrdiff_t)x + dx;
+                    if (qx < 0 || qx >= (ptrdiff_t)width) continue;
+                    double r2 = (double)(dy * dy + dx * dx);
+                    if (r2 == 0.0 || r2 > rad2) continue;
+                    size_t qidx = (size_t)qy * width + (size_t)qx;
+                    if (flag[qidx] != RECON_FMM_KNOWN) continue;
+
+                    double r_len = sqrt(r2);
+                    double rx = (double)((ptrdiff_t)x - qx);
+                    double ry = (double)((ptrdiff_t)y - qy);
+                    double dir = fabs((rx * grad_tx + ry * grad_ty) / r_len);
+                    if (dir < 1e-6) dir = 1e-6;
+                    double dst = 1.0 / (r2 * r_len);
+                    double lev = 1.0 / (1.0 + fabs((double)T[idx] - (double)T[qidx]));
+                    double wgt = dir * dst * lev;
+
+                    /* Image gradient at q using known neighbors */
+                    double gix = 0.0, giy = 0.0;
+                    if (qx > 0 && qx + 1 < (ptrdiff_t)width &&
+                        flag[(size_t)qy * width + (size_t)(qx - 1)] == RECON_FMM_KNOWN &&
+                        flag[(size_t)qy * width + (size_t)(qx + 1)] == RECON_FMM_KNOWN) {
+                        gix = 0.5 * ((double)oc[(size_t)qy * width + (size_t)(qx + 1)] -
+                                     (double)oc[(size_t)qy * width + (size_t)(qx - 1)]);
+                    }
+                    if (qy > 0 && qy + 1 < (ptrdiff_t)height &&
+                        flag[(size_t)(qy - 1) * width + (size_t)qx] == RECON_FMM_KNOWN &&
+                        flag[(size_t)(qy + 1) * width + (size_t)qx] == RECON_FMM_KNOWN) {
+                        giy = 0.5 * ((double)oc[(size_t)(qy + 1) * width + (size_t)qx] -
+                                     (double)oc[(size_t)(qy - 1) * width + (size_t)qx]);
+                    }
+
+                    double val = (double)oc[qidx] + gix * rx + giy * ry;
+                    ia_num += wgt * val;
+                    w_sum += wgt;
+                }
+            }
+            if (w_sum > 1e-12) {
+                double v = ia_num / w_sum;
+                if (v < 0.0) v = 0.0;
+                if (v > 1.0) v = 1.0;
+                oc[idx] = (float)v;
+            }
+        }
+
+        flag[idx] = RECON_FMM_KNOWN;
+
+        /* Advance narrow band to 4-neighbors */
+        for (int d = 0; d < 4; ++d) {
+            ptrdiff_t ny = (ptrdiff_t)y + dy4[d];
+            ptrdiff_t nx = (ptrdiff_t)x + dx4[d];
+            if (ny < 0 || ny >= (ptrdiff_t)height || nx < 0 || nx >= (ptrdiff_t)width) continue;
+            size_t nidx = (size_t)ny * width + (size_t)nx;
+            if (flag[nidx] == RECON_FMM_KNOWN) continue;
+            float new_t = recon_inpaint_fmm_distance(T, flag, height, width, (size_t)ny, (size_t)nx);
+            if (flag[nidx] == RECON_FMM_UNKNOWN || new_t < T[nidx]) {
+                T[nidx] = new_t;
+                flag[nidx] = RECON_FMM_BAND;
+                recon_inpaint_heap_push(&heap, nidx, new_t);
+            }
+        }
+    }
+
+    rcre_arena_temp_end(tmp);
+    return true;
+}
+
+/* ========================================================================= */
+/* 2. Harmonic (order=1) & Biharmonic (order=2) PDE Inpainting               */
+/* ========================================================================= */
+
+bool rcre_recon_inpaint_harmonic(
+    RCRE_Arena* scratch,
+    const float* in,
+    const float* mask,
+    float* out,
+    size_t channels,
+    size_t height,
+    size_t width,
+    int order,
+    size_t max_iters,
+    double tol
+) {
+    if (!scratch || !in || !mask || !out || channels == 0 || height == 0 || width == 0) return false;
+    if (order != 1 && order != 2) return false;
+    if (max_iters == 0) max_iters = 400;
+    if (tol <= 0.0) tol = 1e-5;
+
+    /* Warm-start with Telea FMM for rapid PDE convergence */
+    if (!rcre_recon_inpaint_telea(scratch, in, mask, out, channels, height, width, 3)) {
+        return false;
+    }
+
+    size_t hw = height * width;
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    double* u = (double*)rcre_arena_alloc(scratch, hw * sizeof(double), 64);
+    double* v = (order == 2) ? (double*)rcre_arena_alloc(scratch, hw * sizeof(double), 64) : nullptr;
+    if (!u || (order == 2 && !v)) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+
+    const double omega = (order == 1) ? 1.75 : 1.0;
+
+    for (size_t c = 0; c < channels; ++c) {
+        float* oc = out + c * hw;
+        for (size_t i = 0; i < hw; ++i) u[i] = (double)oc[i];
+
+        if (order == 1) {
+            /* Red-Black SOR for discrete Laplace equation Delta u = 0 */
+            for (size_t it = 0; it < max_iters; ++it) {
+                double max_diff = 0.0;
+                for (int color = 0; color < 2; ++color) {
+                    for (size_t y = 0; y < height; ++y) {
+                        for (size_t x = (y + (size_t)color) & 1u; x < width; x += 2) {
+                            size_t idx = y * width + x;
+                            if (mask[idx] > 0.5f) continue;
+                            double sum = 0.0;
+                            int cnt = 0;
+                            if (y > 0) { sum += u[idx - width]; cnt++; }
+                            if (y + 1 < height) { sum += u[idx + width]; cnt++; }
+                            if (x > 0) { sum += u[idx - 1]; cnt++; }
+                            if (x + 1 < width) { sum += u[idx + 1]; cnt++; }
+                            if (cnt == 0) continue;
+                            double gs = sum / (double)cnt;
+                            double next = u[idx] + omega * (gs - u[idx]);
+                            double diff = fabs(next - u[idx]);
+                            if (diff > max_diff) max_diff = diff;
+                            u[idx] = next;
+                        }
+                    }
+                }
+                if (max_diff < tol) break;
+            }
+        } else {
+            /* Biharmonic Delta^2 u = 0 via damped (omega = 0.5) 13-point stencil:
+             * lambda_max(Delta_h^2) = 64 -> undamped Jacobi (64/20 = 3.2) diverges,
+             * while omega = 0.5 gives spectral radius < 1 and monotone convergence. */
+            const double biharm_omega = 0.5;
+            for (size_t it = 0; it < max_iters; ++it) {
+                memcpy(v, u, hw * sizeof(double));
+                double max_diff = 0.0;
+                for (size_t y = 0; y < height; ++y) {
+                    for (size_t x = 0; x < width; ++x) {
+                        size_t idx = y * width + x;
+                        if (mask[idx] > 0.5f) continue;
+                        if (y >= 2 && y + 2 < height && x >= 2 && x + 2 < width) {
+                            double n1 = v[(y - 1) * width + x] + v[(y + 1) * width + x] +
+                                        v[y * width + (x - 1)] + v[y * width + (x + 1)];
+                            double d1 = v[(y - 1) * width + (x - 1)] + v[(y - 1) * width + (x + 1)] +
+                                        v[(y + 1) * width + (x - 1)] + v[(y + 1) * width + (x + 1)];
+                            double n2 = v[(y - 2) * width + x] + v[(y + 2) * width + x] +
+                                        v[y * width + (x - 2)] + v[y * width + (x + 2)];
+                            /* 20*u = 8*n1 - 2*d1 - n2 */
+                            double target = (8.0 * n1 - 2.0 * d1 - n2) / 20.0;
+                            double next = v[idx] + biharm_omega * (target - v[idx]);
+                            double diff = fabs(next - v[idx]);
+                            if (diff > max_diff) max_diff = diff;
+                            u[idx] = next;
+                        } else {
+                            /* Fallback harmonic at 2-pixel image border */
+                            double sum = 0.0;
+                            int cnt = 0;
+                            if (y > 0) { sum += v[idx - width]; cnt++; }
+                            if (y + 1 < height) { sum += v[idx + width]; cnt++; }
+                            if (x > 0) { sum += v[idx - 1]; cnt++; }
+                            if (x + 1 < width) { sum += v[idx + 1]; cnt++; }
+                            if (cnt > 0) u[idx] = sum / (double)cnt;
+                        }
+                    }
+                }
+                if (max_diff < tol) break;
+            }
+        }
+
+        for (size_t i = 0; i < hw; ++i) {
+            if (mask[i] <= 0.5f) {
+                double val = u[i];
+                if (val < 0.0) val = 0.0;
+                if (val > 1.0) val = 1.0;
+                oc[i] = (float)val;
+            }
+        }
+    }
+
+    rcre_arena_temp_end(tmp);
+    return true;
+}
+
+/* ========================================================================= */
+/* 3. Criminisi Exemplar-Based Inpainting (2004)                             */
+/* ========================================================================= */
+
+bool rcre_recon_inpaint_criminisi(
+    RCRE_Arena* scratch,
+    const float* in,
+    const float* mask,
+    float* out,
+    size_t channels,
+    size_t height,
+    size_t width,
+    const RCRE_ReconCriminisiConfig* cfg_in
+) {
+    if (!scratch || !in || !mask || !out || channels == 0 || height == 0 || width == 0) return false;
+
+    RCRE_ReconCriminisiConfig cfg = { .patch_rad = 3, .search_rad = 0 };
+    if (cfg_in) cfg = *cfg_in;
+    size_t pr = cfg.patch_rad > 0 ? cfg.patch_rad : 3;
+    if (2 * pr + 1 >= height || 2 * pr + 1 >= width) {
+        pr = (height < width ? height : width) / 4;
+        if (pr == 0) return rcre_recon_inpaint_telea(scratch, in, mask, out, channels, height, width, 2);
+    }
+
+    size_t hw = height * width;
+    if (out != in) memcpy(out, in, channels * hw * sizeof(float));
+
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    uint8_t* filled = (uint8_t*)rcre_arena_alloc(scratch, hw * sizeof(uint8_t), 64);
+    uint8_t* valid_src = (uint8_t*)rcre_arena_alloc(scratch, hw * sizeof(uint8_t), 64);
+    float* conf = (float*)rcre_arena_alloc(scratch, hw * sizeof(float), 64);
+    if (!filled || !valid_src || !conf) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+
+    size_t remaining = 0;
+    for (size_t i = 0; i < hw; ++i) {
+        if (mask[i] > 0.5f) {
+            filled[i] = 1;
+            conf[i] = 1.0f;
+        } else {
+            filled[i] = 0;
+            conf[i] = 0.0f;
+            remaining++;
+        }
+    }
+    if (remaining == 0) {
+        rcre_arena_temp_end(tmp);
+        return true;
+    }
+
+    /* Precompute centers of completely known source patches (never overlap initial hole) */
+    memset(valid_src, 0, hw * sizeof(uint8_t));
+    size_t num_valid_src = 0;
+    for (size_t y = pr; y + pr < height; ++y) {
+        for (size_t x = pr; x + pr < width; ++x) {
+            bool ok = true;
+            for (ptrdiff_t dy = -(ptrdiff_t)pr; dy <= (ptrdiff_t)pr && ok; ++dy) {
+                for (ptrdiff_t dx = -(ptrdiff_t)pr; dx <= (ptrdiff_t)pr; ++dx) {
+                    if (mask[(size_t)((ptrdiff_t)y + dy) * width + (size_t)((ptrdiff_t)x + dx)] <= 0.5f) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (ok) {
+                valid_src[y * width + x] = 1;
+                num_valid_src++;
+            }
+        }
+    }
+    if (num_valid_src == 0) {
+        rcre_arena_temp_end(tmp);
+        return rcre_recon_inpaint_telea(scratch, in, mask, out, channels, height, width, 3);
+    }
+
+    ptrdiff_t ipr = (ptrdiff_t)pr;
+    double patch_area = (double)((2 * pr + 1) * (2 * pr + 1));
+
+    while (remaining > 0) {
+        /* 1. Find highest-priority boundary pixel p* = argmax C(p) * D(p) */
+        bool found_front = false;
+        size_t best_y = 0, best_x = 0;
+        double best_prio = -1.0;
+        float best_conf = 0.0f;
+
+        for (size_t y = 0; y < height; ++y) {
+            for (size_t x = 0; x < width; ++x) {
+                size_t idx = y * width + x;
+                if (filled[idx]) continue;
+                bool on_front = (y > 0 && filled[idx - width]) ||
+                                (y + 1 < height && filled[idx + width]) ||
+                                (x > 0 && filled[idx - 1]) ||
+                                (x + 1 < width && filled[idx + 1]);
+                if (!on_front) continue;
+
+                /* Confidence C(p) */
+                double c_sum = 0.0;
+                /* Normal n_p = grad(filled) */
+                double nx = ((x + 1 < width ? (double)filled[idx + 1] : 1.0) -
+                             (x > 0 ? (double)filled[idx - 1] : 1.0)) * 0.5;
+                double ny = ((y + 1 < height ? (double)filled[idx + width] : 1.0) -
+                             (y > 0 ? (double)filled[idx - width] : 1.0)) * 0.5;
+                double nlen = hypot(nx, ny);
+                if (nlen > 1e-8) { nx /= nlen; ny /= nlen; }
+
+                /* Strongest isophote in known part of patch */
+                double max_iso_dot = 0.01;
+                for (ptrdiff_t dy = -ipr; dy <= ipr; ++dy) {
+                    ptrdiff_t py = (ptrdiff_t)y + dy;
+                    if (py < 0 || py >= (ptrdiff_t)height) continue;
+                    for (ptrdiff_t dx = -ipr; dx <= ipr; ++dx) {
+                        ptrdiff_t px = (ptrdiff_t)x + dx;
+                        if (px < 0 || px >= (ptrdiff_t)width) continue;
+                        size_t pidx = (size_t)py * width + (size_t)px;
+                        if (!filled[pidx]) continue;
+                        c_sum += (double)conf[pidx];
+                        if (px > 0 && px + 1 < (ptrdiff_t)width && py > 0 && py + 1 < (ptrdiff_t)height &&
+                            filled[pidx - 1] && filled[pidx + 1] && filled[pidx - width] && filled[pidx + width]) {
+                            double gx = 0.0, gy = 0.0;
+                            for (size_t c = 0; c < channels; ++c) {
+                                const float* oc = out + c * hw;
+                                gx += 0.5 * ((double)oc[pidx + 1] - (double)oc[pidx - 1]);
+                                gy += 0.5 * ((double)oc[pidx + width] - (double)oc[pidx - width]);
+                            }
+                            gx /= (double)channels;
+                            gy /= (double)channels;
+                            /* Isophote = (-gy, gx) */
+                            double d = fabs((-gy) * nx + gx * ny);
+                            if (d > max_iso_dot) max_iso_dot = d;
+                        }
+                    }
+                }
+                double cp = c_sum / patch_area;
+                double prio = cp * max_iso_dot;
+                if (!found_front || prio > best_prio) {
+                    found_front = true;
+                    best_prio = prio;
+                    best_y = y;
+                    best_x = x;
+                    best_conf = (float)cp;
+                }
+            }
+        }
+        if (!found_front) break;
+
+        /* 2. Search best exemplar source patch q* minimizing SSD on known pixels */
+        size_t sy0 = pr, sy1 = height - pr - 1;
+        size_t sx0 = pr, sx1 = width - pr - 1;
+        if (cfg.search_rad > 0) {
+            size_t sr = cfg.search_rad;
+            if (best_y > sr + pr) sy0 = best_y - sr;
+            if (best_y + sr < sy1) sy1 = best_y + sr;
+            if (best_x > sr + pr) sx0 = best_x - sr;
+            if (best_x + sr < sx1) sx1 = best_x + sr;
+        }
+
+        size_t src_y = pr, src_x = pr;
+        double best_ssd = 1e30;
+        bool found_src = false;
+
+        for (size_t qy = sy0; qy <= sy1; ++qy) {
+            for (size_t qx = sx0; qx <= sx1; ++qx) {
+                if (!valid_src[qy * width + qx]) continue;
+                double ssd = 0.0;
+                for (ptrdiff_t dy = -ipr; dy <= ipr; ++dy) {
+                    ptrdiff_t ty = (ptrdiff_t)best_y + dy;
+                    if (ty < 0 || ty >= (ptrdiff_t)height) continue;
+                    size_t src_row = (size_t)((ptrdiff_t)qy + dy) * width;
+                    size_t dst_row = (size_t)ty * width;
+                    for (ptrdiff_t dx = -ipr; dx <= ipr; ++dx) {
+                        ptrdiff_t tx = (ptrdiff_t)best_x + dx;
+                        if (tx < 0 || tx >= (ptrdiff_t)width) continue;
+                        size_t tidx = dst_row + (size_t)tx;
+                        if (!filled[tidx]) continue;
+                        size_t sidx = src_row + (size_t)((ptrdiff_t)qx + dx);
+                        for (size_t c = 0; c < channels; ++c) {
+                            double d = (double)out[c * hw + tidx] - (double)out[c * hw + sidx];
+                            ssd += d * d;
+                        }
+                    }
+                    if (ssd >= best_ssd) break;
+                }
+                if (ssd < best_ssd) {
+                    best_ssd = ssd;
+                    src_y = qy;
+                    src_x = qx;
+                    found_src = true;
+                }
+            }
+        }
+        if (!found_src) {
+            /* Fall back to full scan if local search window had no fully valid source patch */
+            for (size_t qy = pr; qy + pr < height; ++qy) {
+                for (size_t qx = pr; qx + pr < width; ++qx) {
+                    if (valid_src[qy * width + qx]) { src_y = qy; src_x = qx; found_src = true; break; }
+                }
+                if (found_src) break;
+            }
+            if (!found_src) break;
+        }
+
+        /* 3. Copy missing pixels from best source patch and update confidence */
+        size_t newly_filled = 0;
+        for (ptrdiff_t dy = -ipr; dy <= ipr; ++dy) {
+            ptrdiff_t ty = (ptrdiff_t)best_y + dy;
+            if (ty < 0 || ty >= (ptrdiff_t)height) continue;
+            for (ptrdiff_t dx = -ipr; dx <= ipr; ++dx) {
+                ptrdiff_t tx = (ptrdiff_t)best_x + dx;
+                if (tx < 0 || tx >= (ptrdiff_t)width) continue;
+                size_t tidx = (size_t)ty * width + (size_t)tx;
+                if (filled[tidx]) continue;
+                size_t sidx = (size_t)((ptrdiff_t)src_y + dy) * width + (size_t)((ptrdiff_t)src_x + dx);
+                for (size_t c = 0; c < channels; ++c) {
+                    out[c * hw + tidx] = out[c * hw + sidx];
+                }
+                filled[tidx] = 1;
+                conf[tidx] = best_conf;
+                newly_filled++;
+            }
+        }
+        if (newly_filled == 0) break;
+        remaining -= newly_filled;
+    }
+
+    rcre_arena_temp_end(tmp);
+    return true;
+}
+
+/* ========================================================================= */
+/* 4. Barnes et al. (2009) PatchMatch NNF & Patch-Voting Inpainting          */
+/* ========================================================================= */
+
+static float recon_inpaint_patch_ssd(
+    const float* dst,
+    const float* src,
+    size_t channels,
+    size_t h,
+    size_t w,
+    size_t dy0,
+    size_t dx0,
+    size_t sy0,
+    size_t sx0,
+    size_t pr
+) {
+    size_t hw = h * w;
+    double acc = 0.0;
+    size_t cnt = 0;
+    ptrdiff_t ipr = (ptrdiff_t)pr;
+    for (ptrdiff_t dy = -ipr; dy <= ipr; ++dy) {
+        ptrdiff_t ty = (ptrdiff_t)dy0 + dy;
+        ptrdiff_t sy = (ptrdiff_t)sy0 + dy;
+        if (ty < 0 || ty >= (ptrdiff_t)h || sy < 0 || sy >= (ptrdiff_t)h) continue;
+        for (ptrdiff_t dx = -ipr; dx <= ipr; ++dx) {
+            ptrdiff_t tx = (ptrdiff_t)dx0 + dx;
+            ptrdiff_t sx = (ptrdiff_t)sx0 + dx;
+            if (tx < 0 || tx >= (ptrdiff_t)w || sx < 0 || sx >= (ptrdiff_t)w) continue;
+            size_t ti = (size_t)ty * w + (size_t)tx;
+            size_t si = (size_t)sy * w + (size_t)sx;
+            for (size_t c = 0; c < channels; ++c) {
+                double d = (double)dst[c * hw + ti] - (double)src[c * hw + si];
+                acc += d * d;
+            }
+            cnt++;
+        }
+    }
+    return cnt > 0 ? (float)(acc / (double)(cnt * channels)) : 1e30f;
+}
+
+bool rcre_recon_patchmatch_nnf(
+    RCRE_Arena* scratch,
+    const float* dst,
+    const float* src,
+    const float* src_valid_mask,
+    size_t channels,
+    size_t height,
+    size_t width,
+    size_t patch_rad,
+    size_t iters,
+    uint64_t seed,
+    RCRE_ReconPatchMatchNNF* out_nnf
+) {
+    if (!scratch || !dst || !src || !out_nnf || channels == 0 || height == 0 || width == 0) return false;
+    if (!out_nnf->off_y || !out_nnf->off_x || !out_nnf->dist) return false;
+    if (iters == 0) iters = 4;
+
+    size_t hw = height * width;
+    out_nnf->height = height;
+    out_nnf->width = width;
+
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    uint8_t* valid = (uint8_t*)rcre_arena_alloc(scratch, hw * sizeof(uint8_t), 64);
+    size_t* valid_list = (size_t*)rcre_arena_alloc(scratch, hw * sizeof(size_t), 64);
+    if (!valid || !valid_list) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+
+    size_t valid_count = 0;
+    ptrdiff_t ipr = (ptrdiff_t)patch_rad;
+    for (size_t y = 0; y < height; ++y) {
+        for (size_t x = 0; x < width; ++x) {
+            bool ok = true;
+            if (src_valid_mask) {
+                for (ptrdiff_t dy = -ipr; dy <= ipr && ok; ++dy) {
+                    ptrdiff_t py = (ptrdiff_t)y + dy;
+                    if (py < 0 || py >= (ptrdiff_t)height) { ok = false; break; }
+                    for (ptrdiff_t dx = -ipr; dx <= ipr; ++dx) {
+                        ptrdiff_t px = (ptrdiff_t)x + dx;
+                        if (px < 0 || px >= (ptrdiff_t)width ||
+                            src_valid_mask[(size_t)py * width + (size_t)px] <= 0.5f) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            valid[y * width + x] = ok ? 1 : 0;
+            if (ok) valid_list[valid_count++] = y * width + x;
+        }
+    }
+    if (valid_count == 0) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+
+    RCRE_RNG rng;
+    rcre_rng_pcg_init(&rng, seed);
+
+    /* Random initialization from valid source candidates */
+    for (size_t y = 0; y < height; ++y) {
+        for (size_t x = 0; x < width; ++x) {
+            size_t idx = y * width + x;
+            size_t pick = valid_list[rcre_rng_pcg_next_u64(&rng) % valid_count];
+            size_t sy = pick / width;
+            size_t sx = pick % width;
+            out_nnf->off_y[idx] = (int32_t)sy;
+            out_nnf->off_x[idx] = (int32_t)sx;
+            out_nnf->dist[idx] = recon_inpaint_patch_ssd(dst, src, channels, height, width, y, x, sy, sx, patch_rad);
+        }
+    }
+
+    size_t max_rad = height > width ? height : width;
+
+    for (size_t it = 0; it < iters; ++it) {
+        bool fwd = (it % 2) == 0;
+        ptrdiff_t y_start = fwd ? 0 : (ptrdiff_t)height - 1;
+        ptrdiff_t y_end   = fwd ? (ptrdiff_t)height : -1;
+        ptrdiff_t y_step  = fwd ? 1 : -1;
+        ptrdiff_t x_start = fwd ? 0 : (ptrdiff_t)width - 1;
+        ptrdiff_t x_end   = fwd ? (ptrdiff_t)width : -1;
+        ptrdiff_t x_step  = fwd ? 1 : -1;
+
+        for (ptrdiff_t y = y_start; y != y_end; y += y_step) {
+            for (ptrdiff_t x = x_start; x != x_end; x += x_step) {
+                size_t idx = (size_t)y * width + (size_t)x;
+                int32_t best_y = out_nnf->off_y[idx];
+                int32_t best_x = out_nnf->off_x[idx];
+                float best_d = out_nnf->dist[idx];
+
+                /* 1. Spatial propagation from already-visited neighbors */
+                ptrdiff_t ny = y - y_step;
+                if (ny >= 0 && ny < (ptrdiff_t)height) {
+                    size_t nidx = (size_t)ny * width + (size_t)x;
+                    ptrdiff_t cy = (ptrdiff_t)out_nnf->off_y[nidx] + y_step;
+                    ptrdiff_t cx = (ptrdiff_t)out_nnf->off_x[nidx];
+                    if (cy >= 0 && cy < (ptrdiff_t)height && cx >= 0 && cx < (ptrdiff_t)width &&
+                        valid[(size_t)cy * width + (size_t)cx]) {
+                        float d = recon_inpaint_patch_ssd(dst, src, channels, height, width, (size_t)y, (size_t)x, (size_t)cy, (size_t)cx, patch_rad);
+                        if (d < best_d) { best_d = d; best_y = (int32_t)cy; best_x = (int32_t)cx; }
+                    }
+                }
+                ptrdiff_t nx = x - x_step;
+                if (nx >= 0 && nx < (ptrdiff_t)width) {
+                    size_t nidx = (size_t)y * width + (size_t)nx;
+                    ptrdiff_t cy = (ptrdiff_t)out_nnf->off_y[nidx];
+                    ptrdiff_t cx = (ptrdiff_t)out_nnf->off_x[nidx] + x_step;
+                    if (cy >= 0 && cy < (ptrdiff_t)height && cx >= 0 && cx < (ptrdiff_t)width &&
+                        valid[(size_t)cy * width + (size_t)cx]) {
+                        float d = recon_inpaint_patch_ssd(dst, src, channels, height, width, (size_t)y, (size_t)x, (size_t)cy, (size_t)cx, patch_rad);
+                        if (d < best_d) { best_d = d; best_y = (int32_t)cy; best_x = (int32_t)cx; }
+                    }
+                }
+
+                /* 2. Exponentially decaying random search */
+                for (size_t rad = max_rad; rad >= 1; rad >>= 1) {
+                    ptrdiff_t ymin = (ptrdiff_t)best_y - (ptrdiff_t)rad;
+                    ptrdiff_t ymax = (ptrdiff_t)best_y + (ptrdiff_t)rad;
+                    ptrdiff_t xmin = (ptrdiff_t)best_x - (ptrdiff_t)rad;
+                    ptrdiff_t xmax = (ptrdiff_t)best_x + (ptrdiff_t)rad;
+                    if (ymin < 0) ymin = 0;
+                    if (ymax >= (ptrdiff_t)height) ymax = (ptrdiff_t)height - 1;
+                    if (xmin < 0) xmin = 0;
+                    if (xmax >= (ptrdiff_t)width) xmax = (ptrdiff_t)width - 1;
+                    size_t ry = (size_t)(ymin + (ptrdiff_t)(rcre_rng_pcg_next_u64(&rng) % (uint64_t)(ymax - ymin + 1)));
+                    size_t rx = (size_t)(xmin + (ptrdiff_t)(rcre_rng_pcg_next_u64(&rng) % (uint64_t)(xmax - xmin + 1)));
+                    if (valid[ry * width + rx]) {
+                        float d = recon_inpaint_patch_ssd(dst, src, channels, height, width, (size_t)y, (size_t)x, ry, rx, patch_rad);
+                        if (d < best_d) { best_d = d; best_y = (int32_t)ry; best_x = (int32_t)rx; }
+                    }
+                }
+
+                out_nnf->off_y[idx] = best_y;
+                out_nnf->off_x[idx] = best_x;
+                out_nnf->dist[idx] = best_d;
+            }
+        }
+    }
+
+    rcre_arena_temp_end(tmp);
+    return true;
+}
+
+bool rcre_recon_inpaint_patchmatch(
+    RCRE_Arena* scratch,
+    const float* in,
+    const float* mask,
+    float* out,
+    size_t channels,
+    size_t height,
+    size_t width,
+    size_t patch_rad,
+    size_t outer_iters,
+    size_t pm_iters,
+    uint64_t seed
+) {
+    if (!scratch || !in || !mask || !out || channels == 0 || height == 0 || width == 0) return false;
+    if (patch_rad == 0) patch_rad = 2;
+    if (outer_iters == 0) outer_iters = 6;
+    if (pm_iters == 0) pm_iters = 4;
+
+    /* Warm start hole using Telea FMM */
+    if (!rcre_recon_inpaint_telea(scratch, in, mask, out, channels, height, width, 3)) return false;
+
+    size_t hw = height * width;
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    RCRE_ReconPatchMatchNNF nnf = {
+        .off_y = (int32_t*)rcre_arena_alloc(scratch, hw * sizeof(int32_t), 64),
+        .off_x = (int32_t*)rcre_arena_alloc(scratch, hw * sizeof(int32_t), 64),
+        .dist  = (float*)rcre_arena_alloc(scratch, hw * sizeof(float), 64),
+        .height = height,
+        .width  = width
+    };
+    double* vote_num = (double*)rcre_arena_alloc(scratch, channels * hw * sizeof(double), 64);
+    double* vote_den = (double*)rcre_arena_alloc(scratch, hw * sizeof(double), 64);
+    if (!nnf.off_y || !nnf.off_x || !nnf.dist || !vote_num || !vote_den) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+
+    ptrdiff_t ipr = (ptrdiff_t)patch_rad;
+    for (size_t iter = 0; iter < outer_iters; ++iter) {
+        if (!rcre_recon_patchmatch_nnf(scratch, out, in, mask, channels, height, width,
+                                       patch_rad, pm_iters, seed + iter * 1009u, &nnf)) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+        memset(vote_num, 0, channels * hw * sizeof(double));
+        memset(vote_den, 0, hw * sizeof(double));
+
+        /* Patch voting across all overlapping matched patches */
+        for (size_t y = 0; y < height; ++y) {
+            for (size_t x = 0; x < width; ++x) {
+                size_t idx = y * width + x;
+                size_t sy = (size_t)nnf.off_y[idx];
+                size_t sx = (size_t)nnf.off_x[idx];
+                double wgt = 1.0 / (1e-4 + (double)nnf.dist[idx]);
+                for (ptrdiff_t dy = -ipr; dy <= ipr; ++dy) {
+                    ptrdiff_t ty = (ptrdiff_t)y + dy;
+                    ptrdiff_t qy = (ptrdiff_t)sy + dy;
+                    if (ty < 0 || ty >= (ptrdiff_t)height || qy < 0 || qy >= (ptrdiff_t)height) continue;
+                    for (ptrdiff_t dx = -ipr; dx <= ipr; ++dx) {
+                        ptrdiff_t tx = (ptrdiff_t)x + dx;
+                        ptrdiff_t qx = (ptrdiff_t)sx + dx;
+                        if (tx < 0 || tx >= (ptrdiff_t)width || qx < 0 || qx >= (ptrdiff_t)width) continue;
+                        size_t ti = (size_t)ty * width + (size_t)tx;
+                        if (mask[ti] > 0.5f) continue;
+                        size_t qi = (size_t)qy * width + (size_t)qx;
+                        vote_den[ti] += wgt;
+                        for (size_t c = 0; c < channels; ++c) {
+                            vote_num[c * hw + ti] += wgt * (double)in[c * hw + qi];
+                        }
+                    }
+                }
+            }
+        }
+        for (size_t i = 0; i < hw; ++i) {
+            if (mask[i] <= 0.5f && vote_den[i] > 1e-12) {
+                for (size_t c = 0; c < channels; ++c) {
+                    out[c * hw + i] = (float)(vote_num[c * hw + i] / vote_den[i]);
+                }
+            }
+        }
+    }
+
+    rcre_arena_temp_end(tmp);
+    return true;
+}
+
+/* --- Source: mfsr.c --- */
+/*
+ * RCRE — Recep's Code Run Everywhere
+ * Copyright (c) 2026 Recep Erol
+ * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RCRE-Commercial
+ */
+
+/**
+ * @file mfsr.c
+ * @brief Phase R2: Subpixel Shift Registration & Multi-Frame Super-Resolution (IBP + Huber-TV MAP)
+ */
+
+#include <math.h>
+#include <string.h>
+
+/* ========================================================================= */
+/* Internal Helpers (unique prefix: recon_mfsr_)                             */
+/* ========================================================================= */
+
+static inline ptrdiff_t recon_mfsr_clamp(ptrdiff_t v, ptrdiff_t n) {
+    if (v < 0) return 0;
+    if (v >= n) return n - 1;
+    return v;
+}
+
+static inline float recon_mfsr_sample_bilinear(
+    const float* img,
+    size_t h,
+    size_t w,
+    double y,
+    double x
+) {
+    ptrdiff_t y0 = (ptrdiff_t)floor(y);
+    ptrdiff_t x0 = (ptrdiff_t)floor(x);
+    double wy = y - (double)y0;
+    double wx = x - (double)x0;
+    size_t cy0 = (size_t)recon_mfsr_clamp(y0, (ptrdiff_t)h);
+    size_t cy1 = (size_t)recon_mfsr_clamp(y0 + 1, (ptrdiff_t)h);
+    size_t cx0 = (size_t)recon_mfsr_clamp(x0, (ptrdiff_t)w);
+    size_t cx1 = (size_t)recon_mfsr_clamp(x0 + 1, (ptrdiff_t)w);
+
+    double v00 = (double)img[cy0 * w + cx0];
+    double v01 = (double)img[cy0 * w + cx1];
+    double v10 = (double)img[cy1 * w + cx0];
+    double v11 = (double)img[cy1 * w + cx1];
+    double top = v00 * (1.0 - wx) + v01 * wx;
+    double bot = v10 * (1.0 - wx) + v11 * wx;
+    return (float)(top * (1.0 - wy) + bot * wy);
+}
+
+/** Forward bilinear warp: out[y, x] = in(y + dy, x + dx) */
+static void recon_mfsr_warp_forward(
+    const float* in,
+    float* out,
+    size_t channels,
+    size_t h,
+    size_t w,
+    double dy,
+    double dx
+) {
+    size_t hw = h * w;
+    for (size_t c = 0; c < channels; ++c) {
+        const float* ic = in + c * hw;
+        float* oc = out + c * hw;
+        for (size_t y = 0; y < h; ++y) {
+            double sy = (double)y + dy;
+            for (size_t x = 0; x < w; ++x) {
+                oc[y * w + x] = recon_mfsr_sample_bilinear(ic, h, w, sy, (double)x + dx);
+            }
+        }
+    }
+}
+
+/** Exact mathematical adjoint (scatter transpose) of recon_mfsr_warp_forward */
+static void recon_mfsr_warp_adjoint(
+    const float* r,
+    float* x_adj,
+    double* acc_buf,
+    size_t channels,
+    size_t h,
+    size_t w,
+    double dy,
+    double dx
+) {
+    size_t hw = h * w;
+    for (size_t c = 0; c < channels; ++c) {
+        const float* rc = r + c * hw;
+        float* xc = x_adj + c * hw;
+        memset(acc_buf, 0, hw * sizeof(double));
+        for (size_t y = 0; y < h; ++y) {
+            double sy = (double)y + dy;
+            ptrdiff_t y0 = (ptrdiff_t)floor(sy);
+            double wy = sy - (double)y0;
+            size_t cy0 = (size_t)recon_mfsr_clamp(y0, (ptrdiff_t)h);
+            size_t cy1 = (size_t)recon_mfsr_clamp(y0 + 1, (ptrdiff_t)h);
+            for (size_t x = 0; x < w; ++x) {
+                double rv = (double)rc[y * w + x];
+                if (rv == 0.0) continue;
+                double sx = (double)x + dx;
+                ptrdiff_t x0 = (ptrdiff_t)floor(sx);
+                double wx = sx - (double)x0;
+                size_t cx0 = (size_t)recon_mfsr_clamp(x0, (ptrdiff_t)w);
+                size_t cx1 = (size_t)recon_mfsr_clamp(x0 + 1, (ptrdiff_t)w);
+                acc_buf[cy0 * w + cx0] += rv * (1.0 - wy) * (1.0 - wx);
+                acc_buf[cy0 * w + cx1] += rv * (1.0 - wy) * wx;
+                acc_buf[cy1 * w + cx0] += rv * wy * (1.0 - wx);
+                acc_buf[cy1 * w + cx1] += rv * wy * wx;
+            }
+        }
+        for (size_t i = 0; i < hw; ++i) xc[i] = (float)acc_buf[i];
+    }
+}
+
+/* ========================================================================= */
+/* 1. Subpixel Translation Estimation (Gauss-Newton Lucas-Kanade)            */
+/* ========================================================================= */
+
+bool rcre_recon_estimate_shift_subpixel(
+    RCRE_Arena* scratch,
+    const float* ref,
+    const float* mov,
+    size_t channels,
+    size_t height,
+    size_t width,
+    float* out_dy,
+    float* out_dx
+) {
+    if (!scratch || !ref || !mov || !out_dy || !out_dx || channels == 0 || height < 4 || width < 4) {
+        return false;
+    }
+
+    size_t hw = height * width;
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    float* ref_g = (float*)rcre_arena_alloc(scratch, hw * sizeof(float), 64);
+    float* mov_g = (float*)rcre_arena_alloc(scratch, hw * sizeof(float), 64);
+    if (!ref_g || !mov_g) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+
+    /* Average channels into luma proxy and apply light separable [1,2,1]/4 smoothing
+     * so Gauss-Newton gradients are well-conditioned across sharp subpixel edges. */
+    float* ref_s = (float*)rcre_arena_alloc(scratch, hw * sizeof(float), 64);
+    float* mov_s = (float*)rcre_arena_alloc(scratch, hw * sizeof(float), 64);
+    if (!ref_s || !mov_s) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+    double inv_c = 1.0 / (double)channels;
+    for (size_t i = 0; i < hw; ++i) {
+        double sr = 0.0, sm = 0.0;
+        for (size_t c = 0; c < channels; ++c) {
+            sr += (double)ref[c * hw + i];
+            sm += (double)mov[c * hw + i];
+        }
+        ref_g[i] = (float)(sr * inv_c);
+        mov_g[i] = (float)(sm * inv_c);
+    }
+    for (size_t y = 0; y < height; ++y) {
+        size_t ym = y > 0 ? y - 1 : 0;
+        size_t yp = y + 1 < height ? y + 1 : height - 1;
+        for (size_t x = 0; x < width; ++x) {
+            size_t xm = x > 0 ? x - 1 : 0;
+            size_t xp = x + 1 < width ? x + 1 : width - 1;
+            ref_s[y * width + x] = 0.25f * ref_g[y * width + x] +
+                0.125f * (ref_g[ym * width + x] + ref_g[yp * width + x] + ref_g[y * width + xm] + ref_g[y * width + xp]) +
+                0.0625f * (ref_g[ym * width + xm] + ref_g[ym * width + xp] + ref_g[yp * width + xm] + ref_g[yp * width + xp]);
+            mov_s[y * width + x] = 0.25f * mov_g[y * width + x] +
+                0.125f * (mov_g[ym * width + x] + mov_g[yp * width + x] + mov_g[y * width + xm] + mov_g[y * width + xp]) +
+                0.0625f * (mov_g[ym * width + xm] + mov_g[ym * width + xp] + mov_g[yp * width + xm] + mov_g[yp * width + xp]);
+        }
+    }
+
+    /* Coarse integer search in [-2, 2]^2 solving ref(y + dy, x + dx) ~= mov(y, x) */
+    double dy = 0.0, dx = 0.0;
+    double best_ssd = 1e30;
+    ptrdiff_t margin = 4;
+    if ((ptrdiff_t)height <= 2 * margin || (ptrdiff_t)width <= 2 * margin) margin = 1;
+
+    for (ptrdiff_t cy = -2; cy <= 2; ++cy) {
+        for (ptrdiff_t cx = -2; cx <= 2; ++cx) {
+            double ssd = 0.0;
+            for (ptrdiff_t y = margin; y < (ptrdiff_t)height - margin; ++y) {
+                for (ptrdiff_t x = margin; x < (ptrdiff_t)width - margin; ++x) {
+                    size_t ry = (size_t)recon_mfsr_clamp(y + cy, (ptrdiff_t)height);
+                    size_t rx = (size_t)recon_mfsr_clamp(x + cx, (ptrdiff_t)width);
+                    double d = (double)ref_s[ry * width + rx] - (double)mov_s[(size_t)y * width + (size_t)x];
+                    ssd += d * d;
+                }
+            }
+            if (ssd < best_ssd) {
+                best_ssd = ssd;
+                dy = (double)cy;
+                dx = (double)cx;
+            }
+        }
+    }
+
+    /* Subpixel Gauss-Newton refinement with exact analytical bilinear derivatives */
+    for (int iter = 0; iter < 30; ++iter) {
+        double hxx = 0.0, hxy = 0.0, hyy = 0.0;
+        double bx = 0.0, by = 0.0;
+        for (ptrdiff_t y = margin; y < (ptrdiff_t)height - margin; ++y) {
+            for (ptrdiff_t x = margin; x < (ptrdiff_t)width - margin; ++x) {
+                double sy = (double)y + dy;
+                double sx = (double)x + dx;
+                ptrdiff_t y0 = (ptrdiff_t)floor(sy);
+                ptrdiff_t x0 = (ptrdiff_t)floor(sx);
+                double wy = sy - (double)y0;
+                double wx = sx - (double)x0;
+                size_t cy0 = (size_t)recon_mfsr_clamp(y0, (ptrdiff_t)height);
+                size_t cy1 = (size_t)recon_mfsr_clamp(y0 + 1, (ptrdiff_t)height);
+                size_t cx0 = (size_t)recon_mfsr_clamp(x0, (ptrdiff_t)width);
+                size_t cx1 = (size_t)recon_mfsr_clamp(x0 + 1, (ptrdiff_t)width);
+                double v00 = (double)ref_s[cy0 * width + cx0];
+                double v01 = (double)ref_s[cy0 * width + cx1];
+                double v10 = (double)ref_s[cy1 * width + cx0];
+                double v11 = (double)ref_s[cy1 * width + cx1];
+                double rv = (v00 * (1.0 - wx) + v01 * wx) * (1.0 - wy) +
+                            (v10 * (1.0 - wx) + v11 * wx) * wy;
+                double gx = (1.0 - wy) * (v01 - v00) + wy * (v11 - v10);
+                double gy = (1.0 - wx) * (v10 - v00) + wx * (v11 - v01);
+                double r = rv - (double)mov_s[(size_t)y * width + (size_t)x];
+                hxx += gx * gx;
+                hxy += gx * gy;
+                hyy += gy * gy;
+                bx += gx * r;
+                by += gy * r;
+            }
+        }
+        double det = hxx * hyy - hxy * hxy;
+        if (fabs(det) < 1e-12) break;
+        double d_dx = -(hyy * bx - hxy * by) / det;
+        double d_dy = -(-hxy * bx + hxx * by) / det;
+        if (d_dx > 0.5) d_dx = 0.5;
+        if (d_dx < -0.5) d_dx = -0.5;
+        if (d_dy > 0.5) d_dy = 0.5;
+        if (d_dy < -0.5) d_dy = -0.5;
+        dx += d_dx;
+        dy += d_dy;
+        if (hypot(d_dx, d_dy) < 1e-5) break;
+    }
+
+    *out_dy = (float)dy;
+    *out_dx = (float)dx;
+    rcre_arena_temp_end(tmp);
+    return true;
+}
+
+/* ========================================================================= */
+/* 2. Multi-Frame Super-Resolution (IBP + Huber-TV MAP Fusion)               */
+/* ========================================================================= */
+
+static void recon_mfsr_add_huber_tv_grad(
+    const float* x,
+    float* grad,
+    size_t channels,
+    size_t h,
+    size_t w,
+    double lambda,
+    double delta
+) {
+    if (lambda <= 0.0) return;
+    if (delta <= 1e-6) delta = 0.02;
+    size_t hw = h * w;
+    for (size_t c = 0; c < channels; ++c) {
+        const float* xc = x + c * hw;
+        float* gc = grad + c * hw;
+        for (size_t y = 0; y < h; ++y) {
+            for (size_t x0 = 0; x0 < w; ++x0) {
+                size_t i = y * w + x0;
+                double v = (double)xc[i];
+                double gsum = 0.0;
+                if (x0 + 1 < w) {
+                    double d = v - (double)xc[i + 1];
+                    double a = fabs(d);
+                    gsum += (a <= delta) ? (d / delta) : (d / a);
+                }
+                if (x0 > 0) {
+                    double d = v - (double)xc[i - 1];
+                    double a = fabs(d);
+                    gsum += (a <= delta) ? (d / delta) : (d / a);
+                }
+                if (y + 1 < h) {
+                    double d = v - (double)xc[i + w];
+                    double a = fabs(d);
+                    gsum += (a <= delta) ? (d / delta) : (d / a);
+                }
+                if (y > 0) {
+                    double d = v - (double)xc[i - w];
+                    double a = fabs(d);
+                    gsum += (a <= delta) ? (d / delta) : (d / a);
+                }
+                gc[i] += (float)(lambda * gsum);
+            }
+        }
+    }
+}
+
+bool rcre_recon_mfsr(
+    RCRE_Arena* scratch,
+    const float* const* frames,
+    size_t num_frames,
+    const float* shifts_y,
+    const float* shifts_x,
+    size_t channels,
+    size_t lr_h,
+    size_t lr_w,
+    float* out_hr,
+    const RCRE_ReconMFSRConfig* cfg_in,
+    RCRE_ReconSolverStats* out_stats
+) {
+    if (!scratch || !frames || num_frames == 0 || !out_hr || channels == 0 || lr_h == 0 || lr_w == 0) {
+        return false;
+    }
+
+    RCRE_ReconMFSRConfig cfg = {
+        .scale = 2,
+        .max_iters = 35,
+        .step_size = 0.6f,
+        .huber_lambda = 0.002f,
+        .huber_delta = 0.02f,
+        .psf = nullptr,
+        .kh = 0,
+        .kw = 0,
+        .estimate_shifts = true
+    };
+    if (cfg_in) cfg = *cfg_in;
+    if (cfg.scale == 0) cfg.scale = 2;
+    if (cfg.max_iters == 0) cfg.max_iters = 35;
+    if (cfg.step_size <= 0.0f) cfg.step_size = 0.6f;
+
+    size_t s = cfg.scale;
+    size_t hr_h = lr_h * s;
+    size_t hr_w = lr_w * s;
+    size_t hr_n = channels * hr_h * hr_w;
+    size_t lr_n = channels * lr_h * lr_w;
+
+    RCRE_ReconOp ds_op;
+    RCRE_ReconDownsampleCtx ds_ctx;
+    if (!rcre_recon_op_downsample_init(&ds_op, &ds_ctx, channels, hr_h, hr_w, s,
+                                       cfg.psf, cfg.kh, cfg.kw, RCRE_RECON_BOUNDARY_REFLECT)) {
+        return false;
+    }
+
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    float* sy = (float*)rcre_arena_alloc(scratch, num_frames * sizeof(float), 64);
+    float* sx = (float*)rcre_arena_alloc(scratch, num_frames * sizeof(float), 64);
+    float* warped = (float*)rcre_arena_alloc(scratch, hr_n * sizeof(float), 64);
+    float* pred_lr = (float*)rcre_arena_alloc(scratch, lr_n * sizeof(float), 64);
+    float* res_lr = (float*)rcre_arena_alloc(scratch, lr_n * sizeof(float), 64);
+    float* bp_hr = (float*)rcre_arena_alloc(scratch, hr_n * sizeof(float), 64);
+    float* bp_unwarp = (float*)rcre_arena_alloc(scratch, hr_n * sizeof(float), 64);
+    float* grad = (float*)rcre_arena_alloc(scratch, hr_n * sizeof(float), 64);
+    double* acc_buf = (double*)rcre_arena_alloc(scratch, hr_h * hr_w * sizeof(double), 64);
+    if (!sy || !sx || !warped || !pred_lr || !res_lr || !bp_hr || !bp_unwarp || !grad || !acc_buf) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+
+    /* Obtain LR shifts (convert to HR pixel shifts via * scale) */
+    for (size_t f = 0; f < num_frames; ++f) {
+        if (!frames[f]) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+        if (shifts_y && shifts_x) {
+            sy[f] = shifts_y[f] * (float)s;
+            sx[f] = shifts_x[f] * (float)s;
+        } else if (f == 0 || !cfg.estimate_shifts) {
+            sy[f] = 0.0f;
+            sx[f] = 0.0f;
+        } else {
+            float ldy = 0.0f, ldx = 0.0f;
+            if (!rcre_recon_estimate_shift_subpixel(scratch, frames[0], frames[f], channels, lr_h, lr_w, &ldy, &ldx)) {
+                rcre_arena_temp_end(tmp);
+                return false;
+            }
+            sy[f] = ldy * (float)s;
+            sx[f] = ldx * (float)s;
+        }
+    }
+
+    /* Initialize out_hr with bilinear upsampling of frame 0 */
+    size_t lr_hw = lr_h * lr_w;
+    size_t hr_hw = hr_h * hr_w;
+    for (size_t c = 0; c < channels; ++c) {
+        const float* f0 = frames[0] + c * lr_hw;
+        float* oc = out_hr + c * hr_hw;
+        for (size_t y = 0; y < hr_h; ++y) {
+            double ly = ((double)y + 0.5) / (double)s - 0.5;
+            for (size_t x = 0; x < hr_w; ++x) {
+                double lx = ((double)x + 0.5) / (double)s - 0.5;
+                oc[y * hr_w + x] = recon_mfsr_sample_bilinear(f0, lr_h, lr_w, ly, lx);
+            }
+        }
+    }
+
+    /* Back-projection step scale: compensates for downsample adjoint scaling (1/s^2 for box) */
+    double frame_scale = (cfg.psf ? 1.0 : (double)(s * s)) / (double)num_frames;
+    double rel_change = 0.0;
+    double last_res = 0.0;
+
+    for (size_t it = 0; it < cfg.max_iters; ++it) {
+        memset(grad, 0, hr_n * sizeof(float));
+        double total_res_sq = 0.0;
+        double total_y_sq = 0.0;
+
+        for (size_t f = 0; f < num_frames; ++f) {
+            recon_mfsr_warp_forward(out_hr, warped, channels, hr_h, hr_w, (double)sy[f], (double)sx[f]);
+            if (!rcre_recon_op_apply(&ds_op, scratch, warped, pred_lr)) {
+                rcre_arena_temp_end(tmp);
+                return false;
+            }
+            for (size_t i = 0; i < lr_n; ++i) {
+                float d = pred_lr[i] - frames[f][i];
+                res_lr[i] = d;
+                total_res_sq += (double)d * (double)d;
+                total_y_sq += (double)frames[f][i] * (double)frames[f][i];
+            }
+            if (!rcre_recon_op_adjoint(&ds_op, scratch, res_lr, bp_hr)) {
+                rcre_arena_temp_end(tmp);
+                return false;
+            }
+            recon_mfsr_warp_adjoint(bp_hr, bp_unwarp, acc_buf, channels, hr_h, hr_w, (double)sy[f], (double)sx[f]);
+            for (size_t i = 0; i < hr_n; ++i) {
+                grad[i] += (float)((double)bp_unwarp[i] * frame_scale);
+            }
+        }
+
+        if (cfg.huber_lambda > 0.0f) {
+            recon_mfsr_add_huber_tv_grad(out_hr, grad, channels, hr_h, hr_w,
+                                         (double)cfg.huber_lambda, (double)cfg.huber_delta);
+        }
+
+        double diff_sq = 0.0, norm_sq = 0.0;
+        for (size_t i = 0; i < hr_n; ++i) {
+            double next = (double)out_hr[i] - (double)cfg.step_size * (double)grad[i];
+            if (next < 0.0) next = 0.0;
+            if (next > 1.0) next = 1.0;
+            double d = next - (double)out_hr[i];
+            diff_sq += d * d;
+            norm_sq += next * next;
+            out_hr[i] = (float)next;
+        }
+        rel_change = sqrt(diff_sq) / (sqrt(norm_sq) > 1e-12 ? sqrt(norm_sq) : 1e-12);
+        last_res = sqrt(total_res_sq) / (sqrt(total_y_sq) > 1e-12 ? sqrt(total_y_sq) : 1e-12);
+    }
+
+    if (out_stats) {
+        out_stats->iters_run = cfg.max_iters;
+        out_stats->final_rel_change = rel_change;
+        out_stats->final_rel_residual = last_res;
+    }
+
+    rcre_arena_temp_end(tmp);
+    return true;
+}
+
+/* --- Source: pnp.c --- */
+/*
+ * RCRE — Recep's Code Run Everywhere
+ * Copyright (c) 2026 Recep Erol
+ * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RCRE-Commercial
+ */
+
+/**
+ * @file pnp.c
+ * @brief Phase R3: Chambolle TV Prox, TV-ADMM, Chambolle-Pock PDHG, PnP-ADMM, PnP-FISTA & RED
+ */
+
+#include <math.h>
+#include <string.h>
+
+/* ========================================================================= */
+/* 1. Chambolle (2004) Isotropic Total Variation Proximal Operator           */
+/* ========================================================================= */
+
+bool rcre_recon_prox_tv(
+    RCRE_Arena* scratch,
+    const float* v,
+    float* out_u,
+    size_t channels,
+    size_t height,
+    size_t width,
+    float lambda,
+    size_t dual_iters
+) {
+    if (!scratch || !v || !out_u || channels == 0 || height == 0 || width == 0) return false;
+    size_t hw = height * width;
+    size_t n = channels * hw;
+    if (lambda <= 0.0f) {
+        if (out_u != v) memcpy(out_u, v, n * sizeof(float));
+        return true;
+    }
+    if (dual_iters == 0) dual_iters = 20;
+
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    double* px = (double*)rcre_arena_alloc(scratch, hw * sizeof(double), 64);
+    double* py = (double*)rcre_arena_alloc(scratch, hw * sizeof(double), 64);
+    double* div_p = (double*)rcre_arena_alloc(scratch, hw * sizeof(double), 64);
+    if (!px || !py || !div_p) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+
+    const double tau = 0.124; /* Chambolle (2004) Thm 3.1: 2D stability requires tau <= 1/8 */
+    const double lam = (double)lambda;
+
+    for (size_t c = 0; c < channels; ++c) {
+        const float* vc = v + c * hw;
+        float* uc = out_u + c * hw;
+        memset(px, 0, hw * sizeof(double));
+        memset(py, 0, hw * sizeof(double));
+
+        for (size_t it = 0; it < dual_iters; ++it) {
+            /* With forward-diff D, D^* p = -div(p), so primal is u = v + lam * div(p)
+             * and dual ascent direction is D(v/lam + div(p)). */
+            for (size_t y = 0; y < height; ++y) {
+                for (size_t x = 0; x < width; ++x) {
+                    size_t i = y * width + x;
+                    double dx = (x + 1 < width ? px[i] : 0.0) - (x > 0 ? px[i - 1] : 0.0);
+                    double dy = (y + 1 < height ? py[i] : 0.0) - (y > 0 ? py[i - width] : 0.0);
+                    div_p[i] = (dx + dy) + (double)vc[i] / lam;
+                }
+            }
+            /* Dual ascent + pointwise projection onto unit ball */
+            for (size_t y = 0; y < height; ++y) {
+                for (size_t x = 0; x < width; ++x) {
+                    size_t i = y * width + x;
+                    double gx = (x + 1 < width) ? (div_p[i + 1] - div_p[i]) : 0.0;
+                    double gy = (y + 1 < height) ? (div_p[i + width] - div_p[i]) : 0.0;
+                    double gnorm = hypot(gx, gy);
+                    double denom = 1.0 + tau * gnorm;
+                    px[i] = (px[i] + tau * gx) / denom;
+                    py[i] = (py[i] + tau * gy) / denom;
+                }
+            }
+        }
+
+        /* u = v + lambda * div(p) = v - lambda * D^* p */
+        for (size_t y = 0; y < height; ++y) {
+            for (size_t x = 0; x < width; ++x) {
+                size_t i = y * width + x;
+                double dx = (x + 1 < width ? px[i] : 0.0) - (x > 0 ? px[i - 1] : 0.0);
+                double dy = (y + 1 < height ? py[i] : 0.0) - (y > 0 ? py[i - width] : 0.0);
+                uc[i] = (float)((double)vc[i] + lam * (dx + dy));
+            }
+        }
+    }
+
+    rcre_arena_temp_end(tmp);
+    return true;
+}
+
+/* ========================================================================= */
+/* 2. Pluggable Denoiser Adapters (TV, NLM, BM3D, ConvAE)                    */
+/* ========================================================================= */
+
+static bool recon_pnp_tv_denoise_cb(
+    const void* ctx_ptr,
+    RCRE_Arena* scratch,
+    const float* in,
+    float* out,
+    size_t channels,
+    size_t height,
+    size_t width,
+    float sigma
+) {
+    size_t iters = 20;
+    if (ctx_ptr) {
+        const RCRE_ReconTVDenoiserCtx* ctx = (const RCRE_ReconTVDenoiserCtx*)ctx_ptr;
+        if (ctx->dual_iters > 0) iters = ctx->dual_iters;
+    }
+    return rcre_recon_prox_tv(scratch, in, out, channels, height, width, sigma, iters);
+}
+
+static bool recon_pnp_nlm_denoise_cb(
+    const void* ctx_ptr,
+    RCRE_Arena* scratch,
+    const float* in,
+    float* out,
+    size_t channels,
+    size_t height,
+    size_t width,
+    float sigma
+) {
+    RCRE_ReconNLMConfig cfg = {
+        .patch_rad = 2,
+        .search_rad = 5,
+        .h = sigma > 1e-4f ? sigma : 0.04f,
+        .sigma = sigma,
+        .pool = nullptr
+    };
+    if (ctx_ptr) {
+        const RCRE_ReconNLMDenoiserCtx* ctx = (const RCRE_ReconNLMDenoiserCtx*)ctx_ptr;
+        cfg = ctx->base;
+        if (sigma > 0.0f) {
+            cfg.sigma = sigma;
+            if (cfg.h <= 0.0f) cfg.h = sigma;
+        }
+    }
+    return rcre_recon_denoise_nlm(scratch, in, out, channels, height, width, &cfg);
+}
+
+static bool recon_pnp_bm3d_denoise_cb(
+    const void* ctx_ptr,
+    RCRE_Arena* scratch,
+    const float* in,
+    float* out,
+    size_t channels,
+    size_t height,
+    size_t width,
+    float sigma
+) {
+    RCRE_ReconBM3DConfig cfg = {
+        .sigma = sigma,
+        .patch_size = 8,
+        .search_rad = 8,
+        .step = 3,
+        .max_group = 8,
+        .hard_thresh = 2.7f
+    };
+    if (ctx_ptr) {
+        const RCRE_ReconBM3DDenoiserCtx* ctx = (const RCRE_ReconBM3DDenoiserCtx*)ctx_ptr;
+        cfg = ctx->base;
+        if (sigma > 0.0f) cfg.sigma = sigma;
+    }
+    return rcre_recon_denoise_bm3d(scratch, in, out, channels, height, width, &cfg);
+}
+
+static bool recon_pnp_convae_denoise_cb(
+    const void* ctx_ptr,
+    RCRE_Arena* scratch,
+    const float* in,
+    float* out,
+    size_t channels,
+    size_t height,
+    size_t width,
+    float sigma
+) {
+    (void)scratch;
+    (void)sigma;
+    if (!ctx_ptr || !in || !out) return false;
+    const RCRE_ReconConvAEDenoiserCtx* ctx = (const RCRE_ReconConvAEDenoiserCtx*)ctx_ptr;
+    if (!ctx->model || !ctx->tape) return false;
+    if (ctx->model->cfg.in_channels != channels ||
+        ctx->model->cfg.height != height ||
+        ctx->model->cfg.width != width) {
+        return false;
+    }
+
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(ctx->tape->arena);
+    rcre_tensor_tape_reset(ctx->tape);
+    RCRE_Tensor* x = rcre_tensor_alloc_4d(ctx->tape->arena, 1, channels, height, width);
+    if (!x) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+    size_t n = channels * height * width;
+    memcpy(x->data, in, n * sizeof(float));
+
+    RCRE_Tensor* y_hat = rcre_convae_forward(ctx->model, ctx->tape, x);
+    if (!y_hat || !y_hat->data) {
+        rcre_tensor_tape_reset(ctx->tape);
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+    memcpy(out, y_hat->data, n * sizeof(float));
+    rcre_tensor_tape_reset(ctx->tape);
+    rcre_arena_temp_end(tmp);
+    return true;
+}
+
+RCRE_ReconDenoiser rcre_recon_denoiser_tv(const RCRE_ReconTVDenoiserCtx* ctx) {
+    return (RCRE_ReconDenoiser){ .apply = recon_pnp_tv_denoise_cb, .ctx = ctx };
+}
+
+RCRE_ReconDenoiser rcre_recon_denoiser_nlm(const RCRE_ReconNLMDenoiserCtx* ctx) {
+    return (RCRE_ReconDenoiser){ .apply = recon_pnp_nlm_denoise_cb, .ctx = ctx };
+}
+
+RCRE_ReconDenoiser rcre_recon_denoiser_bm3d(const RCRE_ReconBM3DDenoiserCtx* ctx) {
+    return (RCRE_ReconDenoiser){ .apply = recon_pnp_bm3d_denoise_cb, .ctx = ctx };
+}
+
+RCRE_ReconDenoiser rcre_recon_denoiser_convae(const RCRE_ReconConvAEDenoiserCtx* ctx) {
+    return (RCRE_ReconDenoiser){ .apply = recon_pnp_convae_denoise_cb, .ctx = ctx };
+}
+
+/* ========================================================================= */
+/* Internal Matrix-Free CG for (A^T A + rho I) x = rhs                       */
+/* ========================================================================= */
+
+static bool recon_pnp_cg_normal_eq(
+    const RCRE_ReconOp* op,
+    RCRE_Arena* scratch,
+    const float* rhs,
+    float* x,
+    double rho,
+    size_t max_iters
+) {
+    size_t n = op->in_size;
+    size_t m = op->out_size;
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    float* r = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* p = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* ap = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* tmp_m = (float*)rcre_arena_alloc(scratch, m * sizeof(float), 64);
+    if (!r || !p || !ap || !tmp_m) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+
+    /* ap = (A^T A + rho I) x */
+    if (!rcre_recon_op_apply(op, scratch, x, tmp_m) ||
+        !rcre_recon_op_adjoint(op, scratch, tmp_m, ap)) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+    double r_dot = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        double ri = (double)rhs[i] - ((double)ap[i] + rho * (double)x[i]);
+        r[i] = (float)ri;
+        p[i] = (float)ri;
+        r_dot += ri * ri;
+    }
+
+    for (size_t it = 0; it < max_iters && r_dot > 1e-14; ++it) {
+        if (!rcre_recon_op_apply(op, scratch, p, tmp_m) ||
+            !rcre_recon_op_adjoint(op, scratch, tmp_m, ap)) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+        double pAp = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            double api = (double)ap[i] + rho * (double)p[i];
+            ap[i] = (float)api;
+            pAp += (double)p[i] * api;
+        }
+        if (pAp <= 1e-18) break;
+        double alpha = r_dot / pAp;
+        double r_dot_next = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            x[i] = (float)((double)x[i] + alpha * (double)p[i]);
+            double ri = (double)r[i] - alpha * (double)ap[i];
+            r[i] = (float)ri;
+            r_dot_next += ri * ri;
+        }
+        if (r_dot_next <= 1e-14) break;
+        double beta = r_dot_next / r_dot;
+        for (size_t i = 0; i < n; ++i) {
+            p[i] = (float)((double)r[i] + beta * (double)p[i]);
+        }
+        r_dot = r_dot_next;
+    }
+
+    rcre_arena_temp_end(tmp);
+    return true;
+}
+
+/* ========================================================================= */
+/* 3. Plug-and-Play ADMM & TV-ADMM                                           */
+/* ========================================================================= */
+
+bool rcre_recon_pnp_admm(
+    const RCRE_ReconOp* op,
+    RCRE_ReconDenoiser denoiser,
+    RCRE_Arena* scratch,
+    const float* y,
+    const float* x_init,
+    float* out_x,
+    const RCRE_ReconPnPADMMConfig* cfg_in,
+    RCRE_ReconSolverStats* out_stats
+) {
+    if (!op || !denoiser.apply || !scratch || !y || !out_x || !op->apply || !op->adjoint) return false;
+
+    RCRE_ReconPnPADMMConfig cfg = {
+        .max_iters = 25,
+        .cg_iters = 15,
+        .rho = 0.1f,
+        .sigma = 0.03f,
+        .clip_max = 1.0f,
+        .tol_rel_change = 1e-4
+    };
+    if (cfg_in) cfg = *cfg_in;
+    if (cfg.max_iters == 0) cfg.max_iters = 25;
+    if (cfg.cg_iters == 0) cfg.cg_iters = 15;
+    if (cfg.rho <= 0.0f) cfg.rho = 0.1f;
+
+    size_t n = op->in_size;
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    float* aty = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* x = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* z = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* u = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* rhs = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* v = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    if (!aty || !x || !z || !u || !rhs || !v) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+
+    if (!rcre_recon_op_adjoint(op, scratch, y, aty)) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+
+    if (x_init) {
+        memcpy(x, x_init, n * sizeof(float));
+    } else if (op->pinv) {
+        if (!rcre_recon_op_pinv(op, scratch, y, x)) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+    } else if (op->in_size == op->out_size) {
+        memcpy(x, y, n * sizeof(float));
+    } else {
+        memcpy(x, aty, n * sizeof(float));
+    }
+    memcpy(z, x, n * sizeof(float));
+    memset(u, 0, n * sizeof(float));
+
+    double rho = (double)cfg.rho;
+    size_t iters_done = 0;
+    double rel_change = 0.0;
+
+    for (size_t it = 0; it < cfg.max_iters; ++it) {
+        /* 1. x-step: (A^T A + rho I) x = A^T y + rho (z - u) */
+        for (size_t i = 0; i < n; ++i) {
+            rhs[i] = (float)((double)aty[i] + rho * ((double)z[i] - (double)u[i]));
+        }
+        if (!recon_pnp_cg_normal_eq(op, scratch, rhs, x, rho, cfg.cg_iters)) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+
+        /* 2. z-step: z = D_sigma(x + u) */
+        for (size_t i = 0; i < n; ++i) v[i] = x[i] + u[i];
+
+        float* z_prev = rhs; /* Reuse rhs buffer to track z change */
+        memcpy(z_prev, z, n * sizeof(float));
+        if (!denoiser.apply(denoiser.ctx, scratch, v, z, op->channels, op->in_h, op->in_w, cfg.sigma)) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+
+        double diff_sq = 0.0, norm_sq = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            if (cfg.clip_max > 0.0f) {
+                if (z[i] < 0.0f) z[i] = 0.0f;
+                if (z[i] > cfg.clip_max) z[i] = cfg.clip_max;
+            }
+            /* 3. Dual update: u += x - z */
+            u[i] += (x[i] - z[i]);
+            double d = (double)z[i] - (double)z_prev[i];
+            diff_sq += d * d;
+            norm_sq += (double)z[i] * (double)z[i];
+        }
+
+        iters_done = it + 1;
+        rel_change = sqrt(diff_sq) / (sqrt(norm_sq) > 1e-12 ? sqrt(norm_sq) : 1e-12);
+        if (cfg.tol_rel_change > 0.0 && it >= 2 && rel_change < cfg.tol_rel_change) break;
+    }
+
+    memcpy(out_x, z, n * sizeof(float));
+
+    if (out_stats) {
+        out_stats->iters_run = iters_done;
+        out_stats->final_rel_change = rel_change;
+        out_stats->final_rel_residual = rcre_recon_relative_residual_f64(op, scratch, out_x, y);
+    }
+
+    rcre_arena_temp_end(tmp);
+    return true;
+}
+
+bool rcre_recon_tv_admm(
+    const RCRE_ReconOp* op,
+    RCRE_Arena* scratch,
+    const float* y,
+    const float* x_init,
+    float* out_x,
+    float tv_lambda,
+    float rho,
+    size_t max_iters,
+    RCRE_ReconSolverStats* out_stats
+) {
+    if (rho <= 0.0f) rho = 0.1f;
+    RCRE_ReconTVDenoiserCtx tv_ctx = { .dual_iters = 20 };
+    RCRE_ReconPnPADMMConfig cfg = {
+        .max_iters = max_iters > 0 ? max_iters : 30,
+        .cg_iters = 15,
+        .rho = rho,
+        .sigma = tv_lambda / rho,
+        .clip_max = 1.0f,
+        .tol_rel_change = 1e-4
+    };
+    return rcre_recon_pnp_admm(op, rcre_recon_denoiser_tv(&tv_ctx), scratch, y, x_init, out_x, &cfg, out_stats);
+}
+
+/* ========================================================================= */
+/* 4. Chambolle-Pock Primal-Dual Hybrid Gradient (PDHG) TV Solver            */
+/* ========================================================================= */
+
+bool rcre_recon_tv_pdhg(
+    const RCRE_ReconOp* op,
+    RCRE_Arena* scratch,
+    const float* y,
+    const float* x_init,
+    float* out_x,
+    const RCRE_ReconPDHGConfig* cfg_in,
+    RCRE_ReconSolverStats* out_stats
+) {
+    if (!op || !scratch || !y || !out_x || !op->apply || !op->adjoint) return false;
+
+    RCRE_ReconPDHGConfig cfg = {
+        .max_iters = 80,
+        .tv_lambda = 0.01f,
+        .tau = 0.25f,
+        .sigma = 0.25f,
+        .theta = 1.0f,
+        .clip_max = 1.0f
+    };
+    if (cfg_in) cfg = *cfg_in;
+    if (cfg.max_iters == 0) cfg.max_iters = 80;
+    if (cfg.tau <= 0.0f) cfg.tau = 0.25f;
+    if (cfg.sigma <= 0.0f) cfg.sigma = 0.25f;
+
+    size_t n = op->in_size;
+    size_t m = op->out_size;
+    size_t C = op->channels;
+    size_t H = op->in_h;
+    size_t W = op->in_w;
+    size_t hw = H * W;
+
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    float* x = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* x_bar = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* x_prev = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* q_data = (float*)rcre_arena_alloc(scratch, m * sizeof(float), 64);
+    float* ax_bar = (float*)rcre_arena_alloc(scratch, m * sizeof(float), 64);
+    float* atq = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* px = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* py = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    if (!x || !x_bar || !x_prev || !q_data || !ax_bar || !atq || !px || !py) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+
+    if (x_init) {
+        memcpy(x, x_init, n * sizeof(float));
+    } else if (op->pinv) {
+        if (!rcre_recon_op_pinv(op, scratch, y, x)) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+    } else if (n == m) {
+        memcpy(x, y, n * sizeof(float));
+    } else {
+        memset(x, 0, n * sizeof(float));
+    }
+    memcpy(x_bar, x, n * sizeof(float));
+    memset(q_data, 0, m * sizeof(float));
+    memset(px, 0, n * sizeof(float));
+    memset(py, 0, n * sizeof(float));
+
+    double tau = (double)cfg.tau;
+    double sig = (double)cfg.sigma;
+    double lam = (double)cfg.tv_lambda;
+    double theta = (double)cfg.theta;
+    double inv_1_plus_sig = 1.0 / (1.0 + sig);
+    double rel_change = 0.0;
+
+    for (size_t it = 0; it < cfg.max_iters; ++it) {
+        /* 1. Dual data update: q = (q + sig * (A x_bar - y)) / (1 + sig) */
+        if (!rcre_recon_op_apply(op, scratch, x_bar, ax_bar)) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+        for (size_t i = 0; i < m; ++i) {
+            q_data[i] = (float)(((double)q_data[i] + sig * ((double)ax_bar[i] - (double)y[i])) * inv_1_plus_sig);
+        }
+
+        /* 2. Dual TV gradient update + projection onto L2 ball of radius tv_lambda */
+        for (size_t c = 0; c < C; ++c) {
+            const float* xbc = x_bar + c * hw;
+            float* pxc = px + c * hw;
+            float* pyc = py + c * hw;
+            for (size_t yy = 0; yy < H; ++yy) {
+                for (size_t xx = 0; xx < W; ++xx) {
+                    size_t i = yy * W + xx;
+                    double gx = (xx + 1 < W) ? ((double)xbc[i + 1] - (double)xbc[i]) : 0.0;
+                    double gy = (yy + 1 < H) ? ((double)xbc[i + W] - (double)xbc[i]) : 0.0;
+                    double nx = (double)pxc[i] + sig * gx;
+                    double ny = (double)pyc[i] + sig * gy;
+                    double norm = hypot(nx, ny);
+                    if (lam > 0.0 && norm > lam) {
+                        double s = lam / norm;
+                        nx *= s;
+                        ny *= s;
+                    } else if (lam <= 0.0) {
+                        nx = 0.0;
+                        ny = 0.0;
+                    }
+                    pxc[i] = (float)nx;
+                    pyc[i] = (float)ny;
+                }
+            }
+        }
+
+        /* 3. Primal update: x = proj(x - tau * (A^T q - div(p))) */
+        if (!rcre_recon_op_adjoint(op, scratch, q_data, atq)) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+        memcpy(x_prev, x, n * sizeof(float));
+        double diff_sq = 0.0, norm_sq = 0.0;
+
+        for (size_t c = 0; c < C; ++c) {
+            const float* pxc = px + c * hw;
+            const float* pyc = py + c * hw;
+            for (size_t yy = 0; yy < H; ++yy) {
+                for (size_t xx = 0; xx < W; ++xx) {
+                    size_t idx_hw = yy * W + xx;
+                    size_t idx = c * hw + idx_hw;
+                    double divx = (xx + 1 < W ? (double)pxc[idx_hw] : 0.0) -
+                                  (xx > 0 ? (double)pxc[idx_hw - 1] : 0.0);
+                    double divy = (yy + 1 < H ? (double)pyc[idx_hw] : 0.0) -
+                                  (yy > 0 ? (double)pyc[idx_hw - W] : 0.0);
+                    /* Adjoint of forward difference grad is -div */
+                    double adj_grad = -(divx + divy);
+                    double xn = (double)x[idx] - tau * ((double)atq[idx] + adj_grad);
+                    if (cfg.clip_max > 0.0f) {
+                        if (xn < 0.0) xn = 0.0;
+                        if (xn > (double)cfg.clip_max) xn = (double)cfg.clip_max;
+                    }
+                    x[idx] = (float)xn;
+                    x_bar[idx] = (float)(xn + theta * (xn - (double)x_prev[idx]));
+                    double d = xn - (double)x_prev[idx];
+                    diff_sq += d * d;
+                    norm_sq += xn * xn;
+                }
+            }
+        }
+        rel_change = sqrt(diff_sq) / (sqrt(norm_sq) > 1e-12 ? sqrt(norm_sq) : 1e-12);
+    }
+
+    memcpy(out_x, x, n * sizeof(float));
+
+    if (out_stats) {
+        out_stats->iters_run = cfg.max_iters;
+        out_stats->final_rel_change = rel_change;
+        out_stats->final_rel_residual = rcre_recon_relative_residual_f64(op, scratch, out_x, y);
+    }
+
+    rcre_arena_temp_end(tmp);
+    return true;
+}
+
+/* ========================================================================= */
+/* 5. Plug-and-Play FISTA & Regularization by Denoising (RED)                */
+/* ========================================================================= */
+
+bool rcre_recon_pnp_fista(
+    const RCRE_ReconOp* op,
+    RCRE_ReconDenoiser denoiser,
+    RCRE_Arena* scratch,
+    const float* y,
+    const float* x_init,
+    float* out_x,
+    const RCRE_ReconPnPFISTAConfig* cfg_in,
+    RCRE_ReconSolverStats* out_stats
+) {
+    if (!op || !denoiser.apply || !scratch || !y || !out_x || !op->apply || !op->adjoint) return false;
+
+    RCRE_ReconPnPFISTAConfig cfg = {
+        .max_iters = 30,
+        .step_size = 0.5f,
+        .sigma = 0.02f,
+        .clip_max = 1.0f
+    };
+    if (cfg_in) cfg = *cfg_in;
+    if (cfg.max_iters == 0) cfg.max_iters = 30;
+    if (cfg.step_size <= 0.0f) cfg.step_size = 0.5f;
+
+    size_t n = op->in_size;
+    size_t m = op->out_size;
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    float* x = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* x_next = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* z = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* v = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* az = (float*)rcre_arena_alloc(scratch, m * sizeof(float), 64);
+    float* grad = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    if (!x || !x_next || !z || !v || !az || !grad) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+
+    if (x_init) {
+        memcpy(x, x_init, n * sizeof(float));
+    } else if (op->pinv) {
+        if (!rcre_recon_op_pinv(op, scratch, y, x)) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+    } else if (n == m) {
+        memcpy(x, y, n * sizeof(float));
+    } else {
+        if (!rcre_recon_op_adjoint(op, scratch, y, x)) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+    }
+    memcpy(z, x, n * sizeof(float));
+
+    double t = 1.0;
+    double step = (double)cfg.step_size;
+    double rel_change = 0.0;
+
+    for (size_t it = 0; it < cfg.max_iters; ++it) {
+        if (!rcre_recon_op_apply(op, scratch, z, az)) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+        for (size_t i = 0; i < m; ++i) az[i] -= y[i];
+        if (!rcre_recon_op_adjoint(op, scratch, az, grad)) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            v[i] = (float)((double)z[i] - step * (double)grad[i]);
+        }
+        if (!denoiser.apply(denoiser.ctx, scratch, v, x_next, op->channels, op->in_h, op->in_w, cfg.sigma)) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+
+        double t_next = 0.5 * (1.0 + sqrt(1.0 + 4.0 * t * t));
+        double beta = (t - 1.0) / t_next;
+        double diff_sq = 0.0, norm_sq = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            if (cfg.clip_max > 0.0f) {
+                if (x_next[i] < 0.0f) x_next[i] = 0.0f;
+                if (x_next[i] > cfg.clip_max) x_next[i] = cfg.clip_max;
+            }
+            double d = (double)x_next[i] - (double)x[i];
+            z[i] = (float)((double)x_next[i] + beta * d);
+            x[i] = x_next[i];
+            diff_sq += d * d;
+            norm_sq += (double)x[i] * (double)x[i];
+        }
+        t = t_next;
+        rel_change = sqrt(diff_sq) / (sqrt(norm_sq) > 1e-12 ? sqrt(norm_sq) : 1e-12);
+    }
+
+    memcpy(out_x, x, n * sizeof(float));
+
+    if (out_stats) {
+        out_stats->iters_run = cfg.max_iters;
+        out_stats->final_rel_change = rel_change;
+        out_stats->final_rel_residual = rcre_recon_relative_residual_f64(op, scratch, out_x, y);
+    }
+
+    rcre_arena_temp_end(tmp);
+    return true;
+}
+
+bool rcre_recon_red(
+    const RCRE_ReconOp* op,
+    RCRE_ReconDenoiser denoiser,
+    RCRE_Arena* scratch,
+    const float* y,
+    const float* x_init,
+    float* out_x,
+    const RCRE_ReconREDConfig* cfg_in,
+    RCRE_ReconSolverStats* out_stats
+) {
+    if (!op || !denoiser.apply || !scratch || !y || !out_x || !op->apply || !op->adjoint) return false;
+
+    RCRE_ReconREDConfig cfg = {
+        .max_iters = 30,
+        .lambda = 0.05f,
+        .step_size = 0.4f,
+        .sigma = 0.03f,
+        .clip_max = 1.0f
+    };
+    if (cfg_in) cfg = *cfg_in;
+    if (cfg.max_iters == 0) cfg.max_iters = 30;
+    if (cfg.step_size <= 0.0f) cfg.step_size = 0.4f;
+
+    size_t n = op->in_size;
+    size_t m = op->out_size;
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    float* x = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* ax = (float*)rcre_arena_alloc(scratch, m * sizeof(float), 64);
+    float* grad = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* dx = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    if (!x || !ax || !grad || !dx) {
+        rcre_arena_temp_end(tmp);
+        return false;
+    }
+
+    if (x_init) {
+        memcpy(x, x_init, n * sizeof(float));
+    } else if (op->pinv) {
+        if (!rcre_recon_op_pinv(op, scratch, y, x)) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+    } else if (n == m) {
+        memcpy(x, y, n * sizeof(float));
+    } else {
+        if (!rcre_recon_op_adjoint(op, scratch, y, x)) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+    }
+
+    double step = (double)cfg.step_size;
+    double lam = (double)cfg.lambda;
+    double rel_change = 0.0;
+
+    for (size_t it = 0; it < cfg.max_iters; ++it) {
+        if (!rcre_recon_op_apply(op, scratch, x, ax)) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+        for (size_t i = 0; i < m; ++i) ax[i] -= y[i];
+        if (!rcre_recon_op_adjoint(op, scratch, ax, grad)) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+        if (!denoiser.apply(denoiser.ctx, scratch, x, dx, op->channels, op->in_h, op->in_w, cfg.sigma)) {
+            rcre_arena_temp_end(tmp);
+            return false;
+        }
+
+        double diff_sq = 0.0, norm_sq = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            double g = (double)grad[i] + lam * ((double)x[i] - (double)dx[i]);
+            double xn = (double)x[i] - step * g;
+            if (cfg.clip_max > 0.0f) {
+                if (xn < 0.0) xn = 0.0;
+                if (xn > (double)cfg.clip_max) xn = (double)cfg.clip_max;
+            }
+            double d = xn - (double)x[i];
+            x[i] = (float)xn;
+            diff_sq += d * d;
+            norm_sq += xn * xn;
+        }
+        rel_change = sqrt(diff_sq) / (sqrt(norm_sq) > 1e-12 ? sqrt(norm_sq) : 1e-12);
+    }
+
+    memcpy(out_x, x, n * sizeof(float));
+
+    if (out_stats) {
+        out_stats->iters_run = cfg.max_iters;
+        out_stats->final_rel_change = rel_change;
+        out_stats->final_rel_residual = rcre_recon_relative_residual_f64(op, scratch, out_x, y);
+    }
+
+    rcre_arena_temp_end(tmp);
+    return true;
+}
+
+/* --- Source: dip.c --- */
+/*
+ * RCRE — Recep's Code Run Everywhere
+ * Copyright (c) 2026 Recep Erol
+ * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RCRE-Commercial
+ */
+
+/**
+ * @file dip.c
+ * @brief Phase R4: Deep Image Prior (Ulyanov et al., 2018) on RCRE_TinyUNet + RCRE_ReconOp
+ */
+
+#include <math.h>
+#include <string.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+static inline double recon_dip_normal(RCRE_RNG* rng) {
+    double u1 = rcre_rng_pcg_next_f64(rng);
+    double u2 = rcre_rng_pcg_next_f64(rng);
+    if (u1 < 1e-15) u1 = 1e-15;
+    return sqrt(-2.0 * log(u1)) * cos(2.0 * M_PI * u2);
+}
+
+static void recon_dip_add_tv_grad(
+    const float* x,
+    float* grad,
+    size_t channels,
+    size_t h,
+    size_t w,
+    float weight
+) {
+    if (weight <= 0.0f) return;
+    size_t hw = h * w;
+    double scale = (double)weight / (double)(channels * hw);
+    const double eps = 1e-4;
+    for (size_t c = 0; c < channels; ++c) {
+        const float* xc = x + c * hw;
+        float* gc = grad + c * hw;
+        for (size_t y = 0; y < h; ++y) {
+            for (size_t x0 = 0; x0 < w; ++x0) {
+                size_t i = y * w + x0;
+                double dx = (x0 + 1 < w) ? ((double)xc[i + 1] - (double)xc[i]) : 0.0;
+                double dy = (y + 1 < h) ? ((double)xc[i + w] - (double)xc[i]) : 0.0;
+                double inv_n = 1.0 / sqrt(dx * dx + dy * dy + eps * eps);
+                double gx = dx * inv_n * scale;
+                double gy = dy * inv_n * scale;
+                gc[i] -= (float)(gx + gy);
+                if (x0 + 1 < w) gc[i + 1] += (float)gx;
+                if (y + 1 < h) gc[i + w] += (float)gy;
+            }
+        }
+    }
+}
+
+bool rcre_recon_dip(
+    const RCRE_ReconOp* op,
+    RCRE_Arena* scratch,
+    const float* y,
+    float* out_x,
+    const RCRE_ReconDIPConfig* cfg_in,
+    RCRE_ReconSolverStats* out_stats
+) {
+    if (!op || !scratch || !y || !out_x || !op->apply || !op->adjoint) return false;
+    if ((op->in_h % 4) != 0 || (op->in_w % 4) != 0) return false;
+
+    RCRE_ReconDIPConfig cfg = {
+        .iters = 150,
+        .base_channels = 8,
+        .lr = 0.01f,
+        .reg_noise_std = 0.03f,
+        .tv_weight = 0.0f,
+        .ema_decay = 0.90f,
+        .max_grad_norm = 2.0f,
+        .seed = 42
+    };
+    if (cfg_in) cfg = *cfg_in;
+    if (cfg.iters == 0) cfg.iters = 150;
+    if (cfg.base_channels < 4) cfg.base_channels = 4;
+    if ((cfg.base_channels % 4) != 0) cfg.base_channels = ((cfg.base_channels + 3) / 4) * 4;
+    if (cfg.lr <= 0.0f) cfg.lr = 0.01f;
+    if (cfg.ema_decay < 0.0f) cfg.ema_decay = 0.0f;
+    if (cfg.ema_decay >= 1.0f) cfg.ema_decay = 0.99f;
+
+    /* Separate model/optimizer state from per-iteration tape activations */
+    RCRE_ArenaTemp outer_tmp = rcre_arena_temp_begin(scratch);
+    RCRE_Arena* tape_arena = rcre_arena_create(32 * 1024 * 1024);
+    if (!tape_arena) {
+        rcre_arena_temp_end(outer_tmp);
+        return false;
+    }
+    RCRE_TensorTape* tape = rcre_tensor_tape_create(tape_arena, 512);
+    if (!tape) {
+        rcre_arena_destroy(tape_arena);
+        rcre_arena_temp_end(outer_tmp);
+        return false;
+    }
+
+    uint64_t model_rng = cfg.seed ? cfg.seed : 1337u;
+    RCRE_TinyUNetConfig ucfg = {
+        .in_channels = op->channels,
+        .height = op->in_h,
+        .width = op->in_w,
+        .base_channels = cfg.base_channels,
+        .num_groups = 4,
+        .time_dim = 16
+    };
+    RCRE_TinyUNet* net = rcre_tinyunet_create(scratch, ucfg, &model_rng);
+    if (!net) {
+        rcre_tensor_tape_destroy(tape);
+        rcre_arena_destroy(tape_arena);
+        rcre_arena_temp_end(outer_tmp);
+        return false;
+    }
+
+    RCRE_Tensor* params[RCRE_TINYUNET_MAX_PARAMS];
+    size_t np = rcre_tinyunet_params(net, params, RCRE_TINYUNET_MAX_PARAMS);
+    RCRE_TensorOptim* opt = rcre_tensor_optim_adamw_create(
+        scratch, params, np, cfg.lr, 0.9f, 0.999f, 1e-8f, 0.0f
+    );
+    if (!opt) {
+        rcre_tensor_tape_destroy(tape);
+        rcre_arena_destroy(tape_arena);
+        rcre_arena_temp_end(outer_tmp);
+        return false;
+    }
+
+    size_t n = op->in_size;
+    size_t m = op->out_size;
+    float* z0 = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* ema = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* ax = (float*)rcre_arena_alloc(scratch, m * sizeof(float), 64);
+    float* res = (float*)rcre_arena_alloc(scratch, m * sizeof(float), 64);
+    float* adj = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    if (!z0 || !ema || !ax || !res || !adj) {
+        rcre_tensor_tape_destroy(tape);
+        rcre_arena_destroy(tape_arena);
+        rcre_arena_temp_end(outer_tmp);
+        return false;
+    }
+
+    RCRE_RNG pcg;
+    rcre_rng_pcg_init(&pcg, cfg.seed + 0xD1Bu);
+    for (size_t i = 0; i < n; ++i) {
+        z0[i] = (float)(0.1 * rcre_rng_pcg_next_f64(&pcg));
+    }
+
+    const float fixed_t[1] = { 0.0f };
+    const double inv_m = 2.0 / (double)m;
+    double rel_change = 0.0;
+    bool ema_init = false;
+
+    for (size_t it = 0; it < cfg.iters; ++it) {
+        RCRE_ArenaTemp step_tmp = rcre_arena_temp_begin(tape_arena);
+        rcre_tensor_tape_reset(tape);
+        rcre_tensor_optim_zero_grad(opt);
+
+        RCRE_Tensor* z_in = rcre_tensor_alloc_4d(tape_arena, 1, op->channels, op->in_h, op->in_w);
+        if (!z_in) {
+            rcre_arena_temp_end(step_tmp);
+            rcre_tensor_tape_destroy(tape);
+            rcre_arena_destroy(tape_arena);
+            rcre_arena_temp_end(outer_tmp);
+            return false;
+        }
+        float* zd = (float*)z_in->data;
+        for (size_t i = 0; i < n; ++i) {
+            zd[i] = z0[i] + (cfg.reg_noise_std > 0.0f ? (float)(cfg.reg_noise_std * recon_dip_normal(&pcg)) : 0.0f);
+        }
+
+        RCRE_Tensor* raw = rcre_tinyunet_forward(net, tape, z_in, fixed_t);
+        RCRE_Tensor* x_hat = raw ? rcre_autograd_sigmoid(tape, raw) : nullptr;
+        if (!x_hat || !x_hat->data || !x_hat->grad) {
+            rcre_arena_temp_end(step_tmp);
+            rcre_tensor_tape_destroy(tape);
+            rcre_arena_destroy(tape_arena);
+            rcre_arena_temp_end(outer_tmp);
+            return false;
+        }
+
+        const float* xh = (const float*)x_hat->data;
+        if (!rcre_recon_op_apply(op, scratch, xh, ax)) {
+            rcre_arena_temp_end(step_tmp);
+            rcre_tensor_tape_destroy(tape);
+            rcre_arena_destroy(tape_arena);
+            rcre_arena_temp_end(outer_tmp);
+            return false;
+        }
+
+        /* Exact VJP of L = (1/m) * ||A(x_hat) - y||_2^2: dL/dx_hat = (2/m) * A^T(A x_hat - y) */
+        for (size_t i = 0; i < m; ++i) {
+            res[i] = (float)(inv_m * ((double)ax[i] - (double)y[i]));
+        }
+        if (!rcre_recon_op_adjoint(op, scratch, res, adj)) {
+            rcre_arena_temp_end(step_tmp);
+            rcre_tensor_tape_destroy(tape);
+            rcre_arena_destroy(tape_arena);
+            rcre_arena_temp_end(outer_tmp);
+            return false;
+        }
+        memcpy(x_hat->grad, adj, n * sizeof(float));
+
+        if (cfg.tv_weight > 0.0f) {
+            recon_dip_add_tv_grad(xh, x_hat->grad, op->channels, op->in_h, op->in_w, cfg.tv_weight);
+        }
+
+        rcre_tensor_tape_backward(tape);
+        if (cfg.max_grad_norm > 0.0f) {
+            rcre_tensor_clip_grad_norm(params, np, cfg.max_grad_norm);
+        }
+        rcre_tensor_optim_step(opt);
+
+        /* Update EMA estimate */
+        if (!ema_init || cfg.ema_decay <= 0.0f) {
+            memcpy(ema, xh, n * sizeof(float));
+            ema_init = true;
+        } else {
+            double d_sq = 0.0, n_sq = 0.0;
+            double a = (double)cfg.ema_decay;
+            double b = 1.0 - a;
+            for (size_t i = 0; i < n; ++i) {
+                double prev = (double)ema[i];
+                double next = a * prev + b * (double)xh[i];
+                ema[i] = (float)next;
+                d_sq += (next - prev) * (next - prev);
+                n_sq += next * next;
+            }
+            rel_change = sqrt(d_sq) / (sqrt(n_sq) > 1e-12 ? sqrt(n_sq) : 1e-12);
+        }
+
+        rcre_tensor_tape_reset(tape);
+        rcre_arena_temp_end(step_tmp);
+    }
+
+    memcpy(out_x, ema, n * sizeof(float));
+
+    if (out_stats) {
+        out_stats->iters_run = cfg.iters;
+        out_stats->final_rel_change = rel_change;
+        out_stats->final_rel_residual = rcre_recon_relative_residual_f64(op, scratch, out_x, y);
+    }
+
+    rcre_tensor_tape_destroy(tape);
+    rcre_arena_destroy(tape_arena);
+    rcre_arena_temp_end(outer_tmp);
+    return true;
+}
+
+/* --- Source: unrolled.c --- */
+/*
+ * RCRE — Recep's Code Run Everywhere
+ * Copyright (c) 2026 Recep Erol
+ * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RCRE-Commercial
+ */
+
+/**
+ * @file unrolled.c
+ * @brief Phase R4: Unrolled K-Stage ISTA-Net on RCRE_TensorTape + SafeTensors I/O
+ */
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ========================================================================= */
+/* Custom Differentiable Linear-Operator Gradient Step Tape Node             */
+/* r = x - rho * A^T (A x - y)                                               */
+/* ========================================================================= */
+
+typedef struct {
+    const RCRE_ReconOp* op;
+    RCRE_Arena*         scratch;
+    float*              g_cache; /* A^T(A x - y), [op->in_size], arena-owned */
+} ReconISTAStepCtx;
+
+static RCRE_TensorNode* recon_unrolled_push_node(RCRE_TensorTape* tape) {
+    if (!tape) return nullptr;
+    if (tape->count >= tape->capacity) {
+        size_t new_cap = tape->capacity > 0 ? tape->capacity * 2 : 64;
+        RCRE_TensorNode* grown = (RCRE_TensorNode*)realloc(tape->nodes, new_cap * sizeof(RCRE_TensorNode));
+        if (!grown) return nullptr;
+        tape->nodes = grown;
+        tape->capacity = new_cap;
+    }
+    RCRE_TensorNode* n = &tape->nodes[tape->count++];
+    memset(n, 0, sizeof(*n));
+    return n;
+}
+
+static void recon_unrolled_backward_step(RCRE_TensorNode* node) {
+    RCRE_Tensor* out = node->out;
+    RCRE_Tensor* x   = node->inputs[0];
+    RCRE_Tensor* rho = node->inputs[1];
+    ReconISTAStepCtx* sctx = (ReconISTAStepCtx*)(uintptr_t)node->aux[0];
+    if (!out || !out->grad || !x || !rho || !sctx || !sctx->op || !sctx->scratch) return;
+
+    const RCRE_ReconOp* op = sctx->op;
+    size_t n = op->in_size;
+    size_t m = op->out_size;
+    float rho_val = ((const float*)rho->data)[0];
+    const float* dout = out->grad;
+
+    /* 1. dL/d(rho) += -<dout, g_cache> */
+    if (rho->grad) {
+        double acc = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            acc += (double)dout[i] * (double)sctx->g_cache[i];
+        }
+        rho->grad[0] += (float)(-acc);
+    }
+
+    /* 2. dL/dx += dout - rho * A^T(A(dout)) */
+    if (x->grad) {
+        RCRE_ArenaTemp tmp = rcre_arena_temp_begin(sctx->scratch);
+        float* a_dout = (float*)rcre_arena_alloc(sctx->scratch, m * sizeof(float), 64);
+        float* ata_dout = (float*)rcre_arena_alloc(sctx->scratch, n * sizeof(float), 64);
+        if (a_dout && ata_dout &&
+            rcre_recon_op_apply(op, sctx->scratch, dout, a_dout) &&
+            rcre_recon_op_adjoint(op, sctx->scratch, a_dout, ata_dout)) {
+            for (size_t i = 0; i < n; ++i) {
+                x->grad[i] += (float)((double)dout[i] - (double)rho_val * (double)ata_dout[i]);
+            }
+        }
+        rcre_arena_temp_end(tmp);
+    }
+}
+
+static RCRE_Tensor* recon_unrolled_grad_step_op(
+    RCRE_TensorTape* tape,
+    const RCRE_ReconOp* op,
+    RCRE_Arena* scratch,
+    RCRE_Tensor* x,
+    RCRE_Tensor* rho,
+    const float* y
+) {
+    if (!tape || !op || !scratch || !x || !rho || !y) return nullptr;
+    size_t n = op->in_size;
+    size_t m = op->out_size;
+
+    RCRE_Tensor* out = rcre_tensor_alloc_4d(tape->arena, 1, op->channels, op->in_h, op->in_w);
+    ReconISTAStepCtx* sctx = (ReconISTAStepCtx*)rcre_arena_alloc(
+        tape->arena, sizeof(ReconISTAStepCtx), alignof(ReconISTAStepCtx)
+    );
+    float* g_cache = (float*)rcre_arena_alloc(tape->arena, n * sizeof(float), 64);
+    if (!out || !sctx || !g_cache) return nullptr;
+
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(scratch);
+    float* ax = (float*)rcre_arena_alloc(scratch, m * sizeof(float), 64);
+    if (!ax || !rcre_recon_op_apply(op, scratch, (const float*)x->data, ax)) {
+        rcre_arena_temp_end(tmp);
+        return nullptr;
+    }
+    for (size_t i = 0; i < m; ++i) ax[i] -= y[i];
+    if (!rcre_recon_op_adjoint(op, scratch, ax, g_cache)) {
+        rcre_arena_temp_end(tmp);
+        return nullptr;
+    }
+    rcre_arena_temp_end(tmp);
+
+    float rho_val = ((const float*)rho->data)[0];
+    const float* xd = (const float*)x->data;
+    float* od = (float*)out->data;
+    for (size_t i = 0; i < n; ++i) {
+        od[i] = (float)((double)xd[i] - (double)rho_val * (double)g_cache[i]);
+    }
+
+    sctx->op = op;
+    sctx->scratch = scratch;
+    sctx->g_cache = g_cache;
+
+    RCRE_TensorNode* node = recon_unrolled_push_node(tape);
+    if (!node) return nullptr;
+    node->out = out;
+    node->inputs[0] = x;
+    node->inputs[1] = rho;
+    node->num_inputs = 2;
+    node->aux[0] = (size_t)(uintptr_t)sctx;
+    node->backward = recon_unrolled_backward_step;
+    return out;
+}
+
+/* ========================================================================= */
+/* Unrolled K-Stage ISTA-Net Lifecycle, Forward, Train & SafeTensors I/O     */
+/* ========================================================================= */
+
+RCRE_ReconISTANet* rcre_recon_istanet_create(
+    RCRE_Arena* arena,
+    RCRE_ReconISTANetConfig cfg,
+    uint64_t* rng
+) {
+    if (!arena || !rng || cfg.channels == 0) return nullptr;
+    if (cfg.num_stages == 0) cfg.num_stages = 4;
+    if (cfg.num_stages > RCRE_RECON_ISTANET_MAX_STAGES) return nullptr;
+    if (cfg.hidden_channels == 0) cfg.hidden_channels = 8;
+    if (cfg.step_init <= 0.0f) cfg.step_init = 0.5f;
+
+    RCRE_ReconISTANet* net = (RCRE_ReconISTANet*)rcre_arena_alloc(
+        arena, sizeof(RCRE_ReconISTANet), alignof(RCRE_ReconISTANet)
+    );
+    if (!net) return nullptr;
+    net->cfg = cfg;
+    net->stages = (RCRE_ReconISTAStage*)rcre_arena_alloc(
+        arena, cfg.num_stages * sizeof(RCRE_ReconISTAStage), alignof(RCRE_ReconISTAStage)
+    );
+    if (!net->stages) return nullptr;
+
+    size_t C = cfg.channels;
+    size_t H = cfg.hidden_channels;
+
+    for (size_t k = 0; k < cfg.num_stages; ++k) {
+        RCRE_ReconISTAStage* st = &net->stages[k];
+        st->rho = rcre_tensor_alloc_1d(arena, 1);
+        st->conv1_w = rcre_tensor_alloc_4d(arena, H, C, 3, 3);
+        st->conv1_b = rcre_tensor_alloc_1d(arena, H);
+        st->conv2_w = rcre_tensor_alloc_4d(arena, C, H, 3, 3);
+        st->conv2_b = rcre_tensor_alloc_1d(arena, C);
+        if (!st->rho || !st->conv1_w || !st->conv1_b || !st->conv2_w || !st->conv2_b) {
+            return nullptr;
+        }
+        ((float*)st->rho->data)[0] = cfg.step_init;
+        rcre_tensor_init_he(st->conv1_w, C * 9, rng);
+        rcre_tensor_zeros(st->conv1_b);
+        /* Near-zero init on output residual conv2 so stage starts close to pure gradient step */
+        rcre_tensor_fill_normal(st->conv2_w, 0.0f, 0.02f, rng);
+        rcre_tensor_zeros(st->conv2_b);
+    }
+    return net;
+}
+
+size_t rcre_recon_istanet_params(
+    const RCRE_ReconISTANet* net,
+    RCRE_Tensor** out_params,
+    size_t max_params
+) {
+    if (!net || !out_params) return 0;
+    size_t idx = 0;
+    for (size_t k = 0; k < net->cfg.num_stages; ++k) {
+        if (idx + RCRE_RECON_ISTANET_PARAMS_PER_STAGE > max_params) break;
+        out_params[idx++] = net->stages[k].rho;
+        out_params[idx++] = net->stages[k].conv1_w;
+        out_params[idx++] = net->stages[k].conv1_b;
+        out_params[idx++] = net->stages[k].conv2_w;
+        out_params[idx++] = net->stages[k].conv2_b;
+    }
+    return idx;
+}
+
+RCRE_Tensor* rcre_recon_istanet_forward(
+    const RCRE_ReconISTANet* net,
+    const RCRE_ReconOp* op,
+    RCRE_TensorTape* tape,
+    RCRE_Arena* scratch,
+    const float* y,
+    const float* x_init
+) {
+    if (!net || !op || !tape || !scratch || !y) return nullptr;
+    if (net->cfg.channels != op->channels) return nullptr;
+
+    RCRE_Tensor* x = rcre_tensor_alloc_4d(tape->arena, 1, op->channels, op->in_h, op->in_w);
+    if (!x) return nullptr;
+
+    if (x_init) {
+        memcpy(x->data, x_init, op->in_size * sizeof(float));
+    } else if (op->pinv) {
+        if (!rcre_recon_op_pinv(op, scratch, y, (float*)x->data)) return nullptr;
+    } else if (op->in_size == op->out_size) {
+        memcpy(x->data, y, op->in_size * sizeof(float));
+    } else {
+        if (!rcre_recon_op_adjoint(op, scratch, y, (float*)x->data)) return nullptr;
+    }
+
+    for (size_t k = 0; k < net->cfg.num_stages; ++k) {
+        const RCRE_ReconISTAStage* st = &net->stages[k];
+        /* 1. Learnable physics-consistent gradient step: r = x - rho_k * A^T(A x - y) */
+        RCRE_Tensor* r = recon_unrolled_grad_step_op(tape, op, scratch, x, st->rho, y);
+        if (!r) return nullptr;
+
+        /* 2. Residual learned proximal block: x_next = r + Conv2(SiLU(Conv1(r))) */
+        RCRE_Tensor* h1 = rcre_autograd_conv2d(tape, r, st->conv1_w, 1, 1);
+        if (!h1) return nullptr;
+        h1 = rcre_autograd_add_bias_4d(tape, h1, st->conv1_b);
+        if (!h1) return nullptr;
+        h1 = rcre_autograd_silu(tape, h1);
+        if (!h1) return nullptr;
+
+        RCRE_Tensor* delta = rcre_autograd_conv2d(tape, h1, st->conv2_w, 1, 1);
+        if (!delta) return nullptr;
+        delta = rcre_autograd_add_bias_4d(tape, delta, st->conv2_b);
+        if (!delta) return nullptr;
+
+        x = rcre_autograd_add(tape, r, delta);
+        if (!x) return nullptr;
+    }
+
+    if (net->cfg.clamp_output) {
+        float* xd = (float*)x->data;
+        for (size_t i = 0; i < op->in_size; ++i) {
+            if (xd[i] < 0.0f) xd[i] = 0.0f;
+            if (xd[i] > 1.0f) xd[i] = 1.0f;
+        }
+    }
+    return x;
+}
+
+float rcre_recon_istanet_train_step(
+    RCRE_ReconISTANet* net,
+    const RCRE_ReconOp* op,
+    RCRE_TensorTape* tape,
+    RCRE_Arena* scratch,
+    RCRE_TensorOptim* opt,
+    const float* y,
+    const float* x_gt,
+    const float* x_init,
+    float max_grad_norm
+) {
+    if (!net || !op || !tape || !scratch || !opt || !y || !x_gt) return NAN;
+
+    RCRE_ArenaTemp tmp = rcre_arena_temp_begin(tape->arena);
+    rcre_tensor_tape_reset(tape);
+    rcre_tensor_optim_zero_grad(opt);
+
+    bool saved_clamp = net->cfg.clamp_output;
+    net->cfg.clamp_output = false; /* Keep exact gradients during training */
+    RCRE_Tensor* pred = rcre_recon_istanet_forward(net, op, tape, scratch, y, x_init);
+    net->cfg.clamp_output = saved_clamp;
+
+    if (!pred || !pred->data || !pred->grad) {
+        rcre_tensor_tape_reset(tape);
+        rcre_arena_temp_end(tmp);
+        return NAN;
+    }
+
+    size_t n = op->in_size;
+    const float* pd = (const float*)pred->data;
+    double loss_sum = 0.0;
+    double inv_n = 1.0 / (double)n;
+    for (size_t i = 0; i < n; ++i) {
+        double d = (double)pd[i] - (double)x_gt[i];
+        loss_sum += d * d;
+        pred->grad[i] = (float)(2.0 * d * inv_n);
+    }
+    float loss = (float)(loss_sum * inv_n);
+
+    rcre_tensor_tape_backward(tape);
+
+    if (max_grad_norm > 0.0f) {
+        RCRE_Tensor* params[RCRE_RECON_ISTANET_MAX_STAGES * RCRE_RECON_ISTANET_PARAMS_PER_STAGE];
+        size_t np = rcre_recon_istanet_params(net, params, sizeof(params) / sizeof(params[0]));
+        rcre_tensor_clip_grad_norm(params, np, max_grad_norm);
+    }
+
+    rcre_tensor_optim_step(opt);
+    rcre_tensor_tape_reset(tape);
+    rcre_arena_temp_end(tmp);
+    return loss;
+}
+
+bool rcre_recon_istanet_save(
+    const RCRE_ReconISTANet* net,
+    const char* filepath,
+    RCRE_Arena* scratch
+) {
+    if (!net || !filepath || !scratch) return false;
+    RCRE_Tensor* params[RCRE_RECON_ISTANET_MAX_STAGES * RCRE_RECON_ISTANET_PARAMS_PER_STAGE];
+    size_t np = rcre_recon_istanet_params(net, params, sizeof(params) / sizeof(params[0]));
+    return rcre_gen_save_safetensors(params, np, filepath, scratch) == 0;
+}
+
+bool rcre_recon_istanet_load(
+    RCRE_ReconISTANet* net,
+    const char* filepath
+) {
+    if (!net || !filepath) return false;
+    RCRE_Tensor* params[RCRE_RECON_ISTANET_MAX_STAGES * RCRE_RECON_ISTANET_PARAMS_PER_STAGE];
+    size_t np = rcre_recon_istanet_params(net, params, sizeof(params) / sizeof(params[0]));
+    return rcre_gen_load_safetensors(params, np, filepath) == 0;
+}
+
+/* --- Source: diff_recon.c --- */
+/*
+ * RCRE — Recep's Code Run Everywhere
+ * Copyright (c) 2026 Recep Erol
+ * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-RCRE-Commercial
+ */
+
+/**
+ * @file diff_recon.c
+ * @brief Phase R5: Diffusion Posterior Sampling — DDNM / DDNM+ & DPS
+ */
+
+#include <math.h>
+#include <string.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+/* ========================================================================= */
+/* Internal Helpers (unique prefix: recon_diff_)                             */
+/* ========================================================================= */
+
+static inline double recon_diff_normal(RCRE_RNG* rng) {
+    double u1 = rcre_rng_pcg_next_f64(rng);
+    double u2 = rcre_rng_pcg_next_f64(rng);
+    if (u1 < 1e-15) u1 = 1e-15;
+    return sqrt(-2.0 * log(u1)) * cos(2.0 * M_PI * u2);
+}
+
+static size_t recon_diff_build_timesteps(size_t T, size_t ddim_steps, size_t* out_ts) {
+    if (ddim_steps == 0) ddim_steps = 1;
+    if (ddim_steps > T) ddim_steps = T;
+    for (size_t s = 0; s < ddim_steps; ++s) {
+        /* Descending schedule from T-1 down to 0 */
+        size_t idx = (ddim_steps == 1)
+            ? 0
+            : (size_t)llround((double)(T - 1) * (double)(ddim_steps - 1 - s) / (double)(ddim_steps - 1));
+        if (idx >= T) idx = T - 1;
+        out_ts[s] = idx;
+    }
+    return ddim_steps;
+}
+
+/* ========================================================================= */
+/* 1. DDNM / DDNM+ (Range-Nullspace Diffusion Reconstruction)                */
+/* ========================================================================= */
+
+bool rcre_recon_ddnm(
+    const RCRE_ReconOp* op,
+    const RCRE_TinyUNet* model,
+    const RCRE_DiffSchedule* sched,
+    RCRE_Arena* scratch,
+    const float* y,
+    float* out_x,
+    const RCRE_ReconDDNMConfig* cfg_in,
+    RCRE_ReconSolverStats* out_stats
+) {
+    if (!op || !model || !sched || !scratch || !y || !out_x) return false;
+    if (!op->apply || !op->pinv) return false;
+    if (model->cfg.in_channels != op->channels ||
+        model->cfg.height != op->in_h ||
+        model->cfg.width != op->in_w) {
+        return false;
+    }
+
+    RCRE_ReconDDNMConfig cfg = {
+        .ddim_steps = 20,
+        .eta = 0.0f,
+        .sigma_y = 0.0f,
+        .model_in_neg1_1 = true,
+        .seed = 42
+    };
+    if (cfg_in) cfg = *cfg_in;
+    if (cfg.ddim_steps == 0) cfg.ddim_steps = 20;
+    if (cfg.eta < 0.0f) cfg.eta = 0.0f;
+
+    size_t n = op->in_size;
+    size_t m = op->out_size;
+
+    RCRE_ArenaTemp outer_tmp = rcre_arena_temp_begin(scratch);
+    RCRE_Arena* tape_arena = rcre_arena_create(32 * 1024 * 1024);
+    if (!tape_arena) {
+        rcre_arena_temp_end(outer_tmp);
+        return false;
+    }
+    RCRE_TensorTape* tape = rcre_tensor_tape_create(tape_arena, 512);
+    if (!tape) {
+        rcre_arena_destroy(tape_arena);
+        rcre_arena_temp_end(outer_tmp);
+        return false;
+    }
+
+    size_t steps = cfg.ddim_steps > sched->num_steps ? sched->num_steps : cfg.ddim_steps;
+    size_t* ts = (size_t*)rcre_arena_alloc(scratch, steps * sizeof(size_t), 64);
+    float* x_t = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* eps_hat = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* x0_hat = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* x0_unit = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* ax0 = (float*)rcre_arena_alloc(scratch, m * sizeof(float), 64);
+    float* diff_y = (float*)rcre_arena_alloc(scratch, m * sizeof(float), 64);
+    float* pinv_corr = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    if (!ts || !x_t || !eps_hat || !x0_hat || !x0_unit || !ax0 || !diff_y || !pinv_corr) {
+        rcre_tensor_tape_destroy(tape);
+        rcre_arena_destroy(tape_arena);
+        rcre_arena_temp_end(outer_tmp);
+        return false;
+    }
+
+    steps = recon_diff_build_timesteps(sched->num_steps, steps, ts);
+
+    RCRE_RNG rng;
+    rcre_rng_pcg_init(&rng, cfg.seed);
+    for (size_t i = 0; i < n; ++i) {
+        x_t[i] = (float)recon_diff_normal(&rng);
+    }
+
+    for (size_t s = 0; s < steps; ++s) {
+        size_t t = ts[s];
+        double ab_t = (double)sched->alpha_bar[t];
+        double sqrt_ab_t = sqrt(ab_t);
+        double sqrt_1m_ab_t = sqrt(1.0 - ab_t > 0.0 ? 1.0 - ab_t : 0.0);
+
+        /* 1. Predict noise eps_hat = eps_theta(x_t, t) */
+        RCRE_ArenaTemp step_tmp = rcre_arena_temp_begin(tape_arena);
+        rcre_tensor_tape_reset(tape);
+        RCRE_Tensor* xt_tensor = rcre_tensor_alloc_4d(tape_arena, 1, op->channels, op->in_h, op->in_w);
+        if (!xt_tensor) {
+            rcre_arena_temp_end(step_tmp);
+            rcre_tensor_tape_destroy(tape);
+            rcre_arena_destroy(tape_arena);
+            rcre_arena_temp_end(outer_tmp);
+            return false;
+        }
+        memcpy(xt_tensor->data, x_t, n * sizeof(float));
+        float tf[1] = { (float)t };
+        RCRE_Tensor* pred = rcre_tinyunet_forward(model, tape, xt_tensor, tf);
+        if (!pred || !pred->data) {
+            rcre_tensor_tape_reset(tape);
+            rcre_arena_temp_end(step_tmp);
+            rcre_tensor_tape_destroy(tape);
+            rcre_arena_destroy(tape_arena);
+            rcre_arena_temp_end(outer_tmp);
+            return false;
+        }
+        memcpy(eps_hat, pred->data, n * sizeof(float));
+        rcre_tensor_tape_reset(tape);
+        rcre_arena_temp_end(step_tmp);
+
+        /* 2. Tweedie clean estimate x_{0|t} in diffusion space -> unit [0, 1] space */
+        for (size_t i = 0; i < n; ++i) {
+            double x0 = ((double)x_t[i] - sqrt_1m_ab_t * (double)eps_hat[i]) / (sqrt_ab_t > 1e-6 ? sqrt_ab_t : 1e-6);
+            if (cfg.model_in_neg1_1) {
+                if (x0 < -1.0) x0 = -1.0;
+                if (x0 > 1.0) x0 = 1.0;
+                x0_unit[i] = (float)(0.5 * (x0 + 1.0));
+            } else {
+                if (x0 < 0.0) x0 = 0.0;
+                if (x0 > 1.0) x0 = 1.0;
+                x0_unit[i] = (float)x0;
+            }
+        }
+
+        /* 3. Exact DDNM / DDNM+ range-nullspace projection in physical [0, 1] domain:
+         *    x0_tilde = x0_unit + gamma_t * A^+(y - A x0_unit) */
+        if (!rcre_recon_op_apply(op, scratch, x0_unit, ax0)) {
+            rcre_tensor_tape_destroy(tape);
+            rcre_arena_destroy(tape_arena);
+            rcre_arena_temp_end(outer_tmp);
+            return false;
+        }
+        for (size_t i = 0; i < m; ++i) diff_y[i] = y[i] - ax0[i];
+        if (!rcre_recon_op_pinv(op, scratch, diff_y, pinv_corr)) {
+            rcre_tensor_tape_destroy(tape);
+            rcre_arena_destroy(tape_arena);
+            rcre_arena_temp_end(outer_tmp);
+            return false;
+        }
+
+        double gamma_t = 1.0;
+        if (cfg.sigma_y > 0.0f) {
+            double sig_t2 = (1.0 - ab_t) / (ab_t > 1e-6 ? ab_t : 1e-6);
+            double sy2 = (double)cfg.sigma_y * (double)cfg.sigma_y;
+            gamma_t = sig_t2 / (sig_t2 + sy2);
+        }
+
+        for (size_t i = 0; i < n; ++i) {
+            double xu = (double)x0_unit[i] + gamma_t * (double)pinv_corr[i];
+            if (xu < 0.0) xu = 0.0;
+            if (xu > 1.0) xu = 1.0;
+            x0_unit[i] = (float)xu;
+            x0_hat[i] = cfg.model_in_neg1_1 ? (float)(2.0 * xu - 1.0) : (float)xu;
+        }
+
+        /* 4. DDIM step t -> t_prev (or finish on last step) */
+        if (s + 1 == steps) {
+            memcpy(out_x, x0_unit, n * sizeof(float));
+            break;
+        }
+
+        size_t t_prev = ts[s + 1];
+        double ab_prev = (double)sched->alpha_bar[t_prev];
+        double sigma_t = (double)cfg.eta *
+            sqrt(((1.0 - ab_prev) / (1.0 - ab_t + 1e-12)) * (1.0 - ab_t / (ab_prev + 1e-12)));
+        double dir_coeff = sqrt(fmax(1.0 - ab_prev - sigma_t * sigma_t, 0.0));
+        double sqrt_ab_prev = sqrt(ab_prev);
+
+        for (size_t i = 0; i < n; ++i) {
+            double z = (sigma_t > 0.0) ? recon_diff_normal(&rng) : 0.0;
+            x_t[i] = (float)(sqrt_ab_prev * (double)x0_hat[i] + dir_coeff * (double)eps_hat[i] + sigma_t * z);
+        }
+    }
+
+    if (out_stats) {
+        out_stats->iters_run = steps;
+        out_stats->final_rel_change = 0.0;
+        out_stats->final_rel_residual = rcre_recon_relative_residual_f64(op, scratch, out_x, y);
+    }
+
+    rcre_tensor_tape_destroy(tape);
+    rcre_arena_destroy(tape_arena);
+    rcre_arena_temp_end(outer_tmp);
+    return true;
+}
+
+/* ========================================================================= */
+/* 2. DPS (Diffusion Posterior Sampling via Full-Tape Score Guidance)        */
+/* ========================================================================= */
+
+bool rcre_recon_dps(
+    const RCRE_ReconOp* op,
+    const RCRE_TinyUNet* model,
+    const RCRE_DiffSchedule* sched,
+    RCRE_Arena* scratch,
+    const float* y,
+    float* out_x,
+    const RCRE_ReconDPSConfig* cfg_in,
+    RCRE_ReconSolverStats* out_stats
+) {
+    if (!op || !model || !sched || !scratch || !y || !out_x) return false;
+    if (!op->apply || !op->adjoint) return false;
+    if (model->cfg.in_channels != op->channels ||
+        model->cfg.height != op->in_h ||
+        model->cfg.width != op->in_w) {
+        return false;
+    }
+
+    RCRE_ReconDPSConfig cfg = {
+        .ddim_steps = 20,
+        .eta = 0.0f,
+        .zeta = 0.5f,
+        .grad_clip = 2.0f,
+        .model_in_neg1_1 = true,
+        .seed = 42
+    };
+    if (cfg_in) cfg = *cfg_in;
+    if (cfg.ddim_steps == 0) cfg.ddim_steps = 20;
+    if (cfg.eta < 0.0f) cfg.eta = 0.0f;
+
+    size_t n = op->in_size;
+    size_t m = op->out_size;
+
+    RCRE_ArenaTemp outer_tmp = rcre_arena_temp_begin(scratch);
+    RCRE_Arena* tape_arena = rcre_arena_create(32 * 1024 * 1024);
+    if (!tape_arena) {
+        rcre_arena_temp_end(outer_tmp);
+        return false;
+    }
+    RCRE_TensorTape* tape = rcre_tensor_tape_create(tape_arena, 512);
+    if (!tape) {
+        rcre_arena_destroy(tape_arena);
+        rcre_arena_temp_end(outer_tmp);
+        return false;
+    }
+
+    size_t steps = cfg.ddim_steps > sched->num_steps ? sched->num_steps : cfg.ddim_steps;
+    size_t* ts = (size_t*)rcre_arena_alloc(scratch, steps * sizeof(size_t), 64);
+    float* x_t = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* x0_unit = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    float* ax0 = (float*)rcre_arena_alloc(scratch, m * sizeof(float), 64);
+    float* res = (float*)rcre_arena_alloc(scratch, m * sizeof(float), 64);
+    float* adj_x0 = (float*)rcre_arena_alloc(scratch, n * sizeof(float), 64);
+    if (!ts || !x_t || !x0_unit || !ax0 || !res || !adj_x0) {
+        rcre_tensor_tape_destroy(tape);
+        rcre_arena_destroy(tape_arena);
+        rcre_arena_temp_end(outer_tmp);
+        return false;
+    }
+
+    steps = recon_diff_build_timesteps(sched->num_steps, steps, ts);
+
+    RCRE_RNG rng;
+    rcre_rng_pcg_init(&rng, cfg.seed);
+    for (size_t i = 0; i < n; ++i) {
+        x_t[i] = (float)recon_diff_normal(&rng);
+    }
+
+    for (size_t s = 0; s < steps; ++s) {
+        size_t t = ts[s];
+        double ab_t = (double)sched->alpha_bar[t];
+        double sqrt_ab_t = sqrt(ab_t > 1e-8 ? ab_t : 1e-8);
+        double sqrt_1m_ab_t = sqrt(fmax(1.0 - ab_t, 0.0));
+
+        RCRE_ArenaTemp step_tmp = rcre_arena_temp_begin(tape_arena);
+        rcre_tensor_tape_reset(tape);
+
+        RCRE_Tensor* xt_tensor = rcre_tensor_alloc_4d(tape_arena, 1, op->channels, op->in_h, op->in_w);
+        if (!xt_tensor) {
+            rcre_arena_temp_end(step_tmp);
+            rcre_tensor_tape_destroy(tape);
+            rcre_arena_destroy(tape_arena);
+            rcre_arena_temp_end(outer_tmp);
+            return false;
+        }
+        memcpy(xt_tensor->data, x_t, n * sizeof(float));
+
+        /* 1. Forward pass ON tape: eps_hat = eps_theta(x_t, t) */
+        float tf[1] = { (float)t };
+        RCRE_Tensor* eps_t = rcre_tinyunet_forward(model, tape, xt_tensor, tf);
+        /* 2. Differentiable Tweedie x_{0|t}(x_t) = (x_t - sqrt(1-ab_t)*eps_t) / sqrt(ab_t) */
+        RCRE_Tensor* scaled_eps = eps_t ? rcre_autograd_scale(tape, eps_t, (float)sqrt_1m_ab_t) : nullptr;
+        RCRE_Tensor* numer = scaled_eps ? rcre_autograd_sub(tape, xt_tensor, scaled_eps) : nullptr;
+        RCRE_Tensor* x0_t = numer ? rcre_autograd_scale(tape, numer, (float)(1.0 / sqrt_ab_t)) : nullptr;
+        if (!x0_t || !x0_t->data || !x0_t->grad) {
+            rcre_tensor_tape_reset(tape);
+            rcre_arena_temp_end(step_tmp);
+            rcre_tensor_tape_destroy(tape);
+            rcre_arena_destroy(tape_arena);
+            rcre_arena_temp_end(outer_tmp);
+            return false;
+        }
+
+        const float* x0d = (const float*)x0_t->data;
+        const float* epsd = (const float*)eps_t->data;
+        for (size_t i = 0; i < n; ++i) {
+            double v = (double)x0d[i];
+            if (cfg.model_in_neg1_1) v = 0.5 * (v + 1.0);
+            x0_unit[i] = (float)v;
+        }
+
+        /* 3. Compute likelihood residual r = A(x_{0|t}) - y and exact gradient wrt x_{0|t} */
+        if (!rcre_recon_op_apply(op, scratch, x0_unit, ax0)) {
+            rcre_tensor_tape_reset(tape);
+            rcre_arena_temp_end(step_tmp);
+            rcre_tensor_tape_destroy(tape);
+            rcre_arena_destroy(tape_arena);
+            rcre_arena_temp_end(outer_tmp);
+            return false;
+        }
+        double norm_sq = 0.0;
+        for (size_t i = 0; i < m; ++i) {
+            double d = (double)ax0[i] - (double)y[i];
+            res[i] = (float)d;
+            norm_sq += d * d;
+        }
+        double r_norm = sqrt(norm_sq) + 1e-8;
+        /* Chain rule factor: d(x0_unit)/d(x0_t) = 0.5 if [-1,1] else 1.0 */
+        double scale_chain = (cfg.model_in_neg1_1 ? 0.5 : 1.0) / r_norm;
+        for (size_t i = 0; i < m; ++i) res[i] = (float)((double)res[i] * scale_chain);
+
+        if (!rcre_recon_op_adjoint(op, scratch, res, adj_x0)) {
+            rcre_tensor_tape_reset(tape);
+            rcre_arena_temp_end(step_tmp);
+            rcre_tensor_tape_destroy(tape);
+            rcre_arena_destroy(tape_arena);
+            rcre_arena_temp_end(outer_tmp);
+            return false;
+        }
+
+        /* 4. Backpropagate likelihood score gradient into xt_tensor->grad */
+        memcpy(x0_t->grad, adj_x0, n * sizeof(float));
+        rcre_tensor_tape_backward(tape);
+
+        /* Clip DPS guidance gradient norm for numerical stability */
+        double gnorm_sq = 0.0;
+        for (size_t i = 0; i < n; ++i) gnorm_sq += (double)xt_tensor->grad[i] * (double)xt_tensor->grad[i];
+        double gnorm = sqrt(gnorm_sq);
+        double gscale = (cfg.grad_clip > 0.0f && gnorm > (double)cfg.grad_clip)
+            ? ((double)cfg.grad_clip / gnorm)
+            : 1.0;
+
+        /* 5. Reverse DDIM step - zeta * grad_{x_t} ||y - A x_{0|t}(x_t)||_2 */
+        if (s + 1 == steps) {
+            for (size_t i = 0; i < n; ++i) {
+                double v = (double)x0d[i] - (double)cfg.zeta * gscale * (double)xt_tensor->grad[i];
+                if (cfg.model_in_neg1_1) v = 0.5 * (v + 1.0);
+                if (v < 0.0) v = 0.0;
+                if (v > 1.0) v = 1.0;
+                out_x[i] = (float)v;
+            }
+            rcre_tensor_tape_reset(tape);
+            rcre_arena_temp_end(step_tmp);
+            break;
+        }
+
+        size_t t_prev = ts[s + 1];
+        double ab_prev = (double)sched->alpha_bar[t_prev];
+        double sigma_t = (double)cfg.eta *
+            sqrt(((1.0 - ab_prev) / (1.0 - ab_t + 1e-12)) * (1.0 - ab_t / (ab_prev + 1e-12)));
+        double dir_coeff = sqrt(fmax(1.0 - ab_prev - sigma_t * sigma_t, 0.0));
+        double sqrt_ab_prev = sqrt(ab_prev);
+
+        for (size_t i = 0; i < n; ++i) {
+            double x0_clamped = (double)x0d[i];
+            if (cfg.model_in_neg1_1) {
+                if (x0_clamped < -1.0) x0_clamped = -1.0;
+                if (x0_clamped > 1.0) x0_clamped = 1.0;
+            } else {
+                if (x0_clamped < 0.0) x0_clamped = 0.0;
+                if (x0_clamped > 1.0) x0_clamped = 1.0;
+            }
+            double z = (sigma_t > 0.0) ? recon_diff_normal(&rng) : 0.0;
+            double x_ddim = sqrt_ab_prev * x0_clamped + dir_coeff * (double)epsd[i] + sigma_t * z;
+            x_t[i] = (float)(x_ddim - (double)cfg.zeta * gscale * (double)xt_tensor->grad[i]);
+        }
+
+        rcre_tensor_tape_reset(tape);
+        rcre_arena_temp_end(step_tmp);
+    }
+
+    if (out_stats) {
+        out_stats->iters_run = steps;
+        out_stats->final_rel_change = 0.0;
+        out_stats->final_rel_residual = rcre_recon_relative_residual_f64(op, scratch, out_x, y);
+    }
+
+    rcre_tensor_tape_destroy(tape);
+    rcre_arena_destroy(tape_arena);
+    rcre_arena_temp_end(outer_tmp);
+    return true;
 }
 
 #endif /* RCRE_IMPLEMENTATION */
