@@ -28,12 +28,12 @@ jobs:
 
     steps:
       - name: Checkout c-project-builder
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: cpb
 
       - name: Checkout RCRE
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: erolrecep/rcre
           ref: ${{ inputs.rcre_ref || 'main' }}

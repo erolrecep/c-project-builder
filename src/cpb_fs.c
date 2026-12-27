@@ -22,10 +22,11 @@ void cpb_set_argv0(const char* argv0) {
     if (!argv0 || argv0[0] == '\0') {
         return;
     }
-    char resolved[MAX_PATH_LEN];
-    if (realpath(argv0, resolved) != nullptr) {
+    char* resolved = realpath(argv0, nullptr);
+    if (resolved != nullptr) {
         RCRE_Slice dir = rcre_path_dirname(rcre_slice_from_cstr(resolved));
         (void)rcre_cstr_copy_bounded(g_exe_dir, sizeof(g_exe_dir), dir);
+        free(resolved);
         return;
     }
     RCRE_Slice dir = rcre_path_dirname(rcre_slice_from_cstr(argv0));
